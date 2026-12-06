@@ -6,6 +6,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
@@ -23,6 +24,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
+import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -97,6 +99,8 @@ internal object NativeLyricsSourceMenu {
         var savedElevation: Float = 0f
         var savedPopupBackground: Drawable? = null
         var savedAnimationStyle: Int = 0
+        var savedPopupHeight: Int = ViewGroup.LayoutParams.WRAP_CONTENT
+        var preferredAbove: Boolean = false
         var heightAnimator: ValueAnimator? = null
 
         val scrollView = MaxHeightMenuScrollView(context, maxHeightPx)
@@ -153,7 +157,7 @@ internal object NativeLyricsSourceMenu {
             clipToPadding = false
             installLiveGlassIfSupported()
             card.addView(scrollView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
             if (ValueAnimator.areAnimatorsEnabled()) {
                 card.alpha = 0f
             }
@@ -213,10 +217,11 @@ internal object NativeLyricsSourceMenu {
             val anchorLoc = IntArray(2)
             getLocationOnScreen(containerLoc)
             anchor.getLocationOnScreen(anchorLoc)
-            val style = if (anchorLoc[1] == 0 && anchor.height == 0 || containerLoc[1] >= anchorLoc[1]) {
-                GlassPopupMotion.Style.TOP_LEFT_MENU
-            } else {
-                GlassPopupMotion.Style.BOTTOM_LEFT_MENU
+            val style = when {
+                preferredAbove -> GlassPopupMotion.Style.BOTTOM_LEFT_MENU
+                anchorLoc[1] == 0 && anchor.height == 0 || containerLoc[1] >= anchorLoc[1] ->
+                    GlassPopupMotion.Style.TOP_LEFT_MENU
+                else -> GlassPopupMotion.Style.BOTTOM_LEFT_MENU
             }
             val controller = GlassPopupMotion.Controller(style, card)
             motion = controller
@@ -548,6 +553,7 @@ internal object NativeLyricsSourceMenu {
                         runCatching {
                             buildPopupLayout(menu, popup, anchor, anchorPages[anchor]?.get(), currentId, openSettings)
                             resizePopupAfterToggle(popup, menu, anchor)
+                            ensurePopupPlacementAfterShow(popup, menu, anchor)
                         }.onFailure { ModernXposedRuntime.log("lyrics source menu ownership recovery failed", it) }
                         return
                     }
@@ -571,6 +577,7 @@ internal object NativeLyricsSourceMenu {
                             }.onFailure { ModernXposedRuntime.log("lyrics source menu late host row sync failed", it) }
                         }
                     }
+                    ensurePopupPlacementAfterShow(popup, menu, anchor)
                 }
             })
         }
@@ -594,6 +601,7 @@ internal object NativeLyricsSourceMenu {
             menu.elevation = content.savedElevation
             popup.setBackgroundDrawable(content.savedPopupBackground)
             popup.animationStyle = content.savedAnimationStyle
+            popup.height = content.savedPopupHeight
             popup.contentView = menu
             return menu
         }
@@ -608,12 +616,18 @@ internal object NativeLyricsSourceMenu {
         return menu
     }
 
-    internal fun computeMaxMenuHeightPx(
+    internal data class MenuPlacement(
+        val openAbove: Boolean,
+        val maxHeightPx: Int,
+    )
+
+    internal fun resolveMenuPlacement(
         context: Context,
         anchor: View,
+        collapsedHeightPx: Int = 0,
         preferBelow: Boolean = true,
         popupTopY: Int? = null,
-    ): Int {
+    ): MenuPlacement {
         val metrics = context.resources.displayMetrics
         val screenH = metrics.heightPixels
         val density = metrics.density
@@ -621,22 +635,53 @@ internal object NativeLyricsSourceMenu {
         anchor.rootView?.getWindowVisibleDisplayFrame(visibleFrame)
         val visibleTop = if (visibleFrame.height() > 0) visibleFrame.top else 0
         val visibleBottom = if (visibleFrame.height() > 0) visibleFrame.bottom else screenH
+        val visibleH = (visibleBottom - visibleTop).coerceAtLeast(1)
         val loc = IntArray(2)
         anchor.getLocationOnScreen(loc)
         if (loc[1] <= 0 && anchor.height <= 0) {
-            return (screenH * 0.42f).toInt().coerceAtLeast((180 * density).toInt())
+            return MenuPlacement(
+                openAbove = false,
+                maxHeightPx = (screenH * 0.42f).toInt().coerceAtLeast((180 * density).toInt()),
+            )
         }
         val bottomMargin = (12 * density).toInt()
-        val topMargin = (24 * density).toInt()
-        val minBelowForDownward = (88 * density).toInt()
+        val topMargin = (20 * density).toInt()
         val topStart = popupTopY ?: (loc[1] + anchor.height)
         val belowSpace = (visibleBottom - topStart - bottomMargin).coerceAtLeast(0)
         val aboveSpace = (loc[1] - visibleTop - topMargin).coerceAtLeast(0)
-        if (preferBelow && belowSpace >= minBelowForDownward) {
-            return belowSpace
+        val isLandscape = metrics.widthPixels > metrics.heightPixels ||
+            context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val minBelow = if (isLandscape) {
+            maxOf(collapsedHeightPx + (48 * density).toInt(), (160 * density).toInt())
+        } else {
+            maxOf(collapsedHeightPx + (12 * density).toInt(), (108 * density).toInt())
         }
-        return minOf((screenH * 0.48f).toInt(), maxOf(aboveSpace, belowSpace)).coerceAtLeast((88 * density).toInt())
+        if (preferBelow && belowSpace >= minBelow) {
+            return MenuPlacement(openAbove = false, maxHeightPx = belowSpace)
+        }
+        if (aboveSpace > belowSpace) {
+            val aboveCap = minOf(aboveSpace, (visibleH * 0.68f).toInt())
+                .coerceAtLeast(minOf(aboveSpace, (120 * density).toInt()))
+                .coerceAtLeast((88 * density).toInt())
+            return MenuPlacement(openAbove = true, maxHeightPx = aboveCap)
+        }
+        val fallbackCap = minOf((visibleH * 0.48f).toInt(), maxOf(aboveSpace, belowSpace))
+            .coerceAtLeast((88 * density).toInt())
+        return MenuPlacement(openAbove = false, maxHeightPx = fallbackCap)
     }
+
+    internal fun computeMaxMenuHeightPx(
+        context: Context,
+        anchor: View,
+        preferBelow: Boolean = true,
+        popupTopY: Int? = null,
+    ): Int = resolveMenuPlacement(
+        context = context,
+        anchor = anchor,
+        collapsedHeightPx = 0,
+        preferBelow = preferBelow,
+        popupTopY = popupTopY,
+    ).maxHeightPx
 
     private fun wrapMenuIfOverflowing(
         popup: PopupWindow,
@@ -645,42 +690,45 @@ internal object NativeLyricsSourceMenu {
         forceWrap: Boolean = false,
     ) {
         val context = menu.context
-        val maxHeight = computeMaxMenuHeightPx(context, anchor, preferBelow = true)
         val maxWidth = (context.resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(1)
+        menu.measure(
+            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val placement = resolveMenuPlacement(
+            context = context,
+            anchor = anchor,
+            collapsedHeightPx = menu.measuredHeight,
+            preferBelow = true,
+        )
+        val maxHeight = placement.maxHeightPx
+        val initialHeight = minOf(menu.measuredHeight, maxHeight).coerceAtLeast(1)
         val existingContainer = popup.contentView as? GlassMenuPopupContainer
         if (existingContainer != null && existingContainer.tag == MENU_SCROLL_TAG && existingContainer.menu === menu) {
             existingContainer.scrollView.maxHeightPx = maxHeight
-            menu.measure(
-                View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            )
+            existingContainer.preferredAbove = placement.openAbove
             existingContainer.scrollView.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
-            popup.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            popup.height = initialHeight
             return
         }
         val existingWrapper = menu.parent as? MaxHeightMenuScrollView
         if (existingWrapper != null && existingWrapper.tag == MENU_SCROLL_TAG) {
             existingWrapper.maxHeightPx = maxHeight
-            menu.measure(
-                View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            )
             existingWrapper.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
-            popup.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            popup.height = initialHeight
             return
         }
         if (popup.isShowing) return
-        menu.measure(
-            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-        )
         if (!forceWrap && menu.measuredHeight <= maxHeight) return
+        val originalPopupHeight = popup.height
         val container = GlassMenuPopupContainer(context, menu, maxHeight, anchor).apply {
             tag = MENU_SCROLL_TAG
             savedBackground = menu.background
             savedElevation = menu.elevation
             savedPopupBackground = popup.background
             savedAnimationStyle = popup.animationStyle
+            savedPopupHeight = originalPopupHeight
+            preferredAbove = placement.openAbove
             scrollView.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
         }
         menu.background = null
@@ -693,7 +741,53 @@ internal object NativeLyricsSourceMenu {
         popup.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         popup.animationStyle = 0
         popup.contentView = container
-        popup.height = ViewGroup.LayoutParams.WRAP_CONTENT
+        popup.height = initialHeight
+    }
+
+    private fun ensurePopupPlacementAfterShow(
+        popup: PopupWindow,
+        menu: LinearLayout,
+        anchor: View,
+    ) {
+        if (!popup.isShowing) return
+        val container = popup.contentView as? GlassMenuPopupContainer ?: return
+        val context = menu.context
+        val density = context.resources.displayMetrics.density
+        val maxWidth = (context.resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(1)
+        menu.measure(
+            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        if (expandedMenus[menu] != true) {
+            val placement = resolveMenuPlacement(
+                context = context,
+                anchor = anchor,
+                collapsedHeightPx = menu.measuredHeight,
+                preferBelow = true,
+            )
+            container.scrollView.maxHeightPx = placement.maxHeightPx
+            container.preferredAbove = placement.openAbove
+        }
+        val targetH = minOf(menu.measuredHeight, container.scrollView.maxHeightPx).coerceAtLeast(1)
+        val wlp = container.rootView?.layoutParams as? WindowManager.LayoutParams ?: return
+        if (container.preferredAbove) {
+            val anchorWinLoc = IntArray(2)
+            val anchorScreenLoc = IntArray(2)
+            anchor.getLocationInWindow(anchorWinLoc)
+            anchor.getLocationOnScreen(anchorScreenLoc)
+            val visibleFrame = android.graphics.Rect()
+            anchor.rootView?.getWindowVisibleDisplayFrame(visibleFrame)
+            val visibleTop = if (visibleFrame.height() > 0) visibleFrame.top else 0
+            val winToScreenY = anchorScreenLoc[1] - anchorWinLoc[1]
+            val visibleTopInWin = (visibleTop - winToScreenY).coerceAtLeast(0)
+            val gapPx = (6 * density).toInt()
+            val topMargin = (20 * density).toInt()
+            val desiredY = (anchorWinLoc[1] - targetH - gapPx).coerceAtLeast(visibleTopInWin + topMargin)
+            if (wlp.y >= anchorWinLoc[1] - (targetH / 2) || popup.height != targetH) {
+                popup.update(wlp.x, desiredY, -1, targetH)
+                container.refreshBackdropPosition()
+            }
+        }
     }
 
     private fun glassRowRipple(density: Float): RippleDrawable = RippleDrawable(
@@ -978,22 +1072,34 @@ internal object NativeLyricsSourceMenu {
             contentBefore.getLocationOnScreen(oldLoc)
             anchor.getLocationOnScreen(anchorLoc)
         }
-        val anchoredBelow = !wasShowing || oldLoc[1] >= anchorLoc[1]
-        val minTop = (24 * density).toInt()
+        val wlp = contentBefore?.rootView?.layoutParams as? WindowManager.LayoutParams
+        val currentX = wlp?.x ?: oldLoc[0]
+        val currentY = wlp?.y ?: oldLoc[1]
+        val containerBefore = contentBefore as? GlassMenuPopupContainer
+        val anchoredBelow = if (containerBefore != null) {
+            !containerBefore.preferredAbove && (!wasShowing || oldLoc[1] >= anchorLoc[1])
+        } else {
+            !wasShowing || oldLoc[1] >= anchorLoc[1]
+        }
+        val visibleFrame = android.graphics.Rect()
+        anchor.rootView?.getWindowVisibleDisplayFrame(visibleFrame)
+        val visibleTop = if (visibleFrame.height() > 0) visibleFrame.top else 0
+        val visibleBottom = if (visibleFrame.height() > 0) visibleFrame.bottom else context.resources.displayMetrics.heightPixels
+        val visibleH = (visibleBottom - visibleTop).coerceAtLeast(1)
+        val minTop = visibleTop + (20 * density).toInt()
         val bottomMargin = (12 * density).toInt()
+        val oldBottomScreenY = if (wasShowing && oldHeight > 0) {
+            oldLoc[1] + oldHeight
+        } else {
+            anchorLoc[1] - (6 * density).toInt()
+        }
         val maxHeight = if (anchoredBelow && wasShowing) {
-            val visibleFrame = android.graphics.Rect()
-            anchor.rootView?.getWindowVisibleDisplayFrame(visibleFrame)
-            val visibleBottom = if (visibleFrame.height() > 0) {
-                visibleFrame.bottom
-            } else {
-                context.resources.displayMetrics.heightPixels
-            }
             (visibleBottom - oldLoc[1] - bottomMargin).coerceAtLeast((84 * density).toInt())
         } else if (anchoredBelow) {
             computeMaxMenuHeightPx(context = context, anchor = anchor, preferBelow = true)
         } else {
-            (oldLoc[1] + oldHeight - minTop).coerceAtLeast((120 * density).toInt())
+            val availAbove = (oldBottomScreenY - minTop).coerceAtLeast((120 * density).toInt())
+            minOf(availAbove, (visibleH * 0.72f).toInt().coerceAtLeast((120 * density).toInt()))
         }
         menu.measure(
             View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
@@ -1007,33 +1113,50 @@ internal object NativeLyricsSourceMenu {
             scroll.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
             if (!expanded) scroll.scrollTo(0, 0)
             scroll.requestLayout()
-            popup.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            if (!popup.isShowing) {
+                popup.height = targetHeight
+            }
         } else {
             wrapMenuIfOverflowing(popup, menu, anchor)
         }
         if (!popup.isShowing) return
+        container?.heightAnimator?.cancel()
         if (wasShowing && anchoredBelow) {
-            container?.heightAnimator?.cancel()
             if (container != null && oldHeight > 0 && oldHeight != targetHeight && ValueAnimator.areAnimatorsEnabled()) {
                 container.heightAnimator = ValueAnimator.ofInt(oldHeight, targetHeight).apply {
                     duration = 210L
                     interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
                     addUpdateListener { anim ->
                         if (popup.isShowing) {
-                            popup.update(oldLoc[0], oldLoc[1], -1, anim.animatedValue as Int)
+                            popup.update(currentX, currentY, -1, anim.animatedValue as Int)
                             container.refreshBackdropPosition()
                         }
                     }
                     start()
                 }
             } else {
-                popup.update(oldLoc[0], oldLoc[1], -1, targetHeight)
+                popup.update(currentX, currentY, -1, targetHeight)
                 container?.refreshBackdropPosition()
             }
         } else if (wasShowing && oldHeight > 0) {
-            val newY = (oldLoc[1] + oldHeight - targetHeight).coerceAtLeast(minTop)
-            popup.update(oldLoc[0], newY, -1, targetHeight)
-            container?.refreshBackdropPosition()
+            fun frameUpdateY(h: Int): Int = currentY + ((oldBottomScreenY - h).coerceAtLeast(minTop) - oldLoc[1])
+            if (container != null && oldHeight != targetHeight && ValueAnimator.areAnimatorsEnabled()) {
+                container.heightAnimator = ValueAnimator.ofInt(oldHeight, targetHeight).apply {
+                    duration = 210L
+                    interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+                    addUpdateListener { anim ->
+                        if (popup.isShowing) {
+                            val h = anim.animatedValue as Int
+                            popup.update(currentX, frameUpdateY(h), -1, h)
+                            container.refreshBackdropPosition()
+                        }
+                    }
+                    start()
+                }
+            } else {
+                popup.update(currentX, frameUpdateY(targetHeight), -1, targetHeight)
+                container?.refreshBackdropPosition()
+            }
         } else {
             popup.update(-1, targetHeight)
             container?.refreshBackdropPosition()

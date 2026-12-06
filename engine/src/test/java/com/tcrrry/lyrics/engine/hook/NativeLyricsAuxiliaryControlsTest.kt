@@ -2,8 +2,12 @@ package com.tcrrry.lyrics.engine.hook
 
 import android.app.Activity
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.content.res.Resources
+import android.graphics.Rect
+import android.util.DisplayMetrics
 import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
@@ -345,6 +349,7 @@ class NativeLyricsAuxiliaryControlsTest {
         val popup = PopupWindow(menu).apply {
             setBackgroundDrawable(originalPopupBg)
             animationStyle = 42
+            height = ViewGroup.LayoutParams.WRAP_CONTENT
         }
         val button = View(context).apply { id = 100 }
         NativeLyricsSourceMenu.installPopupHooks({ 123L }, {})
@@ -356,6 +361,7 @@ class NativeLyricsAuxiliaryControlsTest {
         val container = popup.contentView as? NativeLyricsSourceMenu.GlassMenuPopupContainer
         assertNotNull("Expected GlassMenuPopupContainer wrapping menu", container)
         assertTrue(container!!.card.clipToOutline)
+        assertTrue("Expected explicit measured pixel popup height, got ${popup.height}", popup.height > 0)
         assertEquals(0, popup.animationStyle)
         assertEquals(android.graphics.Color.TRANSPARENT, (popup.background as? android.graphics.drawable.ColorDrawable)?.color)
 
@@ -367,6 +373,66 @@ class NativeLyricsAuxiliaryControlsTest {
         assertSame(menu, popup.contentView)
         assertSame(originalPopupBg, popup.background)
         assertEquals(42, popup.animationStyle)
+        assertEquals(ViewGroup.LayoutParams.WRAP_CONTENT, popup.height)
+    }
+
+    @Test fun resolveMenuPlacementOpensAboveInLandscapeWhenAnchorNearBottom() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val metrics = DisplayMetrics().apply {
+            setTo(activity.resources.displayMetrics)
+            widthPixels = 2560
+            heightPixels = 1351
+            density = 2f
+        }
+        val config = Configuration(activity.resources.configuration).apply {
+            orientation = Configuration.ORIENTATION_LANDSCAPE
+        }
+        val landscapeResources = object : Resources(activity.assets, metrics, config) {
+            override fun getDisplayMetrics(): DisplayMetrics = metrics
+            override fun getConfiguration(): Configuration = config
+        }
+        val landscapeCtx = object : ContextWrapper(activity) {
+            override fun getResources(): Resources = landscapeResources
+        }
+        val anchor = object : View(landscapeCtx) {
+            override fun getLocationOnScreen(outLocation: IntArray) {
+                outLocation[0] = 360
+                outLocation[1] = 1200
+            }
+
+            override fun getWindowVisibleDisplayFrame(outRect: Rect) {
+                outRect.set(0, 0, 2560, 1351)
+            }
+        }
+        anchor.layout(0, 0, 80, 80)
+
+        val placement = NativeLyricsSourceMenu.resolveMenuPlacement(
+            context = landscapeCtx,
+            anchor = anchor,
+            collapsedHeightPx = 180,
+        )
+        assertTrue("Expected bottom-edge landscape anchor to open above", placement.openAbove)
+        assertTrue("Expected comfortable above height >= 400px, got ${placement.maxHeightPx}", placement.maxHeightPx >= 400)
+        assertTrue("Expected max height capped within aboveSpace <= 1160px, got ${placement.maxHeightPx}", placement.maxHeightPx <= 1160)
+    }
+
+    @Test fun resolveMenuPlacementStaysBelowInPortraitWhenSpaceComfortable() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val anchor = object : View(activity) {
+            override fun getLocationOnScreen(outLocation: IntArray) {
+                outLocation[0] = 16
+                outLocation[1] = 260
+            }
+        }
+        anchor.layout(0, 0, 40, 40)
+
+        val placement = NativeLyricsSourceMenu.resolveMenuPlacement(
+            context = activity,
+            anchor = anchor,
+            collapsedHeightPx = 92,
+        )
+        assertFalse("Expected portrait anchor with comfortable below room to stay below", placement.openAbove)
+        assertEquals(158, placement.maxHeightPx)
     }
 }
 private var pageFallbackToken: Any? = null

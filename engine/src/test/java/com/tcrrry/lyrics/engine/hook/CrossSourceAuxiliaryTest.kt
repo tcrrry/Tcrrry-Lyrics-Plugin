@@ -12,6 +12,29 @@ class CrossSourceAuxiliaryTest {
     private val primary = "<tt xmlns:itunes=\"urn\" itunes:timing=\"Line\"><body><div><p begin=\"1s\" end=\"3s\" itunes:key=\"L1\">君の声</p></div></body></tt>"
     private val source = DirectLyricsRepository.Result(lyrics = "[00:01.000]君の声", translatedLyrics = "[00:01.000]你的声音",
         romanizedLyrics = "[00:01.000]kimi no koe", source = "QQ音乐")
+    @Test fun sourceChangesAndRestartsPreserveAlignedAuxiliaryAndPreviousDocument() {
+        val directory = java.nio.file.Files.createTempDirectory("lyric-history").toFile()
+        try {
+            val cache = FileAutoLyricsCache(directory)
+            val translated = AutoLyricsCachePolicy.stampSource(CrossSourceAuxiliary.enrich(primary, source), "desktop-lyrics:网易云音乐")
+            assertTrue(cache.write(777, translated))
+            val newBody = primary.replace("L1", "native1")
+            val native = AutoLyricsCachePolicy.stampSource(newBody, "APPLE_NATIVE")
+            assertTrue(cache.write(777, native))
+            val restarted = FileAutoLyricsCache(directory)
+            val restored = restarted.enrichFromHistory(777, native)
+            assertEquals("你的声音", TtmlSubtitleTrack.subtitleValues(restored)[0])
+            assertEquals("kimi no koe", TtmlSubtitleTrack.subtitleValues(restored, true)[0])
+            assertEquals(native.substringAfter("<body>"), restored.substringAfter("<body>"))
+            assertEquals("APPLE_NATIVE", AutoLyricsCachePolicy.readSource(restored))
+            assertEquals(translated, java.io.File(directory, "history_777_previous.ttml").readText())
+            assertEquals(native.replace("君の声", "別の声"),
+                restarted.enrichFromHistory(777, native.replace("君の声", "別の声")))
+            assertTrue(restarted.delete(777))
+            assertFalse(directory.listFiles().orEmpty().any { it.name.startsWith("history_777_") })
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun nativeWordRowsWithoutParagraphStartStillReceiveOfflineReadings() {
         val context=org.robolectric.RuntimeEnvironment.getApplication()
         val raw="""<tt xmlns:itunes="urn" itunes:timing="Word"><body><div><p itunes:key="L1"><span begin="1s" end="2s">君の声</span></p></div></body></tt>"""

@@ -4,28 +4,37 @@ import android.content.Context
 import com.tcrrry.lyrics.sources.DirectLyricsRepository
 import com.tcrrry.lyrics.sources.SupplementTranslation
 import com.tcrrry.lyrics.engine.lyrics.ChineseSubtitlePolicy
+import com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
 /** Adds machine translation only where the selected provider has no translation. */
-internal class DesktopLyricsSupplement(private val context: Context) {
+internal class DesktopLyricsSupplement(
+    private val context: Context,
+    private val translate: (String, String, (JSONObject) -> Unit) -> Unit = { mode, payload, emit ->
+        if (mode == "offline") EmbeddedMlKit.initialize(context)
+        runBlocking { SupplementTranslation(context).translate(payload, emit) }
+    },
+) {
     data class Outcome(val result: DirectLyricsRepository.Result, val status: String, val retryable: Boolean = false)
     private data class TimedLine(val at: Long, val text: String)
     private val stamp = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]")
 
-    fun fill(result: DirectLyricsRepository.Result, mode: String): Outcome {
+    fun fill(result: DirectLyricsRepository.Result, mode: String,
+        estimated: List<DesktopLyricsTtmlConverter.TimedText> = emptyList(),
+    ): Outcome {
         if (mode !in setOf("offline", "api")) {
             return Outcome(result, "补充翻译已关闭")
         }
-        val original = lines(result.lyrics)
+        val original = if (estimated.isEmpty()) lines(result.lyrics) else estimated.map { TimedLine(it.start, it.text) }
         if (original.isEmpty()) return Outcome(result, "没有可补译的歌词")
         if (ChineseSubtitlePolicy.isChineseSong(original.map { it.text })) {
             return Outcome(result.copy(translatedLyrics = "", supplementalTranslationKind = "",
                 supplementalTranslationStarts = emptySet()), "中文歌词无需补译")
         }
-        val official = lines(result.translatedLyrics)
+        val official = if (estimated.isEmpty()) lines(result.translatedLyrics) else emptyList()
         val missing = original.withIndex().filter { (_, line) ->
             ChineseSubtitlePolicy.needsChineseTranslation(line.text) && official.none {
                 kotlin.math.abs(it.at - line.at) <= 1_200L &&
@@ -43,14 +52,11 @@ internal class DesktopLyricsSupplement(private val context: Context) {
         val generated = mutableMapOf<Int, String>()
         val missingIds = missing.map { it.index }.toSet()
         val attempt = runCatching {
-            if (mode == "offline") EmbeddedMlKit.initialize(context)
-            runBlocking {
-                SupplementTranslation(context).translate(payload.toString()) { row ->
-                    val id = row.optInt("id", -1)
-                    val text = row.optString("text").trim().replace(Regex("\\s+"), " ")
-                    if (id in missingIds) ChineseSubtitlePolicy.usable(original[id].text, text)
-                        ?.let { generated[id] = it }
-                }
+            translate(mode, payload.toString()) { row ->
+                val id = row.optInt("id", -1)
+                val text = row.optString("text").trim().replace(Regex("\\s+"), " ")
+                if (id in missingIds) ChineseSubtitlePolicy.usable(original[id].text, text)
+                    ?.let { generated[id] = it }
             }
         }
         val status = when {

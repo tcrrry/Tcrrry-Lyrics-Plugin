@@ -174,6 +174,41 @@ public final class LibraryPlaylistReader {
         }
     }
 
+    public List<PlaylistModels.PlaylistTrack> readAlbumTracksFromItem(Object albumCollectionItem) throws Exception {
+        if (albumCollectionItem == null || host.queryItemsFromAlbumMethod == null) {
+            return new ArrayList<>();
+        }
+        Object ml = getReadyMediaLibrary();
+        Object itemInfo = host.itemInfoFromCollectionItemMethod.invoke(null, albumCollectionItem);
+        if (itemInfo == null) {
+            return new ArrayList<>();
+        }
+        Object results = null;
+        try {
+            Object itemBuilder = host.itemQueryBuilderCtor.newInstance();
+            Object itemParams = host.itemQueryBuildMethod.invoke(itemBuilder);
+            Object single = host.queryItemsFromAlbumMethod.invoke(ml, itemInfo, itemParams);
+            results = host.blockingGetMethod.invoke(single);
+            if (results == null) {
+                return new ArrayList<>();
+            }
+            int count = (Integer) host.resultsCountMethod.invoke(results);
+            List<PlaylistModels.PlaylistTrack> tracks = new ArrayList<>(Math.max(0, count));
+            for (int i = 0; i < count; i++) {
+                Object item = host.resultsItemAtMethod.invoke(results, i);
+                if (item != null) {
+                    tracks.add(readTrack(i + 1, item));
+                }
+            }
+            return tracks;
+        } finally {
+            if (results != null) {
+                safeReleaseResults(results);
+            }
+            safeReleaseItemInfo(itemInfo);
+        }
+    }
+
     private static int matchPriority(
             PlaylistModels.PlaylistSummary summary,
             long persistentId,

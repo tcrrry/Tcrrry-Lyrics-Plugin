@@ -15,6 +15,23 @@ internal object NativeLyricsAuxiliaryControls {
     private val TRANSLATION = "tcrrry_auxiliary_translation"
     @Volatile internal var documentFallback: ((Any) -> String?)? = null
 
+    private fun isHost1629(): Boolean =
+        PluginLifetime.alive &&
+            PluginLifetime.context.hostVersionCode == 1629L &&
+            PluginLifetime.context.hostVersionName == "7.1.0-beta"
+
+    internal fun setterClassName(host1629: Boolean = isHost1629()): String =
+        if (host1629) "h7c" else NativeLyricsHostContract.className("ja.i0")
+
+    internal fun adapterFieldName(host1629: Boolean = isHost1629()): String =
+        if (host1629) "j0" else "p0"
+
+    internal fun predicateMethodNames(host1629: Boolean = isHost1629()): List<Pair<String, Boolean>> =
+        if (host1629) listOf("r2" to true, "s2" to false) else listOf("t2" to true, "u2" to false)
+
+    internal fun availabilityEvaluatorName(host1629: Boolean = isHost1629()): String =
+        if (host1629) "G2" else "F2"
+
     internal class State(private val model: Any, val lookup: NativeSubtitleLookup, private val context: Context? = null) {
         private fun live(pronunciation: Boolean, available: Boolean): Any {
             val name = "get${if (pronunciation) "Pronunciation" else "Translation"}${if (available) "Available" else "Selected"}LiveResult"
@@ -34,7 +51,7 @@ internal object NativeLyricsAuxiliaryControls {
         fun select(pronunciation: Boolean, selected: Boolean): Boolean {
             // Use the same native UI setter as Apple's own menu, so the choice survives
             // switching songs and restarting. Never read/write the host preference files.
-            val setter = model.javaClass.classLoader!!.lyricsClass("ja.i0")
+            val setter = model.javaClass.classLoader!!.loadClass(setterClassName())
                 .getDeclaredMethod(if (pronunciation) "m" else "n", Boolean::class.javaPrimitiveType)
             val applyNative = { setter.invoke(null, selected); Unit }
             return if (pronunciation && context != null) NativeLyricsEmphasisVisibility.choose(context, selected, applyNative)
@@ -44,14 +61,16 @@ internal object NativeLyricsAuxiliaryControls {
             (if (pronunciation) lookup.hasPronunciation else lookup.hasTranslation) ||
                 live(pronunciation, true).let { it.javaClass.getMethod("getValue").invoke(it) == true }
         fun synchronize() {
-            if (context != null) restorePronunciation(context, model)
+            context?.let { ctx -> runCatching { restorePronunciation(ctx, model) } }
             for (pronunciation in listOf(false, true)) {
                 if (!available(pronunciation)) continue
-                val availability = live(pronunciation, true)
-                if (availability.javaClass.getMethod("getValue").invoke(availability) != true) write(availability, true)
-                // F2 may have set adapter d/e to false even while the user's selected
-                // LiveData remains true. Replaying that selection invokes native observers.
-                write(live(pronunciation, false), selected(pronunciation))
+                runCatching {
+                    val availability = live(pronunciation, true)
+                    if (availability.javaClass.getMethod("getValue").invoke(availability) != true) write(availability, true)
+                    // F2/G2 may have set adapter d/e to false even while the user's selected
+                    // LiveData remains true. Replaying that selection invokes native observers.
+                    write(live(pronunciation, false), selected(pronunciation))
+                }
             }
         }
     }
@@ -78,7 +97,7 @@ internal object NativeLyricsAuxiliaryControls {
         val live = model.javaClass.getMethod("getPronunciationSelectedLiveResult").invoke(model) ?: return
         if (live.javaClass.getMethod("getValue").invoke(live) == desired) return
         // Use the already verified native menu setter; never edit host files.
-        model.javaClass.classLoader!!.lyricsClass("ja.i0")
+        model.javaClass.classLoader!!.loadClass(setterClassName())
             .getDeclaredMethod("m", Boolean::class.javaPrimitiveType).invoke(null, desired)
         if (live.javaClass.getMethod("getValue").invoke(live) != desired) {
             // Some native configuration notifications are asynchronous. Bring
@@ -97,7 +116,7 @@ internal object NativeLyricsAuxiliaryControls {
     fun forceRebindVisiblePage(page: Any) {
         synchronize(page)
         runCatching {
-            val adapterField = page.javaClass.lyricsDeclaredField("p0").apply { isAccessible = true }
+            val adapterField = page.javaClass.lyricsDeclaredField(adapterFieldName()).apply { isAccessible = true }
             val adapter = adapterField.get(page) ?: return@runCatching
             adapter.javaClass.lyricsMethod("g").invoke(adapter)
         }.onFailure { ModernXposedRuntime.log("auxiliary adapter refresh skipped", it) }
@@ -108,8 +127,8 @@ internal object NativeLyricsAuxiliaryControls {
             val fragment = loader.lyricsClass("com.apple.android.music.player.fragment.PlayerLyricsViewFragment")
             val pointer = loader.lyricsClass("com.apple.android.music.ttml.javanative.model.SongInfo\$SongInfoPtr")
             // I2 consults these Java predicates while creating an adapter. A replay
-            // after F2 alone is too early when no adapter exists yet on first open.
-            for ((name, pronunciation) in listOf("t2" to true, "u2" to false)) {
+            // after F2/G2 alone is too early when no adapter exists yet on first open.
+            for ((name, pronunciation) in predicateMethodNames()) {
                 ModernXposedRuntime.hookMethod(fragment.getDeclaredMethod(name, pointer), object : ModernMethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || param.args[0] == null) return
@@ -122,7 +141,7 @@ internal object NativeLyricsAuxiliaryControls {
                     }
                 })
             }
-            ModernXposedRuntime.hookMethod(fragment.getDeclaredMethod("F2", pointer), object : ModernMethodHook() {
+            ModernXposedRuntime.hookMethod(fragment.getDeclaredMethod(availabilityEvaluatorName(), pointer), object : ModernMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null || param.args[0] == null) return
                     runCatching {
@@ -137,6 +156,8 @@ internal object NativeLyricsAuxiliaryControls {
     internal fun restoreMenu(menu: LinearLayout) {
         (0 until menu.childCount).map(menu::getChildAt).filter { it.tag in setOf(PRONUNCIATION, TRANSLATION) }.forEach(menu::removeView)
         nativeRows.remove(menu)?.forEachIndexed { index, view ->
+            view.visibility = View.VISIBLE
+            view.alpha = 1f
             if (view.parent == null) menu.addView(view, index.coerceAtMost(menu.childCount))
         }
     }

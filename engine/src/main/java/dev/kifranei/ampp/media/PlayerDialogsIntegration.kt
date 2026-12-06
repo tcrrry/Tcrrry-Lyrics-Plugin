@@ -1,5 +1,6 @@
 package dev.kifranei.ampp.media
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
@@ -46,6 +47,7 @@ internal class PlayerDialogsIntegration(
         val confirmationOwners = IdentityHashMap<Any, Dialog>()
         val surfaces = IdentityHashMap<Dialog, Surface>()
         val bypass = ThreadLocal<Dialog?>()
+        val dismissBypass = ThreadLocal<Dialog?>()
         fun nativeShow(dialog: Dialog) {
             bypass.set(dialog)
             try { dialog.show() } finally { bypass.remove() }
@@ -125,16 +127,33 @@ internal class PlayerDialogsIntegration(
                     }
                 }
             }, scope))
-            check(MediaRuntime.observeMethod(Dialog::class.java.getDeclaredMethod("dismiss"), object : PluginMethodHook() {
+            check(MediaRuntime.hookMethod(Dialog::class.java.getDeclaredMethod("dismiss"), object : PluginMethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val dialog = param.thisObject as? Dialog ?: return
+                    if (dismissBypass.get() === dialog) return
+                    val surface = surfaces[dialog] ?: return
+                    if (!surface.canAnimateDismiss()) return
+                    param.result = null
+                    surface.animateDismiss {
+                        dismissBypass.set(dialog)
+                        try {
+                            if (dialog.isShowing) dialog.dismiss()
+                        } finally {
+                            dismissBypass.remove()
+                        }
+                    }
+                }
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    surfaces.remove(param.thisObject)?.close()
-                    confirmationOwners.entries.removeAll { it.value === param.thisObject }
-                    sleepOwners.entries.removeAll { it.value === param.thisObject }
+                    val dialog = param.thisObject as? Dialog ?: return
+                    if (surfaces[dialog]?.isDismissing == true && dialog.isShowing) return
+                    surfaces.remove(dialog)?.close()
+                    confirmationOwners.entries.removeAll { it.value === dialog }
+                    sleepOwners.entries.removeAll { it.value === dialog }
                 }
             }, scope))
             scope.onClose {
                 surfaces.values.toList().forEach(Surface::close)
-                surfaces.clear(); sleepOwners.clear(); confirmationOwners.clear(); bypass.remove()
+                surfaces.clear(); sleepOwners.clear(); confirmationOwners.clear(); bypass.remove(); dismissBypass.remove()
             }
             scope.activate()
             val label = when {
@@ -163,7 +182,11 @@ internal class PlayerDialogsIntegration(
         private val listBackground = list?.background
         private val styled = IdentityHashMap<View, () -> Unit>()
         private val backgrounds = IdentityHashMap<View, android.graphics.drawable.Drawable?>()
-        private val root = FrameLayout(activity).apply { setOnClickListener { dialog.cancel() } }
+        private val scrim = ColorDrawable(Color.BLACK).apply { alpha = 0 }
+        private val root = FrameLayout(activity).apply {
+            background = scrim
+            setOnClickListener { dialog.cancel() }
+        }
         private val card = FrameLayout(activity).apply {
             isClickable = true
             background = GradientDrawable().apply { setColor(Color.TRANSPARENT); cornerRadius = dp(32).toFloat() }
@@ -177,6 +200,12 @@ internal class PlayerDialogsIntegration(
             clipToOutline = true
             clipChildren = true
         }
+        private val motion = GlassPopupMotion.Controller(
+            GlassPopupMotion.Style.CENTER_CARD,
+            card,
+            scrim,
+            scrimMaxAlpha = 46,
+        )
         private val glass = PluginGlassHostView(MediaRuntime.glassContext(activity), bleedDp = 0)
         // Live PixelCopy like More menu / audio-quality: blur tracks the player behind the popup.
         private val backdrop = DialogWindowBackdrop(activity, glass, live = true)
@@ -192,6 +221,7 @@ internal class PlayerDialogsIntegration(
         private val cleanup: MenuSurfaceCleanup = MenuSurfaceCleanup(
             defer = { action -> main.post { action() } },
             stop = {
+                motion.cancel()
                 root.removeOnAttachStateChangeListener(attached)
                 tree?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw); tree = null
                 backdrop.close()
@@ -211,6 +241,15 @@ internal class PlayerDialogsIntegration(
                 window.setBackgroundDrawable(background); window.attributes = attributes
             },
         )
+        val isDismissing: Boolean get() = motion.isDismissing
+        fun canAnimateDismiss(): Boolean =
+            mounted && !closed && card.isAttachedToWindow && !activity.isFinishing &&
+                !activity.isDestroyed && ValueAnimator.areAnimatorsEnabled()
+        fun animateDismiss(onComplete: () -> Unit) {
+            root.isClickable = false
+            card.isClickable = false
+            motion.conceal(onComplete)
+        }
         init {
             glass.content {
                 if (list == null) GlassDeleteConfirmation(backdrop, title, message, actions)
@@ -222,6 +261,7 @@ internal class PlayerDialogsIntegration(
         fun capture(ready: (Boolean) -> Unit) = backdrop.capture(ready)
         fun mount() {
             check(!closed)
+            motion.prepareHidden()
             mounted = true
             list?.let {
                 listParent?.removeView(it)
@@ -232,12 +272,14 @@ internal class PlayerDialogsIntegration(
             root.addOnAttachStateChangeListener(attached)
             content.addView(root, ViewGroup.LayoutParams(-1, -1))
             window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            window.setWindowAnimations(0); window.setDimAmount(.18f)
+            window.setWindowAnimations(0)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window.setDimAmount(0f)
             window.setGravity(Gravity.FILL); window.setLayout(-1, -1)
         }
         private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).roundToInt()
         private fun layout() {
-            if (closed || root.width <= 0 || root.height <= 0) return
+            if (closed || motion.isDismissing || root.width <= 0 || root.height <= 0) return
             root.getLocationOnScreen(position)
             val insets = root.rootWindowInsets?.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             val top = ((insets?.top ?: 0) - position[1]).coerceAtLeast(0)
@@ -272,6 +314,7 @@ internal class PlayerDialogsIntegration(
                     styleChildren(row)
                 }
             }
+            motion.revealIfNeeded(width, height)
         }
         private fun styleChildren(view: View) {
             if (view is TextView || view is ImageView) {

@@ -22,7 +22,7 @@ internal object LyricsCacheStorage {
         revision.incrementAndGet()
     }
     private fun files(context: Context): List<File> =
-        automaticDirectory(context).listFiles()?.filter { it.isFile && it.name.matches(Regex("lyric_[1-9][0-9]*\\.ttml")) }.orEmpty() +
+        automaticDirectory(context).listFiles()?.filter { it.isFile && it.name.matches(Regex("(?:lyric_[1-9][0-9]*|history_[1-9][0-9]*_[a-z0-9]+)\\.ttml")) }.orEmpty() +
             File(context.pluginFilesDir, "tcrrry-lyrics-history").listFiles()
                 ?.filter { it.isFile && it.name.matches(Regex("[1-9][0-9]*\\.json")) }.orEmpty()
     fun bytes(context: Context): Long = synchronized(lock) { files(context).sumOf(File::length) }
@@ -38,6 +38,14 @@ internal object LyricsCacheStorage {
     fun clear(context: Context): Long = synchronized(lock) {
         revision.incrementAndGet()
         evict(files(context), 0L)
+    }
+    fun deleteSong(context: Context, appleMusicId: Long): Long = synchronized(lock) {
+        if (appleMusicId > 0L) {
+            revision.incrementAndGet()
+            FileAutoLyricsCache(automaticDirectory(context)).delete(appleMusicId)
+            File(context.pluginFilesDir, "tcrrry-lyrics-history/$appleMusicId.json").delete()
+        }
+        bytes(context)
     }
     internal fun evict(files: List<File>, budget: Long): Long {
         var size = files.sumOf(File::length)

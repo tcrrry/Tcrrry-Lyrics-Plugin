@@ -26,6 +26,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import androidx.core.content.ContextCompat;
 import dev.amenhancer.plugin.api.PluginCall;
 import dev.amenhancer.plugin.api.PluginContext;
 import dev.amenhancer.plugin.api.PluginHook;
@@ -61,7 +62,7 @@ public final class HardenedSleepTimer {
     private static final int MAX_DIAGNOSTICS = 20;
 
     private final PluginContext runtime;
-    private final HostContract host;
+    private final SleepTimerHostContract host;
     private final Application app;
     private final SharedPreferences prefs;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -91,7 +92,7 @@ public final class HardenedSleepTimer {
     private PowerManager.WakeLock stopWakeLock;
     private AudioFocusRequest activeAudioFocusRequest;
 
-    public HardenedSleepTimer(PluginContext runtime, HostContract host, SharedPreferences prefs) {
+    public HardenedSleepTimer(PluginContext runtime, SleepTimerHostContract host, SharedPreferences prefs) {
         this.runtime = runtime;
         this.host = host;
         this.app = runtime.getApplication();
@@ -801,11 +802,7 @@ public final class HardenedSleepTimer {
             }
         };
         IntentFilter filter = new IntentFilter(ACTION_SLEEP_TIMER_FIRE);
-        if (Build.VERSION.SDK_INT >= 33) {
-            app.registerReceiver(alarmReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            app.registerReceiver(alarmReceiver, filter);
-        }
+        ContextCompat.registerReceiver(app, alarmReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
     }
 
     private void unregisterAlarmReceiver() {

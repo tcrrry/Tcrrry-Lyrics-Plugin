@@ -1,5 +1,6 @@
 package dev.kifranei.ampp.media
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Application
 import android.app.Dialog
@@ -30,6 +31,7 @@ internal class AudioQualityIntegration(
         check(listOf(badgeId, titleId, encodingId, sourceId).all { it != 0 })
         val scope = PluginScope()
         val bypass = ThreadLocal<Dialog?>()
+        val dismissBypass = ThreadLocal<Dialog?>()
         val bindingType = application.classLoader.loadClass(names.getString("bindingClass"))
         val getBinding = bindingType.getDeclaredMethod(names.getString("bindingLookupMethod"), View::class.java)
         val executeBindings = bindingType.getDeclaredMethod(names.getString("bindingExecuteMethod"))
@@ -94,6 +96,33 @@ internal class AudioQualityIntegration(
                     }
                 }
             }, scope))
+            check(MediaRuntime.hookMethod(Dialog::class.java.getDeclaredMethod("dismiss"), object : PluginMethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val dialog = param.thisObject as? Dialog ?: return
+                    if (dismissBypass.get() === dialog || !dialog.isShowing) return
+                    val handle = AudioQualityGlassFeature.dismissHandler(dialog) ?: return
+                    val act = activity(dialog.context)
+                    if (act == null || act.packageName != build.packageName || act.isFinishing || act.isDestroyed) return
+                    if (!ValueAnimator.areAnimatorsEnabled()) return
+                    param.result = null
+                    handle.animate {
+                        dismissBypass.set(dialog)
+                        try {
+                            if (dialog.isShowing) dialog.dismiss()
+                        } finally {
+                            dismissBypass.remove()
+                        }
+                    }
+                }
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val dialog = param.thisObject as? Dialog ?: return
+                    if (AudioQualityGlassFeature.dismissHandler(dialog)?.isDismissing?.invoke() == true && dialog.isShowing) {
+                        return
+                    }
+                    AudioQualityGlassFeature.unregisterDismissHandler(dialog)
+                }
+            }, scope))
+            scope.onClose { dismissBypass.remove() }
             scope.activate()
             return TargetCapabilityInstall.Active("Native audio-quality disclosure presentation hook installed")
         } catch (error: Throwable) { scope.close(); throw error }

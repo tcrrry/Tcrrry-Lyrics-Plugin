@@ -182,7 +182,7 @@ class TcrrrySettingsLayoutAndroidTest {
         val body = page(activity)
         openMenu(body, "更多工具")
         val tools = ShadowAlertDialog.getLatestAlertDialog()
-        assertTrue(texts(tools.window!!.decorView).single { it.text == "歌词缓存" }.performClick())
+        openMenu(tools.window!!.decorView, "歌词缓存")
         val dialog = ShadowAlertDialog.getLatestAlertDialog()
         val contents = dialog.window!!.decorView
         assertTrue(texts(contents).any { it.text == "缓存上限 · 64 MB" })
@@ -768,6 +768,39 @@ class TcrrrySettingsLayoutAndroidTest {
 
         dialog.dismiss()
         tools.dismiss()
+        activity.finish()
+    }
+
+    @Test fun moreToolsShowsUnifiedCacheMenuRowAndInlineSegmentsInPreferences() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+        val main = page(activity)
+
+        openMenu(main, "歌词偏好")
+        val prefsRoot = ShadowAlertDialog.getLatestAlertDialog().window!!.decorView
+        val prefSegments = views(prefsRoot).filterIsInstance<SettingsSegmentedControl>()
+        assertTrue(prefSegments.any { it.heading == "匹配优先级" && it.inlineGlass })
+        assertTrue(prefSegments.any { it.heading == "发音排版" && it.inlineGlass })
+        ShadowAlertDialog.getLatestAlertDialog().dismiss()
+
+        openMenu(main, "更多工具")
+        val toolsDialog = ShadowAlertDialog.getLatestAlertDialog()
+        val toolsRoot = toolsDialog.window!!.decorView
+        val cacheRow = views(toolsRoot).single {
+            it.isClickable && it.contentDescription?.toString()?.startsWith("歌词缓存，") == true
+        }
+        val rowTexts = texts(cacheRow).map { it.text.toString() }
+        assertTrue("歌词缓存" in rowTexts)
+        assertTrue(rowTexts.any { it.contains("管理详情与清理") })
+        assertTrue("›" in rowTexts)
+
+        assertTrue(cacheRow.performClick())
+        val cacheDialog = ShadowAlertDialog.getLatestAlertDialog()
+        assertNotSame(toolsDialog, cacheDialog)
+        val cacheTexts = texts(cacheDialog.window!!.decorView).map { it.text.toString() }
+        assertTrue("缓存详情" in cacheTexts)
+        assertTrue("清理歌词缓存" in cacheTexts)
+        cacheDialog.dismiss()
+        toolsDialog.dismiss()
         activity.finish()
     }
 }

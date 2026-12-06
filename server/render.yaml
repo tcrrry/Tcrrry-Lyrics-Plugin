@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: tcrrry-listen-together
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install --omit=dev
+    startCommand: node room-server.mjs
+    healthCheckPath: /group/healthz
+    envVars:
+      - key: LISTEN_TOGETHER_HOST
+        value: 0.0.0.0

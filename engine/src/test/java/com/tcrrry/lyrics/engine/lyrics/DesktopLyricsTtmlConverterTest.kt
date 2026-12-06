@@ -13,6 +13,42 @@ import org.xml.sax.InputSource
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(manifest = org.robolectric.annotation.Config.NONE, sdk = [35])
 class DesktopLyricsTtmlConverterTest {
+    @Test fun untimedLyricsShareEstimatedRowsWithTranslationAndJapanesePronunciation() {
+        val result = DirectLyricsRepository.Result(
+            source = "网易云音乐",
+            lyrics = "[ti:歌]\n明日へ行こう\nWelcome home\n明日へ行こう",
+            translatedLyrics = "[00:00.000]无从对齐的旧译文",
+            romanizedLyrics = "[00:00.000]unrelated",
+        )
+        val duration = 12_000L
+        val rows = DesktopLyricsTtmlConverter.estimatedLines(result, duration)
+        assertEquals(listOf(0L, 4_000L, 8_000L), rows.map { it.start })
+        val supplement = com.tcrrry.lyrics.engine.hook.DesktopLyricsSupplement(
+            org.robolectric.RuntimeEnvironment.getApplication(),
+        ) { mode, payload, emit ->
+            assertEquals("offline", mode)
+            val input = org.json.JSONArray(payload)
+            assertEquals(3, input.length())
+            assertEquals("明日へ行こう", input.getJSONObject(2).getString("text"))
+            emit(org.json.JSONObject().put("id", 0).put("text", "走向明天"))
+            emit(org.json.JSONObject().put("id", 2).put("text", "朝明天前进"))
+        }
+        val translated = supplement.fill(result, "offline", rows).result
+        val enriched = JapanesePronunciationSupplement.fill(translated, rows)
+        assertEquals(setOf(0L, 8_000L), enriched.supplementalPronunciationStarts)
+        val ttml = requireNotNull(DesktopLyricsTtmlConverter.convert(enriched, duration))
+        val presentation = requireNotNull(DesktopLyricsPresentation.fromTtml(ttml))
+        assertTrue(presentation.detail().startsWith("无时间戳估算"))
+        assertTrue(presentation.offlineTranslation)
+        assertTrue(presentation.offlinePronunciation)
+        assertTrue(ttml.contains("for=\"L1\">走向明天"))
+        assertTrue(ttml.contains("for=\"L3\">朝明天前进"))
+        assertFalse(ttml.contains("无从对齐的旧译文"))
+        assertFalse(ttml.contains("unrelated"))
+        val timed = requireNotNull(DesktopLyricsTtmlConverter.convert(result.copy(lyrics = "[00:02.000]明日へ行こう")))
+        assertFalse(requireNotNull(DesktopLyricsPresentation.fromTtml(timed)).estimatedTiming)
+    }
+
     @Test fun actualZeroDurationQqSeparatorsRemainAvailableToOpeningCreditDetection() {
         val raw = requireNotNull(javaClass.getResource("/lyrics/opening-credits-qq-hua-zhong-lai.qrc")).readText()
         val repository = DirectLyricsRepository()
@@ -399,6 +435,24 @@ class DesktopLyricsTtmlConverterTest {
         val late = requireNotNull(DesktopLyricsTtmlConverter.convert(result, 20000L, -1500))
         assertTrue(early.contains("<span begin=\"0:08.500\" end=\"0:09.500\">hel</span>"))
         assertTrue(late.contains("<span begin=\"0:11.500\" end=\"0:12.500\">hel</span>"))
+    }
+
+    @Test fun primaryPronunciationPreservesSyllableTimingAndPerLineFallbackAcrossSong() {
+        val wordLine1 = "[1000,4000](1000,300,0)忘(1300,250,0)れ(1550,250,0)ら(1800,250,0)れ(2050,250,0)た(2300,300,0)ら(2600,100,0) (2700,250,0)そ(2950,150,0)ん(3100,250,0)な(3350,600,0)都合(3950,250,0)良(4200,250,0)く(4450,250,0)な(4700,300,0)い"
+        val wordLine2 = "[6000,2000](6000,1000,0)好き(7000,1000,0)だ"
+        val result = DirectLyricsRepository.Result(
+            source = "QQ音乐",
+            lyrics = "[00:01.000]忘れられたら そんな都合良くない\n[00:06.000]好きだ",
+            wordLyrics = "$wordLine1\n$wordLine2",
+            romanizedLyrics = "[00:01.000]wasureraretara sonna tsugouyokunai\n[00:06.000]unrelated reading",
+        )
+        val ttml = requireNotNull(DesktopLyricsTtmlConverter.convert(result, primaryPronunciation = true, smoothShortUnits = false))
+        assertEquals(TtmlTimingMode.WORD, com.tcrrry.lyrics.engine.hook.TtmlTimingPolicy.modeOf(ttml))
+        assertTrue(ttml.contains("<span begin=\"0:01.000\" end=\"0:01.300\">wasu</span><span"))
+        assertTrue(ttml.contains(">ra</span> <span"))
+        assertTrue(ttml.contains(">tsugou</span><span"))
+        assertTrue(ttml.contains("<span begin=\"0:06.000\" end=\"0:08.000\">unrelated reading</span>"))
+        assertEquals("忘れられたら そんな都合良くない", com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(ttml, true)[0])
     }
 
 }

@@ -79,10 +79,10 @@ class DialogWindowBackdrop(
 
     private fun screenOrigin(): Pair<Float, Float> {
         source.getLocationOnScreen(sourcePosition)
-        // CoordinatorLayout can move the material without changing Compose-local
-        // coordinates or invalidating its cached draw layer.
+        // CoordinatorLayout can move the material and reveal/dismiss animators scale it;
+        // sample unscaled layout coordinates so the glass refraction stays locked.
         val composeRoot = (consumer as? PluginGlassHostView)?.compose ?: consumer
-        composeRoot.getLocationOnScreen(targetPosition)
+        layoutPositionOnScreen(composeRoot, targetPosition)
         return WindowBackdropGeometry.origin(sourcePosition[0], sourcePosition[1],
             targetPosition[0], targetPosition[1], 0f, 0f)
     }
@@ -143,4 +143,22 @@ class DialogWindowBackdrop(
     }
 
     private fun recycle() { bitmaps.forEach { if (!it.isRecycled) it.recycle() } }
+
+    companion object {
+        /** Return view screen coordinates ignoring render-time scale/translation transforms. */
+        internal fun layoutPositionOnScreen(view: View, result: IntArray) {
+            var node = view
+            var x = 0
+            var y = 0
+            while (true) {
+                val parent = node.parent as? View ?: break
+                x += node.left - parent.scrollX
+                y += node.top - parent.scrollY
+                node = parent
+            }
+            node.getLocationOnScreen(result)
+            result[0] += x
+            result[1] += y
+        }
+    }
 }

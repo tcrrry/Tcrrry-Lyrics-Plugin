@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
+import com.tcrrry.lyrics.listentogether.ListenTogetherManager
 import java.lang.reflect.Method
 import java.util.WeakHashMap
 
@@ -445,6 +446,10 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(maybeStart, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
+                        if (ListenTogetherManager.shouldSuspendLocalMix()) {
+                            param.result = false
+                            return
+                        }
                         if (!runtimeEnabled) {
                             if (crossfadeStateApplied && !crossfadeInProgress) {
                                 param.result = false
@@ -511,7 +516,7 @@ internal class AutoTransitionIntegration(
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        if (param.throwable != null || !runtimeEnabled) return
+                        if (param.throwable != null || !runtimeEnabled || ListenTogetherManager.shouldSuspendLocalMix()) return
                         if (param.result == false && (activePlan?.durationSec ?: 1) > 0) {
                             val fc = param.thisObject
                             val rPos = (param.args.getOrNull(2) as? Long) ?: 0L
@@ -581,6 +586,10 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(isEnabled, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
+                        if (ListenTogetherManager.shouldSuspendLocalMix()) {
+                            param.result = false
+                            return
+                        }
                         if (!runtimeEnabled) {
                             if (crossfadeStateApplied && !crossfadeInProgress) {
                                 param.result = false
@@ -649,7 +658,8 @@ internal class AutoTransitionIntegration(
                 var lastRepeatLogMs = 0L
                 MediaRuntime.hookMethod(samePeriodMethod, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.throwable != null || !runtimeEnabled || !allowSingleRepeat()) return
+                        if (param.throwable != null || !runtimeEnabled || !allowSingleRepeat() ||
+                            ListenTogetherManager.shouldSuspendLocalMix()) return
                         param.result = false
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (now - lastRepeatLogMs > 10_000L) {
@@ -669,6 +679,10 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(canFadeMethod, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
+                        if (ListenTogetherManager.shouldSuspendLocalMix()) {
+                            param.result = false
+                            return
+                        }
                         if (!runtimeEnabled) {
                             if (crossfadeStateApplied && !crossfadeInProgress) {
                                 param.result = false
@@ -687,7 +701,7 @@ internal class AutoTransitionIntegration(
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        if (param.throwable != null || !runtimeEnabled) return
+                        if (param.throwable != null || !runtimeEnabled || ListenTogetherManager.shouldSuspendLocalMix()) return
                         if (param.result != false) return
                         val outHolder = param.args.getOrNull(0)
                         val inHolder = param.args.getOrNull(1)

@@ -36,6 +36,10 @@ with zipfile.ZipFile(plugin,'w',zipfile.ZIP_DEFLATED) as package:
     for name in [f'docs/RELEASE-{version}.md', 'docs/NO-LYRICS-SPINNER-1807802486.md', 'docs/QQ-INCOMPLETE-1669861760.md']:
         if (ROOT/name).exists():
             package.write(ROOT/name,'assets/documentation/'+Path(name).name)
+    if (ROOT / 'docs/LYRICKT-UPSTREAM.json').is_file():
+        package.write(ROOT/'docs/LYRICKT-UPSTREAM.json','assets/documentation/LYRICKT-UPSTREAM.json')
+    if 'lyrickt-preview' in version and (ROOT/'docs/LYRICKT-VALIDATION.md').is_file():
+        package.write(ROOT/'docs/LYRICKT-VALIDATION.md','assets/documentation/LYRICKT-VALIDATION.md')
     if '-ruby-' in version:
         package.write(ROOT/'docs/RUBY-TRIAL.md','assets/documentation/RUBY-TRIAL.md')
 assert plugin.stat().st_size<128*1024**2
@@ -47,7 +51,7 @@ source=out/f'Tcrrry-Lyrics-Plugin-{version}-source.zip'
 with zipfile.ZipFile(source,'w',zipfile.ZIP_DEFLATED) as archive:
     for file in sorted(ROOT.rglob('*')):
         rel=file.relative_to(ROOT)
-        if file.is_file() and not any(part in {'.git','.gradle','.kotlin','build','dist','__pycache__'} for part in rel.parts) and file.name not in {'local.properties','keystore.properties','.env','offline-signing.jks'} and file.suffix not in {'.jks','.keystore'}:
+        if file.is_file() and not any(part in {'.git','.gradle','.kotlin','build','dist','__pycache__'} for part in rel.parts) and file.name not in {'local.properties','keystore.properties','.env','offline-signing.jks'} and file.suffix not in {'.jks','.keystore','.log'}:
             archive.write(file,Path(ROOT.name)/rel)
 artifacts=sorted(p for p in out.iterdir() if p.suffix in {'.zip','.apk'})
 (out/'SHA256SUMS.txt').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in artifacts))

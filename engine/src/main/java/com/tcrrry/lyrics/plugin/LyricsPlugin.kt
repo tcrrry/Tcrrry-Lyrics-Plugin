@@ -20,8 +20,9 @@ class LyricsPlugin : AmppPlugin() {
     private val settingsViews=java.util.Collections.newSetFromMap(java.util.WeakHashMap<View,Boolean>())
     private val dialogs=java.util.Collections.newSetFromMap(java.util.WeakHashMap<android.app.Dialog,Boolean>())
     override fun onLoad(context: PluginContext) {
-        if(context.hostPackageName !in setOf("com.apple.android.music","com.tcrrry.ampplyrics.coexist") || !((context.hostVersionCode in setOf(1606L,1609L,1613L) && context.hostVersionName=="7.0.0-beta") || (context.hostVersionCode==1614L && context.hostVersionName=="7.0.0") || (context.hostVersionCode==1622L && context.hostVersionName=="7.0.1") || (context.hostVersionCode==1626L && context.hostVersionName=="7.0.3")))
-            throw PluginUnsupportedException("歌词插件仅适配 Apple Music 7.0.0-beta / 1606、1609、1613，7.0.0 / 1614、7.0.1 / 1622 和 7.0.3 / 1626")
+        val host1629 = context.hostVersionCode == 1629L && context.hostVersionName == "7.1.0-beta"
+        if(context.hostPackageName !in setOf("com.apple.android.music","com.tcrrry.ampplyrics.coexist") || !(host1629 || (context.hostVersionCode in setOf(1606L,1609L,1613L) && context.hostVersionName=="7.0.0-beta") || (context.hostVersionCode==1614L && context.hostVersionName=="7.0.0") || (context.hostVersionCode==1622L && context.hostVersionName=="7.0.1") || (context.hostVersionCode==1626L && context.hostVersionName=="7.0.3")))
+            throw PluginUnsupportedException("歌词插件仅适配 Apple Music 7.0.0-beta / 1606、1609、1613，7.0.0 / 1614、7.0.1 / 1622、7.0.3 / 1626 和 7.1.0-beta / 1629")
         runtime=context;PluginLifetime.attach(context);PluginDiagnosticLog.attach(context)
         HostResourceRecovery.install(context)
         NativeLyricsHostContract.verify(context.hostClassLoader)
@@ -48,15 +49,19 @@ class LyricsPlugin : AmppPlugin() {
         }
         requireActive("曲目信息",AppleMusicCurrentSongIdentityTarget(resolver,currentSong).install())
         NativeLyricsSourceMenu.install(context.hostClassLoader,{currentSong.current()?.details?.appleMusicId},::openSettings,build)
-        requireActive("歌词匹配",AppleMusicCustomLyricsTarget(context.application,config,resolver,currentSong,automatic).install())
+        val lyricKt = PluginLyricKtBridge(currentSong, config).takeIf { it.install() }
+        if (host1629 && lyricKt == null) throw PluginUnsupportedException("Apple Music 1629 的 LyricKt 歌词桥未加载")
+        requireActive("歌词匹配",AppleMusicCustomLyricsTarget(context.application,config,resolver,currentSong,automatic,lyricKt).install())
         val glowForegroundField = when (context.hostVersionCode) {
             1622L -> "Y"
             1626L -> "X"
             1609L, 1613L, 1614L -> "X"
             else -> "U"
         }
-        requireActive("辉光",AppleMusicCjkKaraokeAnimationTarget(resolver,glowForegroundField,true,config::settings).install())
-        requireActive("聚焦恢复",AppleMusicBidirectionalLyricBlurTarget(resolver).install())
+        if (lyricKt == null) {
+            requireActive("辉光",AppleMusicCjkKaraokeAnimationTarget(resolver,glowForegroundField,true,config::settings).install())
+            requireActive("聚焦恢复",AppleMusicBidirectionalLyricBlurTarget(resolver).install())
+        }
         // Preserve English word boundaries and the real source timing.
         val parser=context.hostClassLoader.loadClass("com.apple.android.music.ttml.javanative.TTMLParser\$TTMLParserNative")
         context.hooks.hook(parser.getDeclaredMethod("songInfoFromTTML",String::class.java),false,object:PluginHook {
@@ -74,6 +79,8 @@ class LyricsPlugin : AmppPlugin() {
         ReleaseUpdates.start(runtime.application)
     }
     override fun onStop() {
+        ListenTogetherLyricsChatPane.close()
+        ListenTogetherChatOverlay.close()
         MoreToolsCoordinator.close()
         PlaybackModeOptimization.close()
         RubyPronunciationRows.close()

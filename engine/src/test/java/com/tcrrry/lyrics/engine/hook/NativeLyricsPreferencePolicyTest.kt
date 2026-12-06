@@ -4,6 +4,21 @@ import org.junit.Test
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(manifest = org.robolectric.annotation.Config.NONE, sdk = [35])
 class NativeLyricsPreferencePolicyTest {
+    @Test fun unknownPreparedTimingCannotTriggerNativeRefresh() {
+        assertFalse(NativeLyricsPreferencePolicy.refreshForNativeDocument(
+            true, null, "<tt><body><p>君</p></body></tt>", false,
+            "desktop-lyrics:网易云音乐", null, false, listOf(LyricsSourceMenuPolicy.NATIVE, "网易云音乐")))
+    }
+    @Test fun automaticRefreshCannotDowngradeAReusableResult() {
+        val line = "<tt><body><p>君</p></body></tt>"
+        val word = """<tt itunes:timing="Word"><body><p><span begin="1s" end="2s">君</span></p></body></tt>"""
+        val order = listOf("网易云音乐", LyricsSourceMenuPolicy.NATIVE, "QQ音乐")
+        assertTrue(NativeLyricsPreferencePolicy.retainsExisting(false, "desktop-lyrics:QQ音乐", word, "APPLE_NATIVE", line, order))
+        assertTrue(NativeLyricsPreferencePolicy.retainsExisting(true, "desktop-lyrics:网易云音乐", line, "APPLE_NATIVE", word, order))
+        assertTrue(NativeLyricsPreferencePolicy.retainsExisting(true, "APPLE_NATIVE", line, null, null, order))
+        assertFalse(NativeLyricsPreferencePolicy.retainsExisting(false, "desktop-lyrics:网易云音乐", line, "desktop-lyrics:QQ音乐", word, order))
+    }
+
     @Test fun customLyricsNeverInheritAutomaticNativePriorityOrDisplacePlatformLineResults() {
         val line = "<tt><body><p>用户随意导入</p></body></tt>"
         val word = """<tt itunes:timing="Word"><body><p><span begin="1s" end="2s">君</span></p></body></tt>"""
@@ -86,6 +101,22 @@ class NativeLyricsPreferencePolicyTest {
         // Higher-ranked cached NetEase in quality mode is not displaced by late native arrival.
         assertFalse(NativeLyricsPreferencePolicy.refreshForNativeDocument(
             true, null, word, false, "desktop-lyrics:网易云音乐", TtmlTimingMode.WORD, false, neteaseFirstOrder))
+    }
+
+    @Test fun explicitlyUntimedStaticNativeNeverBeatsSyncedThirdPartyLyrics() {
+        val untimedNative = """<tt itunes:timing="None"><body><p>静</p></body></tt>"""
+        val syncedThirdParty = """<tt itunes:timing="Line"><body><p begin="1s" end="3s">动</p></body></tt>"""
+        val nativeFirstOrder = listOf(LyricsSourceMenuPolicy.NATIVE, "网易云音乐", LyricsSourceMenuPolicy.AUTHOR, "QQ音乐", "LRCLIB")
+
+        assertTrue(TtmlTimingPolicy.isExplicitlyUntimed(untimedNative))
+        assertFalse(TtmlTimingPolicy.isExplicitlyUntimed(syncedThirdParty))
+        assertFalse(NativeLyricsPreferencePolicy.preferNative(true, null, untimedNative, false))
+        assertFalse(NativeLyricsPreferencePolicy.preferNativeBeforeSearch(true, null, untimedNative, false, nativeFirstOrder))
+        assertFalse(NativeLyricsPreferencePolicy.nativeBeatsCandidate(
+            true, null, untimedNative, "desktop-lyrics:QQ音乐", syncedThirdParty, false, nativeFirstOrder))
+        assertFalse(NativeLyricsPreferencePolicy.useNativeLineFallback(null, untimedNative, syncedThirdParty, false))
+        assertFalse(NativeLyricsPreferencePolicy.refreshForNativeDocument(
+            true, null, untimedNative, false, "desktop-lyrics:QQ音乐", TtmlTimingMode.NON_WORD, false, nativeFirstOrder))
     }
 
 }

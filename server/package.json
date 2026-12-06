@@ -1,0 +1,17 @@
+{
+  "name": "tcrrry-listen-together-server",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight WebSocket relay server for Tcrrry Listen Together (metadata & playback sync only).",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node room-server.mjs",
+    "test": "node --test room-server.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

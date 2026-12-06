@@ -29,11 +29,14 @@ internal class SettingsSegmentedControl(context: Context, val heading: String,
         set(value) { field = value; paintSelection() }
     val labels = choices.map { caption -> TextView(context).apply {
         text = caption
-        textSize = 13f
+        textSize = if (choices.size >= 4) 11.5f else 13f
         gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setSingleLine(true)
+        maxLines = 1
         minimumHeight = dp(48)
-        setPadding(dp(8), dp(10), dp(8), dp(10))
+        val horiz = if (choices.size >= 4) dp(4) else dp(8)
+        setPadding(horiz, dp(10), horiz, dp(10))
         isClickable = true; isFocusable = true
     } }
     private var downX = 0f
@@ -43,6 +46,10 @@ internal class SettingsSegmentedControl(context: Context, val heading: String,
 
     init {
         require(choices.size >= 2)
+        clipChildren = false
+        clipToPadding = false
+        nativeLabels.clipChildren = false
+        nativeLabels.clipToPadding = false
         nativeLabels.setPadding(dp(4), dp(4), dp(4), dp(4))
         addView(nativeLabels, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         SettingsGlassMaterial.mark(this, SettingsGlassKind.Segments)
@@ -55,9 +62,19 @@ internal class SettingsSegmentedControl(context: Context, val heading: String,
     }
 
     fun attachInlineGlass(backdrop: com.kyant.backdrop.Backdrop, colors: SettingsColors,
-        hostContext: Context = settingsGlassContext(context)) {
+        hostContext: Context = settingsGlassContext(context, dark = colors.dark)) {
         if (!inlineGlass || liquid != null) return
-        val host = SettingsGlassHostView(hostContext)
+        clipChildren = false
+        clipToPadding = false
+        // Allow the expanded liquid glass lens during drag to render past pill bounds without
+        // hitting a rectangular clip on intermediate layout wrappers inside ScrollView.
+        var ancestor = parent
+        while (ancestor is android.view.ViewGroup && ancestor !is android.widget.ScrollView) {
+            ancestor.clipChildren = false
+            ancestor.clipToPadding = false
+            ancestor = ancestor.parent
+        }
+        val host = SettingsGlassHostView(hostContext, bleedDp = 32)
         host.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         host.content { SettingsLiquidSegments(this, backdrop, colors, androidx.compose.ui.Modifier.fillMaxSize()) }
         addView(host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))

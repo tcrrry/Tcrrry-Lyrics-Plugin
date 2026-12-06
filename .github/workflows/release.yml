@@ -21,14 +21,21 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
       - run: chmod +x gradlew
-      - run: ./gradlew :engine:testDebugUnitTest :translation-plugin:testDebugUnitTest :offline-runtime:testDebugUnitTest :engine:lintRelease :translation-plugin:lintRelease :offline-runtime:lintRelease packagePlugin packageTranslation --no-daemon --max-workers=2
+      - run: ./gradlew :engine:testDebugUnitTest :lyrics:testDebugUnitTest :translation-plugin:testDebugUnitTest :offline-runtime:testDebugUnitTest :engine:lintRelease :translation-plugin:lintRelease :offline-runtime:lintRelease packagePlugin packageTranslation --no-daemon --max-workers=2
       - run: python3 scripts/verify-package.py && python3 scripts/verify-translation-package.py
-      - run: |
+      - id: artifact_names
+        run: |
           lyrics_version=$(python3 -c 'import json; print(json.load(open("plugin.json"))["versionName"])')
-          ./gradlew :engine:testDebugUnitTest --tests '*FullPluginImportTest' --tests '*TranslationPluginImportTest' -PfullPluginFixture="$PWD/dist/Tcrrry-Lyrics-Plugin-${lyrics_version}.zip" -PtranslationPluginFixture="$PWD/dist/Tcrrry-Translation-Plugin-1.0.0.zip" --no-daemon --max-workers=2
+          translation_version=$(python3 -c 'import json; print(json.load(open("translation-plugin/plugin.json"))["versionName"])')
+          echo "lyrics=dist/Tcrrry-Lyrics-Plugin-${lyrics_version}.zip" >> "$GITHUB_OUTPUT"
+          echo "source=dist/Tcrrry-Lyrics-Plugin-${lyrics_version}-source.zip" >> "$GITHUB_OUTPUT"
+          echo "translation=dist/Tcrrry-Translation-Plugin-${translation_version}.zip" >> "$GITHUB_OUTPUT"
+      - run: |
+          ./gradlew :engine:testDebugUnitTest --tests '*FullPluginImportTest' --tests '*TranslationPluginImportTest' -PfullPluginFixture="$PWD/${{ steps.artifact_names.outputs.lyrics }}" -PtranslationPluginFixture="$PWD/${{ steps.artifact_names.outputs.translation }}" --no-daemon --max-workers=2
       - uses: actions/upload-artifact@v4
         with:
           name: sdk-plugins
           path: |
-            dist/Tcrrry-Lyrics-Plugin-*.zip
-            dist/Tcrrry-Translation-Plugin-1.0.0.zip
+            ${{ steps.artifact_names.outputs.lyrics }}
+            ${{ steps.artifact_names.outputs.source }}
+            ${{ steps.artifact_names.outputs.translation }}

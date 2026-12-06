@@ -40,13 +40,46 @@ class AutoLyricsSourceResolver(
     private val fallbackTranslation: ((Long, AutoLyricsCandidate) -> AutoLyricsCandidate)? = null,
     private val qualityFirst: () -> Boolean = { false },
     private val sourceOrder: () -> List<String> = { emptyList() },
+    private val cacheSessionResults: Boolean = false,
 ) {
+    private data class CachedFetch(val ttml: String?, val fetchedAtMs: Long)
+    private val sessionCache = java.util.concurrent.ConcurrentHashMap<Pair<String, Long>, CachedFetch>()
+
+    fun invalidate(appleMusicId: Long) {
+        sessionCache.keys.filter { it.second == appleMusicId }.forEach(sessionCache::remove)
+    }
+
+    private fun fetchSourceCached(source: AutoLyricsSource, appleMusicId: Long): String? {
+        if (!cacheSessionResults) {
+            return runCatching { source.fetch(appleMusicId) }.onFailure {
+                if (it is InterruptedException) Thread.currentThread().interrupt()
+            }.getOrNull()?.takeIf(TtmlInputPolicy::isAcceptable)
+        }
+        val key = source.name to appleMusicId
+        val now = System.currentTimeMillis()
+        val cached = sessionCache[key]
+        if (cached != null) {
+            val ttl = if (cached.ttml != null) HIT_TTL_MS else MISS_TTL_MS
+            if (now - cached.fetchedAtMs < ttl) return cached.ttml
+            sessionCache.remove(key, cached)
+        }
+        val ttml = runCatching { source.fetch(appleMusicId) }.onFailure {
+            if (it is InterruptedException) Thread.currentThread().interrupt()
+        }.getOrNull()?.takeIf(TtmlInputPolicy::isAcceptable)
+        if (!Thread.currentThread().isInterrupted) {
+            if (sessionCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+                sessionCache.keys.firstOrNull()?.let(sessionCache::remove)
+            }
+            sessionCache[key] = CachedFetch(ttml, System.currentTimeMillis())
+        }
+        return ttml
+    }
+
     fun fetch(appleMusicId: Long, track: DesktopLyricsTrack? = null, selectedRepository: String? = null): AutoLyricsCandidate? {
         if (appleMusicId <= 0L || Thread.currentThread().isInterrupted) return null
         if (selectedRepository != null) {
             val source = sources.firstOrNull { it.name == selectedRepository } ?: return null
-            val ttml = runCatching { source.fetch(appleMusicId) }.getOrNull()
-                ?.takeIf(TtmlInputPolicy::isAcceptable) ?: return null
+            val ttml = fetchSourceCached(source, appleMusicId) ?: return null
             val candidate = AutoLyricsCandidate(source.name, ttml)
             return fallbackTranslation?.invoke(appleMusicId, candidate) ?: candidate
         }
@@ -56,9 +89,7 @@ class AutoLyricsSourceResolver(
         fun fetchSource(source: AutoLyricsSource): AutoLyricsCandidate? {
             if (source.name in fetched) return fetched[source.name]
             if (Thread.currentThread().isInterrupted) return null
-            val ttml = runCatching { source.fetch(appleMusicId) }.onFailure {
-                if (it is InterruptedException) Thread.currentThread().interrupt()
-            }.getOrNull()?.takeIf(TtmlInputPolicy::isAcceptable)
+            val ttml = fetchSourceCached(source, appleMusicId)
             return ttml?.let { AutoLyricsCandidate(source.name, it) }.also { fetched[source.name] = it }
         }
         fun desktop(): AutoLyricsCandidate? = if (track == null || Thread.currentThread().isInterrupted) null
@@ -169,6 +200,10 @@ class AutoLyricsSourceResolver(
     }
 
     companion object {
+        private const val HIT_TTL_MS = 15 * 60_000L
+        private const val MISS_TTL_MS = 3 * 60_000L
+        private const val MAX_SESSION_CACHE_ENTRIES = 64
+
         /** Wires the fixed AMLL → Lunabeat → user's repository priority. */
         fun fixed(
             amll: AmllTtmlClient,
@@ -190,6 +225,7 @@ class AutoLyricsSourceResolver(
             fallbackTranslation,
             qualityFirst,
             sourceOrder,
+            cacheSessionResults = true,
         )
     }
 }

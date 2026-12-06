@@ -1,5 +1,18 @@
 # Third-party notices
 
+## Vendored LyricKt / Fantastic lyrics renderer (preview)
+
+The `lyrics/` module and its regression tests are copied from Zennmn/AM-plus-plus
+tag `v1.7.1-lyrics.1`, commit `fda5ab2d5f0dbccab3a247500399760ad3945ec4`.
+This exact vendored directory contains an Apache-2.0 LICENSE, preserved in
+`lyrics/LICENSE` and in the plugin at `assets/documentation/LyricKt-LICENSE.txt`.
+Its README identifies Fantastic-Android's 2026-11-29 lyrics module as its source.
+Kotlin namespaces are relocated to `com.tcrrry.lyrics.lyrickt` to prevent
+class-loader collisions. Original file hashes and the exact source revision are
+recorded in `docs/LYRICKT-UPSTREAM.json`; the source ZIP includes the complete module.
+The SDK mounting adapter is new plugin code using exact Apple Music 1626 descriptors
+from the same AM++ revision. No upstream host APK is bundled or installed.
+
 ## AM++ and Tcrrry v1.5
 
 AM++ host and SDK project: [Zennmn/AM-plus-plus](https://github.com/Zennmn/AM-plus-plus),
@@ -112,3 +125,10 @@ commit `d781fc260198f26a61f3d8631a19527c6bf17594`, GPL-3.0. Hooks use the plugin
 with plugin lifecycle cleanup; only the exact 1609 result-channel profile is imported.
 The plugin's pronunciation, translation and original-lyrics presentation remains its
 existing implementation.
+
+## Java-WebSocket and SLF4J (Listen Together)
+
+`org.java-websocket:Java-WebSocket:1.6.0` and its transitive dependency `org.slf4j:slf4j-api`
+are licensed under the MIT License for the integrated Listen Together feature. Their full
+license notices are preserved in `assets/licenses/Java-WebSocket-LICENSE.txt` and
+`assets/licenses/SLF4J-LICENSE.txt`.

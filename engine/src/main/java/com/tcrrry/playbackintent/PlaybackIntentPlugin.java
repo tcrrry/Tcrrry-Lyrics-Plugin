@@ -19,7 +19,7 @@ public final class PlaybackIntentPlugin extends AmppPlugin {
 
     @Override public void onLoad(PluginContext context) throws Exception {
         if (!PlaybackIntentPolicy.supportsHost(context.getHostPackageName(), context.getHostVersionName(), context.getHostVersionCode()))
-            throw new PluginUnsupportedException("播放模式优化仅适配 Apple Music 7.0.0-beta / 1609、1613，7.0.0 / 1614、7.0.1 / 1622 和 7.0.3 / 1626");
+            throw new PluginUnsupportedException("播放模式优化仅适配 Apple Music 7.0.0-beta / 1609、1613，7.0.0 / 1614、7.0.1 / 1622、7.0.3 / 1626 和 7.1.0-beta / 1629");
         runtime = context;
         host = new HostContract(context.getHostClassLoader());
         coordinator = new PlaybackIntentCoordinator(host);

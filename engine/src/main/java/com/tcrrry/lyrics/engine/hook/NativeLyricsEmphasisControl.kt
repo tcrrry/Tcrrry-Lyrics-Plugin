@@ -39,7 +39,7 @@ internal object NativeLyricsEmphasisControl {
             if (!available() || !valid()) return@setOnClickListener
             val primary = !display.getBoolean("primary", false)
             display.edit().putBoolean("primary", primary).apply()
-            CurrentLyricsSourceStatus.refreshSilently(id)
+            CurrentLyricsSourceStatus.refreshImmediately(id)
             changed(primary)
         }
         update()

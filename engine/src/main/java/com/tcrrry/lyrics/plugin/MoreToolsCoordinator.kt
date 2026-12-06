@@ -14,6 +14,8 @@ import android.os.Looper
 import android.provider.DocumentsContract
 import android.widget.Toast
 import androidx.annotation.RequiresApi
+import com.tcrrry.lyrics.engine.ui.ListenTogetherChatOverlay
+import com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane
 import com.tcrrry.lyrics.engine.ui.TcrrryLyricsSettingsUi
 import com.tcrrry.lyrics.plugin.PluginStorage.pluginPreferences
 import com.tcrrry.playlisttools.CoverStore
@@ -66,7 +68,7 @@ internal object MoreToolsCoordinator {
     private var toolsClaim: PluginRegistration? = null
     private var activityResultHook: PluginRegistration? = null
     private var executor: ExecutorService? = null
-    private var host1626Supported = false
+    private var hostPlaylistToolsSupported = false
 
     @Volatile private var pendingLocationCallback: ((String?) -> Unit)? = null
     @Volatile private var pendingPickerActivity: WeakReference<Activity>? = null
@@ -78,10 +80,20 @@ internal object MoreToolsCoordinator {
         LongPressPlaybackSpeed.attach(context)
         installActivityResultHook(context)
 
-        host1626Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
+        val host1626Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
             context.hostVersionCode == 1626L && context.hostVersionName == "7.0.3"
-        if (!host1626Supported) {
-            context.log("Playlist/sleep tools skipped for host ${context.hostVersionName} (${context.hostVersionCode})", null)
+        val host1629Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
+            context.hostVersionCode == 1629L && context.hostVersionName == "7.1.0-beta"
+        hostPlaylistToolsSupported = host1626Supported || host1629Supported
+        com.tcrrry.lyrics.listentogether.ListenTogetherManager.attach(context, hostPlaylistToolsSupported)
+        ListenTogetherChatOverlay.attach()
+        if (hostPlaylistToolsSupported) {
+            toolsClaim = runCatching { context.claimResource("com.tcrrry.playlisttools.core", true) }.getOrNull()
+            installSleepTimer(context, host1629Supported)
+            installPlaylistCover(context, host1629Supported)
+        }
+        if (!hostPlaylistToolsSupported) {
+            context.log("Playlist library menu tools skipped for host ${context.hostVersionName} (${context.hostVersionCode})", null)
             context.onClose { close() }
             return
         }
@@ -92,18 +104,11 @@ internal object MoreToolsCoordinator {
         executor = worker
 
         runCatching {
-            val contract = HostContract(context.hostClassLoader)
+            val contract = HostContract(context.hostClassLoader, host1629Supported)
             hostContract = contract
-
-            val coverPrefs = context.application.pluginPreferences(PREFS_COVER, Context.MODE_PRIVATE)
-            val store = CoverStore(coverPrefs, context.dataDirectory, context.cacheDirectory)
-            coverStore = store
 
             val libraryReader = LibraryPlaylistReader(contract)
             reader = libraryReader
-
-            val fixer = PlaylistCoverFixer(context, contract, store)
-            coverFixer = fixer
 
             val sheetMenu = PlaylistActionSheetMenu(
                 context,
@@ -114,10 +119,51 @@ internal object MoreToolsCoordinator {
                 { playlistExportFormat(context.application) },
                 { key -> buildExportOptions(context.application, key) },
                 { key, fileUri -> recordExportedUri(context.application, key, fileUri) },
-            )
+            ).apply {
+                setListenQueueAction(
+                    { com.tcrrry.lyrics.listentogether.ListenTogetherManager.canSendQueueNow() },
+                    { target ->
+                        com.tcrrry.lyrics.listentogether.ListenTogetherManager.sendFromActionSheetTarget(
+                            target,
+                            libraryReader,
+                            worker,
+                        )
+                    },
+                )
+            }
             actionSheetMenu = sheetMenu
 
+
+            sheetMenu.install()
+        }.onFailure { error ->
+            context.log("MoreToolsCoordinator install failed (lyrics still active)", error)
+        }
+        context.onClose { close() }
+    }
+
+    private fun installPlaylistCover(context: PluginContext, host1629: Boolean) {
+        runCatching {
+            val contract = com.tcrrry.playlisttools.PlaylistCoverHostContract(context.hostClassLoader, host1629)
+            val prefs = context.application.pluginPreferences(PREFS_COVER, Context.MODE_PRIVATE)
+            val store = CoverStore(prefs, context.dataDirectory, context.cacheDirectory)
+            val fixer = PlaylistCoverFixer(context, contract, store)
+            try {
+                fixer.install()
+                coverStore = store
+                coverFixer = fixer
+            } catch (error: Throwable) {
+                fixer.stop()
+                throw error
+            }
+        }.onFailure { error -> context.log("Playlist cover repair unavailable for Apple Music "+context.hostVersionCode, error) }
+    }
+
+    fun isPlaylistCoverSupported(): Boolean = coverFixer != null
+
+    private fun installSleepTimer(context: PluginContext, host1629: Boolean) {
+        runCatching {
             val sleepPrefs = context.application.pluginPreferences(PREFS_SLEEP, Context.MODE_PRIVATE)
+            val contract = com.tcrrry.playlisttools.SleepTimerHostContract(context.hostClassLoader, host1629)
             val timer = HardenedSleepTimer(context, contract, sleepPrefs)
             timer.setCustomDurationDialogOpener { activity, initialMinutes, activeRemainingMs, onConfirmed ->
                 val showFallback = {
@@ -138,23 +184,29 @@ internal object MoreToolsCoordinator {
                     showFallback()
                 }
             }
-            sleepTimer = timer
+            try {
+                timer.install()
+                sleepTimer = timer
+            } catch (error: Throwable) {
+                timer.stop()
+                throw error
+            }
 
-            toolsClaim = runCatching { context.claimResource("com.tcrrry.playlisttools.core", true) }.getOrNull()
-            fixer.install()
-            sheetMenu.install()
-            timer.install()
-        }.onFailure { error ->
-            context.log("MoreToolsCoordinator install failed (lyrics still active)", error)
-        }
-        context.onClose { close() }
+        }.onFailure { error -> context.log("Hardened sleep timer unavailable for Apple Music "+context.hostVersionCode, error) }
     }
+
+    fun isSleepTimerSupported(): Boolean = sleepTimer != null
 
     @Synchronized fun start() {
         KifraneiAppearanceBridge.start()
+        ListenTogetherChatOverlay.attach()
+        com.tcrrry.lyrics.listentogether.ListenTogetherManager.start()
     }
 
     @Synchronized fun close() {
+        runCatching { ListenTogetherLyricsChatPane.close() }
+        runCatching { ListenTogetherChatOverlay.close() }
+        runCatching { com.tcrrry.lyrics.listentogether.ListenTogetherManager.close() }
         runCatching { sleepTimer?.stop() }
         runCatching { actionSheetMenu?.stop() }
         runCatching { coverFixer?.stop() }
@@ -173,7 +225,7 @@ internal object MoreToolsCoordinator {
         activityResultHook = null
         executor = null
         runtime = null
-        host1626Supported = false
+        hostPlaylistToolsSupported = false
         pendingLocationCallback = null
         pendingPickerActivity = null
     }
@@ -287,12 +339,18 @@ internal object MoreToolsCoordinator {
         else Handler(Looper.getMainLooper()).post(block)
     }
 
-    fun is1626Supported(): Boolean = host1626Supported && reader != null
+    fun is1626Supported(): Boolean = hostPlaylistToolsSupported && reader != null
 
     fun isKifraneiSupported(): Boolean {
         val ctx = runtime ?: return false
         return PluginProfiles.find(ctx.hostPackageName, ctx.hostVersionName, ctx.hostVersionCode) != null
     }
+
+    fun isKifraneiExtendedSupported(): Boolean =
+        runtime?.let(KifraneiAppearanceBridge::supportsExtendedControls) == true
+
+    fun isKifraneiChromeSupported(): Boolean =
+        runtime?.let(KifraneiAppearanceBridge::supportsPlayerChrome) == true
 
     fun sleepTimerEnabled(context: Context): Boolean {
         val timer = sleepTimer
@@ -714,6 +772,31 @@ internal object MoreToolsCoordinator {
                 onSuccess(text, playlistCount, trackCount)
             }.onFailure(onError)
         }
+    }
+
+    fun isListenTogetherSupported(): Boolean =
+        com.tcrrry.lyrics.listentogether.ListenTogetherManager.isSupported()
+
+    fun listenTogetherMenuSummary(): String =
+        com.tcrrry.lyrics.listentogether.ListenTogetherManager.menuSummary()
+
+    fun sendListenTogetherLink(rawInput: String, mode: String) {
+        com.tcrrry.lyrics.listentogether.ListenTogetherManager.sendFromLinkOrId(
+            rawInput,
+            mode,
+            reader,
+            executor,
+        )
+    }
+
+    fun sendListenTogetherPlaylist(persistentId: Long, title: String, mode: String) {
+        com.tcrrry.lyrics.listentogether.ListenTogetherManager.sendLibraryPlaylist(
+            persistentId,
+            title,
+            mode,
+            reader,
+            executor,
+        )
     }
 
     private fun clearLegacyUsbPreferredMixerOnce(app: Context) {

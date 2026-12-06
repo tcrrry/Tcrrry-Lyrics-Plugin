@@ -11,7 +11,7 @@
     "assets/host-profiles/7.0.0-beta-1606.json": "54f0450b098e95f637035fd35b4f3993e2ef4620357c5879cee4fbca913bc78e",
     "assets/host-profiles/7.0.3-1626.json": "a5cf9117940f44d6f566b7494dc4d82b5ea2fb89307f1f87370acec52c36e70d",
     "assets/host-profiles/7.0.1-1622.json": "75f39303d06e4d650de3a171420e98c788302a3af0a33c7ef476f1362abef350",
-    "assets/host-profiles/index.json": "13e69a506bce1b4ff80be1dd856d24017ef8e7b36059cb1b82377b7bf171b3fa",
+    "assets/host-profiles/index.json": "cb6a0366fb325c007556ead97e611f1ff58e3212b47dc49029244a13c8e3dc0e",
     "assets/kuromoji/characterDefinitions.bin": "01c110da81135a32205da569b0378cab327b804c82341651bc55bd54b9d13370",
     "assets/kuromoji/connectionCosts.bin": "e5901a20a644adb0b1cc6b19029af47492aa51e8221547dbf3b500ce86206929",
     "assets/kuromoji/doubleArrayTrie.bin": "80d1c8ce6000d261351f4798e9bd38bc207b3c3c2a59b6caee63b42629dcb26c",
@@ -30,7 +30,13 @@
     "assets/licenses/kuromoji-NOTICE.md": "c408a3e8e875434560dbb9ab8d4a78b6e3abc90bd3a57d12d0b41cac99d287bf",
     "assets/host-profiles/7.0.0-beta-1609.json": "71bd68837d58619719c49671d6fb00017434f4becf7774a708f98e95f18191aa",
     "assets/host-profiles/7.0.0-beta-1613.json": "11302d52298584cc53bdff9b6f04e86d5b5eedb50a470922d7696852cc536686",
-    "assets/host-profiles/7.0.0-1614.json": "17545fb949022a4c3f12c8e1e1c0862b8c628103ee363f57f8b0a92855be88f3"
+    "assets/host-profiles/7.0.0-1614.json": "17545fb949022a4c3f12c8e1e1c0862b8c628103ee363f57f8b0a92855be88f3",
+    "assets/lyrickt/7.0.3-1626.json": "43bce33c7519047ddbdbf8476346da814c3c9dde3407246bc2eee3b26b50c924",
+    "assets/documentation/LyricKt-LICENSE.txt": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+    "assets/host-profiles/7.1.0-beta-1629.json": "a37286431535086ececceb65968e947a162588489d4fdaf2d4d8dcca84df1f34",
+    "assets/lyrickt/7.1.0-beta-1629.json": "d1a4d90ac98d9582f9ed3cf70f8f885f1291365701edd3d23f5aad53ceaec0db",
+    "assets/applemusic-1629.json": "92f5c5f8f329dad2b7b2f9eb324f1d160e778642b64d6b66160e34b9c4a9ef10",
+    "assets/profiles.json": "eb67cfe6535da74f63abe93ef0759ea1cbddb60568fd2754b98e70996a6f69b8"
   },
   "authorAcceptanceSource": {
     "PluginPackages.kt": "17c15ba029df85d3d041259a02b7b02e10a913911c1a80f053016e8f7d138a6f",

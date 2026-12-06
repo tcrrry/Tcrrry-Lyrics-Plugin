@@ -1,5 +1,6 @@
 package dev.kifranei.ampp.media
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.graphics.Color
@@ -59,24 +60,13 @@ internal object GlassCustomSleepTimerDialog {
             onFallback()
             return
         }
-        val dialog = Dialog(activity)
-        dialog.setCancelable(true)
-        dialog.setCanceledOnTouchOutside(true)
-        dialog.create()
-        val window = dialog.window ?: run { onFallback(); return }
-        val decor = activity.window?.decorView ?: run { onFallback(); return }
-        if (decor.width <= 0 || decor.height <= 0) {
-            onFallback()
-            return
-        }
-
         val density = activity.resources.displayMetrics.density
         fun dp(value: Int) = (value * density).roundToInt()
 
         val initial = HorizontalMinuteDialView.clampMinutes(initialMinutes)
         val minutesState = mutableStateOf(initial)
 
-        val root = FrameLayout(activity).apply { setOnClickListener { dialog.cancel() } }
+        val scrim = ColorDrawable(Color.BLACK).apply { alpha = 0 }
         val card = FrameLayout(activity).apply {
             isClickable = true
             background = GradientDrawable().apply {
@@ -90,6 +80,47 @@ internal object GlassCustomSleepTimerDialog {
             }
             clipToOutline = true
             clipChildren = true
+        }
+        val motion = GlassPopupMotion.Controller(
+            GlassPopupMotion.Style.CENTER_CARD,
+            card,
+            scrim,
+            scrimMaxAlpha = 46,
+        )
+        lateinit var root: FrameLayout
+        val dialog = object : Dialog(activity) {
+            private var closing = false
+            private var completing = false
+
+            override fun dismiss() {
+                if (completing || !isShowing || activity.isFinishing || activity.isDestroyed ||
+                    !card.isAttachedToWindow || !ValueAnimator.areAnimatorsEnabled()
+                ) {
+                    super.dismiss()
+                } else if (!closing) {
+                    closing = true
+                    root.isClickable = false
+                    card.isClickable = false
+                    motion.conceal {
+                        completing = true
+                        if (isShowing) super.dismiss()
+                    }
+                }
+            }
+        }
+        dialog.setCancelable(true)
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.create()
+        val window = dialog.window ?: run { onFallback(); return }
+        val decor = activity.window?.decorView ?: run { onFallback(); return }
+        if (decor.width <= 0 || decor.height <= 0) {
+            onFallback()
+            return
+        }
+
+        root = FrameLayout(activity).apply {
+            background = scrim
+            setOnClickListener { dialog.cancel() }
         }
         val glass = PluginGlassHostView(moduleCtx, bleedDp = 0)
         val backdrop = DialogWindowBackdrop(activity, glass, live = true)
@@ -107,8 +138,11 @@ internal object GlassCustomSleepTimerDialog {
         var tree: ViewTreeObserver? = null
         val position = IntArray(2)
         val preDraw = ViewTreeObserver.OnPreDrawListener {
-            layoutCard(activity, root, card, dialView, activeRemainingMs > 0L, position, ::dp)
-            backdrop.refreshPosition()
+            if (!motion.isDismissing) {
+                layoutCard(activity, root, card, dialView, activeRemainingMs > 0L, position, ::dp)
+                backdrop.refreshPosition()
+                if (card.width > 0 && card.height > 0) motion.revealIfNeeded(card.width, card.height)
+            }
             true
         }
         lateinit var cleanup: MenuSurfaceCleanup
@@ -123,6 +157,7 @@ internal object GlassCustomSleepTimerDialog {
         cleanup = MenuSurfaceCleanup(
             defer = { action -> main.post { action() } },
             stop = {
+                motion.cancel()
                 root.removeOnAttachStateChangeListener(attached)
                 tree?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
                 tree = null
@@ -163,10 +198,12 @@ internal object GlassCustomSleepTimerDialog {
                     return@capture
                 }
                 runCatching {
+                    motion.prepareHidden()
                     root.addOnAttachStateChangeListener(attached)
                     window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                     window.setWindowAnimations(0)
-                    window.setDimAmount(.18f)
+                    window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                    window.setDimAmount(0f)
                     window.setContentView(root, ViewGroup.LayoutParams(-1, -1))
                     window.setGravity(Gravity.FILL)
                     window.setLayout(-1, -1)

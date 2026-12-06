@@ -106,6 +106,15 @@ internal object KifraneiAppearanceBridge {
 
     fun enabled(context: Context): Boolean = config(context).masterEnabled
 
+    private fun profile(context: PluginContext) =
+        PluginProfiles.find(context.hostPackageName, context.hostVersionName, context.hostVersionCode)?.document
+
+    fun supportsExtendedControls(context: PluginContext): Boolean =
+        profile(context)?.optBoolean("verifiedAppearanceOnly") == false
+
+    fun supportsPlayerChrome(context: PluginContext): Boolean =
+        supportsExtendedControls(context) || profile(context)?.optBoolean("verifiedPlayerChrome") == true
+
     fun setEnabled(context: Context, enable: Boolean) {
         updateConfig(context) { copy(masterEnabled = enable) }
     }
@@ -254,6 +263,7 @@ internal object KifraneiAppearanceBridge {
         val loader = context.hostClassLoader
         val build = TargetBuild(context.hostPackageName, context.hostVersionName, context.hostVersionCode)
         val kEnabled = cfg.masterEnabled
+        val extendedControls = supportsExtendedControls(context)
 
         fun reconcileSlot(
             key: SlotKey,
@@ -332,7 +342,7 @@ internal object KifraneiAppearanceBridge {
         var installedDownloads: ContentDownloadsIntegration? = null
         reconcileSlot(
             SlotKey.CONTENT_DOWNLOADS,
-            shouldRun = kEnabled && cfg.contentDownloads && !snap.isYielded(KifraneiCapability.CONTENT_DOWNLOADS),
+            shouldRun = extendedControls && kEnabled && cfg.contentDownloads && !snap.isYielded(KifraneiCapability.CONTENT_DOWNLOADS),
             onClose = {
                 installedDownloads?.let { dl ->
                     if (activeDownloads === dl) activeDownloads = null
@@ -380,7 +390,7 @@ internal object KifraneiAppearanceBridge {
 
         reconcileSlot(
             SlotKey.SHARING,
-            shouldRun = kEnabled && cfg.sharing && !snap.isYielded(KifraneiCapability.SHARING),
+            shouldRun = extendedControls && kEnabled && cfg.sharing && !snap.isYielded(KifraneiCapability.SHARING),
         ) {
             val claims = ArrayList<PluginRegistration>()
             claims += installClaimed("shared:applemusic-lyric-share-image") {
@@ -414,8 +424,10 @@ internal object KifraneiAppearanceBridge {
             addSafe("shared:applemusic-player-more-menu") {
                 PlayerMoreMenuIntegration(build, { activeDownloads }, PlayerMoreMenuIntegration.Mode.BOTH).install()
             }
-            addSafe("shared:applemusic-delete-confirmation") {
-                PlayerDialogsIntegration(build, confirmation = true, sleep = false).install()
+            if (extendedControls) {
+                addSafe("shared:applemusic-delete-confirmation") {
+                    PlayerDialogsIntegration(build, confirmation = true, sleep = false).install()
+                }
             }
             addSafe("shared:applemusic-sleep-timer") {
                 PlayerDialogsIntegration(build, confirmation = false, sleep = true, playlistSort = true).install()
@@ -453,7 +465,8 @@ internal object KifraneiAppearanceBridge {
             emptyList()
         }
 
-        val chromeWanted = kEnabled && (cfg.playerHandle || cfg.systemCorners) && !snap.isYielded(KifraneiCapability.PLAYER_CHROME)
+        val chromeWanted = supportsPlayerChrome(context) && kEnabled && (cfg.playerHandle || cfg.systemCorners) &&
+            !snap.isYielded(KifraneiCapability.PLAYER_CHROME)
         reconcileSlot(
             SlotKey.PLAYER_CHROME,
             shouldRun = chromeWanted,
@@ -466,7 +479,7 @@ internal object KifraneiAppearanceBridge {
 
         reconcileSlot(
             SlotKey.VOLUME_BAR,
-            shouldRun = kEnabled && cfg.volumeBar && !OplusRomDetector.current && !snap.isYielded(KifraneiCapability.VOLUME_BAR),
+            shouldRun = extendedControls && kEnabled && cfg.volumeBar && !OplusRomDetector.current && !snap.isYielded(KifraneiCapability.VOLUME_BAR),
         ) {
             installClaimed("shared:applemusic-player-volume") {
                 PlayerVolumeIntegration(build).install()
@@ -475,7 +488,7 @@ internal object KifraneiAppearanceBridge {
 
         reconcileSlot(
             SlotKey.IOS_CONTROLS,
-            shouldRun = kEnabled && cfg.iosControls && !snap.isYielded(KifraneiCapability.IOS_CONTROLS),
+            shouldRun = extendedControls && kEnabled && cfg.iosControls && !snap.isYielded(KifraneiCapability.IOS_CONTROLS),
         ) {
             installClaimed("shared:applemusic-player-output-button") {
                 IosMediaControls(app, loader, build).install()
@@ -485,7 +498,7 @@ internal object KifraneiAppearanceBridge {
         var installedAuto: AutoTransitionIntegration? = null
         reconcileSlot(
             SlotKey.AUTO_TRANSITION,
-            shouldRun = (cfg.autoTransition || activeSlots.containsKey(SlotKey.AUTO_TRANSITION)) &&
+            shouldRun = extendedControls && (cfg.autoTransition || activeSlots.containsKey(SlotKey.AUTO_TRANSITION)) &&
                 !snap.isYielded(KifraneiCapability.AUTO_TRANSITION),
             onClose = {
                 if (activeAutoTransition === installedAuto) {

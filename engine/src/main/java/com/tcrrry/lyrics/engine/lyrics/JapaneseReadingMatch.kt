@@ -9,28 +9,37 @@ internal object JapaneseReadingMatch {
         // Providers may expand contracted kana (じゃ -> ji a, しょ -> xi yo).
         // Match the complete known syllable; do not drop arbitrary letters.
         "sha" to listOf("sya", "shiya", "xiya", "xia"),
-        "shu" to listOf("syu", "shiyu", "xiyu"),
-        "sho" to listOf("syo", "shiyo", "xiyo"),
-        "cha" to listOf("tya", "chiya", "ciya", "tiya", "qiya"),
-        "chu" to listOf("tyu", "chiyu", "ciyu", "tiyu", "qiyu"),
-        "cho" to listOf("tyo", "chiyo", "ciyo", "tiyo", "qiyo"),
-        "ja" to listOf("jya", "jia", "zya"),
-        "ju" to listOf("jyu", "jiu", "zyu"),
-        "jo" to listOf("jyo", "jio", "zyo"),
+        "shu" to listOf("syu", "shiyu", "xiyu", "xiu"),
+        "sho" to listOf("syo", "shiyo", "xiyo", "xio"),
+        "cha" to listOf("tya", "chiya", "ciya", "tiya", "qiya", "qia", "cia"),
+        "chu" to listOf("tyu", "chiyu", "ciyu", "tiyu", "qiyu", "qiu", "ciu"),
+        "cho" to listOf("tyo", "chiyo", "ciyo", "tiyo", "qiyo", "qio", "cio"),
+        "ja" to listOf("jya", "jia", "zya", "dya"),
+        "ju" to listOf("jyu", "jiu", "zyu", "dyu"),
+        "jo" to listOf("jyo", "jio", "zyo", "dyo"),
         "nya" to listOf("niya"), "nyu" to listOf("niyu"), "nyo" to listOf("niyo"),
         "hya" to listOf("hiya"), "hyu" to listOf("hiyu"), "hyo" to listOf("hiyo"),
         "bya" to listOf("biya"), "byu" to listOf("biyu"), "byo" to listOf("biyo"),
         "pya" to listOf("piya"), "pyu" to listOf("piyu"), "pyo" to listOf("piyo"),
         "mya" to listOf("miya"), "myu" to listOf("miyu"), "myo" to listOf("miyo"),
-        "rya" to listOf("riya", "liya"), "ryu" to listOf("riyu", "liyu"), "ryo" to listOf("riyo", "liyo"),
+        "rya" to listOf("riya", "liya", "lya"), "ryu" to listOf("riyu", "liyu", "lyu"), "ryo" to listOf("riyo", "liyo", "lyo"),
         "tsu" to listOf("cu", "tu"), "shi" to listOf("xi", "si"),
-        "chi" to listOf("ci", "ti", "qi"), "ji" to listOf("zi"), "zu" to listOf("du", "dzu"), "fu" to listOf("hu"),
+        "chi" to listOf("ci", "ti", "qi"), "ji" to listOf("zi", "di"), "zu" to listOf("du", "dzu"), "fu" to listOf("hu"),
+        "fa" to listOf("hufa", "fua"), "fi" to listOf("hufi", "fui"), "fe" to listOf("hufe", "fue"), "fo" to listOf("hufo", "fuo"),
         "kya" to listOf("kiya"), "kyu" to listOf("kiyu"), "kyo" to listOf("kiyo"),
         "gya" to listOf("giya"), "gyu" to listOf("giyu"), "gyo" to listOf("giyo"),
         // Some provider romanizations omit the written geminate or long vowel.
         // Match a complete known phonetic sequence; never skip arbitrary letters.
         "tchi" to listOf("chi", "qi", "ci", "ti"),
-        "ou" to listOf("o"), "oo" to listOf("o"), "uu" to listOf("u")
+        "tcha" to listOf("cha", "tya", "qia", "cia"),
+        "tchu" to listOf("chu", "tyu", "qiu", "ciu"),
+        "tcho" to listOf("cho", "tyo", "qio", "cio"),
+        "ttsu" to listOf("tsu", "cu", "tu"),
+        "sshi" to listOf("shi", "xi", "si"),
+        "ou" to listOf("o", "oo"), "oo" to listOf("o", "ou"),
+        "uu" to listOf("u"), "aa" to listOf("a"), "ii" to listOf("i"),
+        "ee" to listOf("e", "ei"), "ei" to listOf("e", "ee"),
+        "nn" to listOf("n")
     )
 
     fun ends(canonical: String, supplied: String, offset: Int): List<Int> {
@@ -55,6 +64,8 @@ internal object JapaneseReadingMatch {
                 match(index + 1, position + 1)
             if (canonical[index] == 'n' && canonical.getOrNull(index + 1)?.let { it in "bpm" } == true && supplied[position] == 'm')
                 match(index + 1, position + 1)
+            if (canonical[index] == 'n' && canonical.getOrNull(index + 1) != 'n' && supplied.startsWith("nn", position))
+                match(index + 1, position + 2)
             // Some providers write isolated vowels as yi/wu. Do not turn the
             // vowel inside ki/shi/etc. into an arbitrary extra consonant.
             if (index == 0 || canonical[index - 1] in "aeioun") {

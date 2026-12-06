@@ -21,6 +21,7 @@ internal class AppleMusicCustomLyricsTarget(
     private val symbols: TargetSymbolResolver,
     private val currentSong: CurrentSongIdentityCache,
     private val autoLyricsRuntime: AutoLyricsRuntime? = null,
+    private val lyricKt: PluginLyricKtBridge? = null,
 ) : CustomLyricsTarget {
     private var installedResult: TargetCapabilityInstall? = null
     private val registration = HookRegistrationScope()
@@ -168,7 +169,20 @@ internal class AppleMusicCustomLyricsTarget(
         )
         val autoSession = autoLyricsRuntime?.let { runtime ->
             AutoLyricsReplacementSession(
-                onLookupFinished = { id, _ -> mainHandler.post { if (registration.isActive) lookupFinished(id) } },
+                onLookupFinished = { id, hasReplacement ->
+                    mainHandler.post {
+                        if (registration.isActive) {
+                            lookupFinished(id)
+                            if (!hasReplacement &&
+                                currentSong.current()?.details?.appleMusicId == id &&
+                                session.readyReplacementFor(id) == null &&
+                                nativeById[id]?.let(parser::isAlive) != true
+                            ) {
+                                lyricKt?.onLookupExhausted(id)
+                            }
+                        }
+                    }
+                },
                 onCacheCheckFinished = { id, hit -> mainHandler.post { if (registration.isActive) cacheCheckFinished(id, hit) } },
                 fetchCandidate = fetch@{ appleMusicId ->
                     if (!replacementEnabled()) return@fetch null
@@ -210,6 +224,7 @@ internal class AppleMusicCustomLyricsTarget(
                             "durationMs=${track?.durationMs ?: 0L}",
                     )
                     track?.let { CurrentLyricsSourceStatus.rememberMatchInput(application, it) }
+                    val existing = runtime.cache.read(appleMusicId)
                     val nativeDocument = nativeById[appleMusicId]?.let(nativeText::get)
                     val selected = CurrentLyricsSourceStatus.selectedSource(application, appleMusicId)
                     val searched = when {
@@ -232,7 +247,21 @@ internal class AppleMusicCustomLyricsTarget(
                     ModernXposedRuntime.log(
                         "Desktop Lyrics lookup result id=$appleMusicId source=${resolved?.source ?: "none"}",
                     )
-                    resolved?.let { candidate ->
+                    val existingSource = existing?.let(AutoLyricsCachePolicy::readSource)
+                    val chosen = if (selected == null && existing != null && existingSource != null &&
+                        NativeLyricsPreferencePolicy.retainsExisting(
+                            com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(application),
+                            existingSource, existing, resolved?.source, resolved?.ttml,
+                            com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty())) {
+                        ModernXposedRuntime.log("lyrics retained id=$appleMusicId reason=candidate-not-better old=$existingSource new=${resolved?.source}")
+                        AutoLyricsCandidate(existingSource, existing)
+                    } else resolved
+                    chosen?.let { raw ->
+                        val candidate = raw.copy(ttml = runtime.cache.enrichFromHistory(appleMusicId, raw.ttml))
+                        ModernXposedRuntime.log("lyrics selection id=$appleMusicId selected=$selected candidate=${candidate.source} " +
+                            "mode=${TtmlTimingPolicy.metadataOf(candidate.ttml).timingMode} " +
+                            "translations=${TtmlSubtitleTrack.subtitleValues(candidate.ttml).size}")
+
                         val details = currentSong.current()
                             ?.takeIf { it.details.appleMusicId == appleMusicId }
                             ?.details
@@ -270,6 +299,11 @@ internal class AppleMusicCustomLyricsTarget(
                     CurrentLyricsSourceStatus.rememberCandidate(
                         application, id, candidate.source, candidate.ttml,
                     )
+                    mainHandler.post {
+                        if (registration.isActive && currentSong.current()?.details?.appleMusicId == id) {
+                            lyricKt?.onDocumentReady(id, candidate.ttml)
+                        }
+                    }
                 },
                 parseTtml = parseReplacement,
                 presentationKey = { "simplified=${com.tcrrry.lyrics.engine.lyrics.LyricsPreference.simplifiedChinese(application)}" },
@@ -366,6 +400,12 @@ internal class AppleMusicCustomLyricsTarget(
             mainHandler.post { if (registration.isActive && currentSong.current()?.details?.appleMusicId == id)
                 CurrentLyricsSourceStatus.refreshSilently(id) }
         }
+        lyricKt?.shouldHoldNativeWhileLoading = { id ->
+            registration.isActive && replacementEnabled() &&
+                (session.isTracking(id) || autoSession?.isTracking(id) == true ||
+                    session.readyReplacementFor(id) != null || autoSession?.readyReplacementFor(id) != null)
+        }
+        registration.onClose { lyricKt?.shouldHoldNativeWhileLoading = null }
         if (resultProfile?.document?.has("lyricResultSubmission") == true) {
             var bridgeRef: LyricsResultSubmissionBridge? = null
             HostLyricsSubmissionGuard.install(
@@ -390,6 +430,12 @@ internal class AppleMusicCustomLyricsTarget(
                         (previous == null || nativeText[previous] != nativeText[original])
                     if (changed && replacementEnabled()) mainHandler.post {
                         val prepared = autoSession?.readyReplacementFor(id)
+                        ModernXposedRuntime.log("lyrics native comparison id=$id source=${preparedSource[id]} " +
+                            "selected=${CurrentLyricsSourceStatus.selectedSource(application, id)} " +
+                            "old=${prepared?.let { parser.documentOf(it) }?.let(TtmlTimingPolicy::metadataOf)?.timingMode} " +
+                            "new=${nativeText[original]?.let(TtmlTimingPolicy::metadataOf)?.timingMode} " +
+                            "quality=${com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(application)} " +
+                            "order=${com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application)}")
                         if (registration.isActive && replacementEnabled() && currentSong.current()?.details?.appleMusicId == id &&
                             autoSession?.awaitingCachedReplacement(id) != true &&
                             !(prepared != null && preparedSource[id] == "APPLE_NATIVE") &&
@@ -397,9 +443,13 @@ internal class AppleMusicCustomLyricsTarget(
                                 com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(application),
                                 CurrentLyricsSourceStatus.selectedSource(application, id),
                                 nativeText[original], hasImportedLyrics(id), preparedSource[id],
-                                prepared?.let { timingObservations.metadataOf(parser.unwrap(it))?.timingMode },
+                                prepared?.let { parser.documentOf(it)?.let(TtmlTimingPolicy::metadataOf)?.timingMode
+                                    ?: timingObservations.metadataOf(parser.unwrap(it))?.timingMode },
                                 prepared == null && autoSession?.isTracking(id) == true,
-                                com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty())) autoSession?.refreshCurrent(id)
+                                com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty())) {
+                            ModernXposedRuntime.log("lyrics refresh reason=late-native id=$id previous=${preparedSource[id]}")
+                            autoSession?.refreshCurrent(id)
+                        }
                     }
                 }
                 if (!replacementEnabled()) {
@@ -455,7 +505,8 @@ internal class AppleMusicCustomLyricsTarget(
             lookupFinished = resultBridge::onLookupFinished
             cacheCheckFinished = { id, hit -> if (!hit) resultBridge.onCacheCheckFinished(id) }
             // Result submission owns installation; seek/repeat recovery only restarts native playback events.
-            NativeLyricsPlaybackRecovery.resolve(installMethod.declaringClass) { fragment ->
+            NativeLyricsPlaybackRecovery.resolve(installMethod.declaringClass,
+                nativeDisplay = { fragment -> lyricKt?.ownsDisplay(fragment) != true }) { fragment ->
                 currentSong.current()?.details?.appleMusicId?.takeIf { it > 0L && it == seam.currentItemAdamIdOf(fragment) }
             }?.let { recovery ->
                 resultBridge.pageObserver = recovery::watch
@@ -491,6 +542,11 @@ internal class AppleMusicCustomLyricsTarget(
             }
             publishToPage = { id ->
                 resultBridge.onReplacementPublished(id)
+                if (currentSong.current()?.details?.appleMusicId == id) {
+                    readyReplacementFor(id)?.let(parser::documentOf)?.let { xml ->
+                        lyricKt?.onDocumentReady(id, xml)
+                    }
+                }
                 // Status observes the installed pointer; publication alone isn't an install.
                 activeFragment?.get()?.let(::syncResultStatus)
             }
@@ -530,6 +586,8 @@ internal class AppleMusicCustomLyricsTarget(
                             if (doc != null) NativeLyricsPronunciationSubtitle.rememberForSong(id, installed, doc)
                         }
                         resultBridge.onInstalled(fragment, installed)
+                        if (id > 0L) lyricKt?.onInstalled(fragment, id, installed,
+                            installed?.let { parser.documentOf(it) ?: nativeText[it] })
                         syncResultStatus(fragment)
                         NativeLyricsAuxiliaryControls.synchronize(fragment)
                     }
@@ -602,6 +660,7 @@ internal class AppleMusicCustomLyricsTarget(
                 resultBridge.onSongChanged(id)
                 autoSession?.onSongChanged(id)
                 if (replacementEnabled()) {
+                    id?.let { if (it > 0L) lyricKt?.beginLoading(it) }
                     id?.let(session::ensureRequested)
                     id?.let { if (session.readyReplacementFor(it) == null) autoSession?.ensureRequested(it) }
                 }
@@ -862,15 +921,23 @@ internal class AppleMusicCustomLyricsTarget(
                                 (previous == null || nativeText[previous] != nativeText[original])
                             if (changed && enabled) mainHandler.post {
                                 val prepared = autoSession?.readyReplacementFor(adamId)
+                                ModernXposedRuntime.log("lyrics native comparison id=$adamId source=${preparedSource[adamId]} " +
+                                    "selected=${CurrentLyricsSourceStatus.selectedSource(application, adamId)} " +
+                                    "old=${prepared?.let { parser.documentOf(it) }?.let(TtmlTimingPolicy::metadataOf)?.timingMode} " +
+                                    "new=${nativeText[original]?.let(TtmlTimingPolicy::metadataOf)?.timingMode} " +
+                                    "quality=${com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(application)} " +
+                                    "order=${com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application)}")
                                 if (registration.isActive && replacementEnabled() && currentSong.current()?.details?.appleMusicId == adamId &&
                                     !(prepared != null && preparedSource[adamId] == "APPLE_NATIVE") &&
                                     NativeLyricsPreferencePolicy.refreshForNativeDocument(
                                         com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(application),
                                         CurrentLyricsSourceStatus.selectedSource(application, adamId),
                                         nativeText[original], hasImportedLyrics(adamId), preparedSource[adamId],
-                                        prepared?.let { timingObservations.metadataOf(parser.unwrap(it))?.timingMode },
+                                        prepared?.let { parser.documentOf(it)?.let(TtmlTimingPolicy::metadataOf)?.timingMode
+                                    ?: timingObservations.metadataOf(parser.unwrap(it))?.timingMode },
                                         prepared == null && autoSession?.isTracking(adamId) == true,
                                         com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty())) {
+                                    ModernXposedRuntime.log("lyrics refresh reason=late-native id=$adamId previous=${preparedSource[adamId]}")
                                     autoSession?.refreshCurrent(adamId)
                                 }
                             }
@@ -1087,6 +1154,7 @@ internal class AppleMusicCustomLyricsTarget(
             })
         }.isSuccess
         session.start()
+        val scheduledRunnables = java.util.concurrent.ConcurrentHashMap<Long, Runnable>()
         CurrentLyricsSourceStatus.installRefreshHandler { id, userInitiated ->
             if (!replacementEnabled()) {
                 if (currentSong.current()?.details?.appleMusicId == id) {
@@ -1096,14 +1164,35 @@ internal class AppleMusicCustomLyricsTarget(
                 } else false
             } else if (currentSong.current()?.details?.appleMusicId == id && autoSession != null && !session.isMapped(id)) {
                 if (userInitiated) userRefreshes.add(id)
-                if (scheduledRefreshes.add(id)) mainHandler.postDelayed({
-                    scheduledRefreshes.remove(id)
-                    if (currentSong.current()?.details?.appleMusicId == id && !session.isMapped(id)) {
-                        if (userRefreshes.contains(id)) autoLyricsRuntime?.invalidateSearch?.invoke(id)
-                        activeFragment?.get()?.let { readyReapply.recordMiss(it, id) }
-                        autoSession.refreshCurrent(id, CurrentLyricsSourceStatus.sourceCycleTicket(id))
-                    } else userRefreshes.remove(id)
-                }, 200L)
+                if (scheduledRefreshes.add(id)) {
+                    val task = Runnable {
+                        scheduledRunnables.remove(id)
+                        scheduledRefreshes.remove(id)
+                        if (currentSong.current()?.details?.appleMusicId == id && !session.isMapped(id)) {
+                            if (userRefreshes.contains(id)) autoLyricsRuntime?.invalidateSearch?.invoke(id)
+                            activeFragment?.get()?.let { readyReapply.recordMiss(it, id) }
+                            autoSession.refreshCurrent(id, CurrentLyricsSourceStatus.sourceCycleTicket(id))
+                        } else userRefreshes.remove(id)
+                    }
+                    scheduledRunnables[id] = task
+                    mainHandler.postDelayed(task, 200L)
+                }
+                true
+            } else false
+        }
+        CurrentLyricsSourceStatus.installImmediateRefreshHandler { id ->
+            if (!replacementEnabled()) {
+                if (currentSong.current()?.details?.appleMusicId == id) {
+                    activeFragment?.get()?.let { readyReapply.recordMiss(it, id) }
+                    publishToPage(id)
+                    nativeById[id]?.let(parser::isAlive) == true
+                } else false
+            } else if (currentSong.current()?.details?.appleMusicId == id && autoSession != null && !session.isMapped(id)) {
+                scheduledRunnables.remove(id)?.let(mainHandler::removeCallbacks)
+                scheduledRefreshes.remove(id)
+                userRefreshes.remove(id)
+                activeFragment?.get()?.let { readyReapply.recordMiss(it, id) }
+                autoSession.refreshCurrent(id, CurrentLyricsSourceStatus.sourceCycleTicket(id))
                 true
             } else false
         }

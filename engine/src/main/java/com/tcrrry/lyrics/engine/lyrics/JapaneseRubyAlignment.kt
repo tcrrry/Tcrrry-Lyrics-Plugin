@@ -6,7 +6,16 @@ import java.util.Locale
 internal object JapaneseRubyAlignment {
     data class Unit(val start: Int, val end: Int, val reading: String)
     data class Result(val units: List<Unit>, val dictionaryMatch: Boolean, val perCharacter: Boolean = false)
-    private fun normalized(text: String) = text.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
+    private fun normalized(text: String) = text.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT).map {
+        when (it) {
+            'ā', 'â', 'à', 'á' -> 'a'
+            'ī', 'î', 'ì', 'í' -> 'i'
+            'ū', 'û', 'ù', 'ú' -> 'u'
+            'ē', 'ê', 'è', 'é' -> 'e'
+            'ō', 'ô', 'ò', 'ó' -> 'o'
+            else -> it
+        }
+    }.joinToString("")
     fun displayReading(text:String)=text.filter { it.isLetterOrDigit() || it=='\'' || it=='’' || it=='-' }
 
     fun align(original: String, reading: String): Result? {

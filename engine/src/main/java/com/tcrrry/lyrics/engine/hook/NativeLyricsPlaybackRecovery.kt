@@ -15,6 +15,7 @@ internal class NativeLyricsPlaybackRecovery private constructor(
     private val type: Class<*>,
     private val clock: NativeLyricsPlaybackClock,
     private val songId: (Any) -> Long?,
+    private val nativeDisplay: (Any) -> Boolean,
 ) : AutoCloseable {
     private fun field(name: String) = type.lyricsDeclaredField(name).apply { isAccessible = true }
     private val getView = type.getMethod("getView")
@@ -103,6 +104,7 @@ internal class NativeLyricsPlaybackRecovery private constructor(
     private val anchors = NativeLyricsSeekAnchor()
     private val presentation = NativeLyricsSeekPresentation.resolve(type)
     private var closed = false
+    private var independentDisplay = false
     private var revision = 0L
     private val hooks = HookRegistrationScope()
     private val seekReady = Runnable {
@@ -159,13 +161,13 @@ internal class NativeLyricsPlaybackRecovery private constructor(
         ModernXposedRuntime.hookMethod(process, object : ModernMethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val fragment = owner.get() ?: return
-                if (transitioning && param.thisObject === processor.get(fragment) &&
+                if (nativeDisplay(fragment) && transitioning && param.thisObject === processor.get(fragment) &&
                     param.args.firstOrNull() === transitionDocument.get()) param.result = 100L
             }
         }, hooks)
         clock.observeSeeks(hooks, before = { receiver, position ->
             val fragment = owner.get()
-            if (!closed && fragment != null && clock.owns(fragment, receiver)) {
+            if (!closed && fragment != null && nativeDisplay(fragment) && clock.owns(fragment, receiver)) {
                 revision++
                 requestedPosition = position; requestedAt = SystemClock.uptimeMillis()
                 transitioning = true
@@ -178,7 +180,7 @@ internal class NativeLyricsPlaybackRecovery private constructor(
             }
         }, after = { receiver, success ->
             val fragment = owner.get()
-            if (!closed && fragment != null && clock.owns(fragment, receiver)) {
+            if (!closed && fragment != null && nativeDisplay(fragment) && clock.owns(fragment, receiver)) {
                 if (!success) cancelPendingSeek()
                 else { main.removeCallbacks(seekReady); main.postDelayed(seekReady, 60L) }
             }
@@ -484,6 +486,18 @@ internal class NativeLyricsPlaybackRecovery private constructor(
 
     private fun sample(seed: Boolean = false) {
         val fragment = owner.get() ?: return
+        if (!nativeDisplay(fragment)) {
+            if (!independentDisplay) {
+                cancelPendingSeek()
+                independentDisplay = true
+                userTouchActive = false
+                clearFocusWatchdogTimers()
+                clearClockSkewTracking()
+            }
+            return
+        }
+        val returnedToNative = independentDisplay
+        independentDisplay = false
         val view = root.get() ?: return
         val id = songId(fragment)?.takeIf { it > 0L } ?: run {
             reset(); return
@@ -505,6 +519,7 @@ internal class NativeLyricsPlaybackRecovery private constructor(
             sampledSong = id; lastPosition = null; pendingPausedSeek = false
         }
         val previousPosition = lastPosition
+        if (returnedToNative) pendingPausedSeek = true
         // A paused clock cannot move continuously: even a small forward change is an explicit seek.
         if (!seed && !time.playing && lastPosition?.let { it != time.position } == true) pendingPausedSeek = true
         lastPosition = time.position
@@ -683,8 +698,8 @@ internal class NativeLyricsPlaybackRecovery private constructor(
     }
 
     companion object {
-        fun resolve(type: Class<*>, songId: (Any) -> Long?): NativeLyricsPlaybackRecovery? = runCatching {
-            NativeLyricsPlaybackRecovery(type, requireNotNull(NativeLyricsPlaybackClock.resolve(type)), songId)
+        fun resolve(type: Class<*>, nativeDisplay: (Any) -> Boolean = { true }, songId: (Any) -> Long?): NativeLyricsPlaybackRecovery? = runCatching {
+            NativeLyricsPlaybackRecovery(type, requireNotNull(NativeLyricsPlaybackClock.resolve(type)), songId, nativeDisplay)
         }.onFailure { ModernXposedRuntime.log("Native lyric playback recovery unavailable", it) }.getOrNull()
     }
 }

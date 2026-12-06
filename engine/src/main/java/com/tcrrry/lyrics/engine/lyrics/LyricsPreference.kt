@@ -24,6 +24,80 @@ internal object LyricsPreference {
     }
     fun smoothShortUnits(context: Context) = prefs(context).getBoolean("smooth_short_units", true)
     fun rubyPronunciation(context: Context) = prefs(context).getBoolean("ruby_pronunciation", false)
+    fun lyricContrast(context: Context) = prefs(context).getInt("lyric_contrast", 80).coerceIn(0, 100)
+    fun updateLyricContrast(context: Context, percent: Int) {
+        prefs(context).edit().putInt("lyric_contrast", percent.coerceIn(0, 100)).apply()
+    }
+    fun pronunciationBrightness(context: Context) = prefs(context).getInt("pronunciation_brightness", 60).coerceIn(0, 100)
+    fun translationBrightness(context: Context) = prefs(context).getInt("translation_brightness", 70).coerceIn(0, 100)
+    const val DEFAULT_HIGHLIGHT_BRIGHTNESS = 94
+    const val DEFAULT_BASE_BRIGHTNESS = 10
+    const val DEFAULT_AUXILIARY_BRIGHTNESS = 25
+    fun highlightBrightness(context: Context) = prefs(context).getInt("body_highlight_brightness", DEFAULT_HIGHLIGHT_BRIGHTNESS).coerceIn(0, 100)
+    fun baseBrightness(context: Context): Int {
+        val saved = prefs(context)
+        val inherited = if (saved.contains("lyric_contrast")) 60 - lyricContrast(context) / 2 else DEFAULT_BASE_BRIGHTNESS
+        return saved.getInt("body_base_brightness", inherited).coerceIn(0, 100)
+    }
+    fun auxiliaryBrightness(context: Context): Int {
+        val saved = prefs(context)
+        val old = listOf("pronunciation_brightness", "translation_brightness").filter(saved::contains)
+        val inherited = if (old.isEmpty()) DEFAULT_AUXILIARY_BRIGHTNESS else
+            old.map { saved.getInt(it, DEFAULT_AUXILIARY_BRIGHTNESS).coerceIn(0, 100) }.average().toInt()
+        return saved.getInt("auxiliary_text_brightness", inherited).coerceIn(0, 100)
+    }
+    fun updateHighlightBrightness(context: Context, percent: Int) { prefs(context).edit().putInt("body_highlight_brightness", percent.coerceIn(0,100)).apply() }
+    fun updateBaseBrightness(context: Context, percent: Int) { prefs(context).edit().putInt("body_base_brightness", percent.coerceIn(0,100)).apply() }
+    fun updateAuxiliaryBrightness(context: Context, percent: Int) { prefs(context).edit().putInt("auxiliary_text_brightness", percent.coerceIn(0,100)).apply() }
+    enum class BrightnessChannel(val label: String, val key: String, val midpoint: Int) {
+        HIGHLIGHT("已唱正文", "body_highlight_brightness", DEFAULT_HIGHLIGHT_BRIGHTNESS),
+        BASE("待唱正文", "body_base_brightness", DEFAULT_BASE_BRIGHTNESS),
+        AUXILIARY("发音与译文", "auxiliary_text_brightness", DEFAULT_AUXILIARY_BRIGHTNESS);
+
+        fun progress(context: Context): Int {
+            val absolute = when (this) {
+                HIGHLIGHT -> highlightBrightness(context)
+                BASE -> baseBrightness(context)
+                AUXILIARY -> auxiliaryBrightness(context)
+            }
+            val inferred = if (absolute <= midpoint) (absolute * 50 + midpoint / 2) / midpoint
+                else 50 + ((absolute - midpoint) * 50 + (100 - midpoint) / 2) / (100 - midpoint)
+            return prefs(context).getInt(key + "_slider", inferred).coerceIn(0, 100)
+        }
+
+        fun save(context: Context, progress: Int) {
+            val level = progress.coerceIn(0, 100)
+            val absolute = if (level <= 50) (level * midpoint + 25) / 50
+                else midpoint + ((level - 50) * (100 - midpoint) + 25) / 50
+            prefs(context).edit().putInt(key, absolute).putInt(key + "_slider", level).apply()
+        }
+    }
+    fun lyricSize(context: Context) = prefs(context).getInt("lyric_size_percent", 100).coerceIn(70, 150)
+    fun updateLyricSize(context: Context, size: Int) {
+        prefs(context).edit().putInt("lyric_size_percent", size.coerceIn(70, 150)).apply()
+    }
+    fun resetTextBrightness(context: Context) {
+        prefs(context).edit().putInt("body_highlight_brightness", DEFAULT_HIGHLIGHT_BRIGHTNESS)
+            .putInt("body_base_brightness", DEFAULT_BASE_BRIGHTNESS)
+            .putInt("auxiliary_text_brightness", DEFAULT_AUXILIARY_BRIGHTNESS)
+            .apply { BrightnessChannel.values().forEach { remove(it.key + "_slider") } }.apply()
+    }
+    fun updatePronunciationBrightness(context: Context, percent: Int) {
+        prefs(context).edit().putInt("pronunciation_brightness", percent.coerceIn(0, 100)).apply()
+    }
+    fun updateTranslationBrightness(context: Context, percent: Int) {
+        prefs(context).edit().putInt("translation_brightness", percent.coerceIn(0, 100)).apply()
+    }
+    fun observeAppearance(context: Context, changed: () -> Unit): AutoCloseable {
+        val values = prefs(context)
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key in setOf("lyric_contrast", "pronunciation_brightness", "translation_brightness",
+                "body_highlight_brightness", "body_base_brightness", "auxiliary_text_brightness",
+                "kanji_kana_below_main", "ruby_pronunciation", "lyric_size_percent")) changed()
+        }
+        values.registerOnSharedPreferenceChangeListener(listener)
+        return AutoCloseable { values.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
     fun hideOpeningCredits(context: Context) = prefs(context).getBoolean("hide_opening_credits", false)
     fun simplifiedChinese(context: Context) = prefs(context).getBoolean("simplified_chinese", false)
     fun normalizeSourceOrder(raw: List<String>): List<String> {
@@ -64,6 +138,10 @@ internal object LyricsPreference {
     fun updateRubyPronunciation(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean("ruby_pronunciation", enabled)
             .putInt("revision", revision(context) + 1).apply()
+    }
+    fun kanjiKanaBelowMain(context: Context) = prefs(context).getBoolean("kanji_kana_below_main", false)
+    fun updateKanjiKanaBelowMain(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("kanji_kana_below_main", enabled).apply()
     }
     fun revision(context: Context) = prefs(context).getInt("revision", 0)
     fun update(context: Context, quality: Boolean = qualityFirst(context), smooth: Boolean = smoothShortUnits(context)) {

@@ -17,8 +17,8 @@ import com.kyant.backdrop.effects.vibrancy
 
 /** Floating material below the native-backed iOS menu controls. */
 @Composable
-fun GlassPlayerMoreMenu(backdrop: Backdrop, dark: Boolean) {
-    val shape = RoundedCornerShape(28.dp)
+fun GlassPlayerMoreMenu(backdrop: Backdrop, dark: Boolean, cornerRadiusDp: Float = 28f) {
+    val shape = RoundedCornerShape(cornerRadiusDp.dp)
     val surface = if (dark) Color(0xFF3A3A3C) else Color(0xFFF2F2F7)
     Box(Modifier.fillMaxSize().compatDrawBackdrop(backdrop = backdrop, shape = { shape }, effects = {
         vibrancy()

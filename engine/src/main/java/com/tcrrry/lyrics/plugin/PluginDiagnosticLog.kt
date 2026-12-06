@@ -259,8 +259,8 @@ internal object PluginDiagnosticLog {
 
     fun menuSummary(context: Context): String {
         val total = Channel.entries.sumOf { channelInfo(context, it).sizeBytes }
-        return if (total > 0L) "常驻记录 · 歌词 / 混音 / USB（共 ${formatSize(total)}）"
-        else "常驻记录 · 歌词 / 混音 / USB"
+        return if (total > 0L) "常驻记录 · 歌词 / 智能混音（共 ${formatSize(total)}）"
+        else "常驻记录 · 歌词 / 智能混音"
     }
 
     fun buildDiagnosticHeader(context: Context): String {

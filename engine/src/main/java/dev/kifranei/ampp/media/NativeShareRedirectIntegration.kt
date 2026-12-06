@@ -19,10 +19,12 @@ internal class NativeShareRedirectIntegration(private val build: TargetBuild, pr
             val type = runCatching {
                 loader.loadClass("com.apple.android.music.common.actionsheet.lyrics.ShareLyricsActionSheetFragment\$e")
             }.getOrNull() ?: return TargetCapabilityInstall.Unsupported("No lyrics share handler for ${build.displayName}")
-            val method = runCatching {
-                type.getDeclaredMethod("z", Int::class.javaPrimitiveType, View::class.java,
-                    loader.loadClass("com.apple.android.music.model.CollectionItemView"))
-            }.getOrNull() ?: return TargetCapabilityInstall.Unsupported("No lyrics share action for ${build.displayName}")
+            val collectionItemViewClass = loader.loadClass("com.apple.android.music.model.CollectionItemView")
+            val method = setOf("w", "z").firstNotNullOfOrNull { name ->
+                runCatching {
+                    type.getDeclaredMethod(name, Int::class.javaPrimitiveType, View::class.java, collectionItemViewClass)
+                }.getOrNull()
+            } ?: return TargetCapabilityInstall.Unsupported("No lyrics share action for ${build.displayName}")
             check(MediaRuntime.observeMethod(method, object : PluginMethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val clicked = param.args.getOrNull(1) as? View ?: return

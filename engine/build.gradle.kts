@@ -3,7 +3,7 @@ val pluginManifest = groovy.json.JsonSlurper().parse(rootProject.file("plugin.js
 android {
  namespace = "com.tcrrry.lyrics.engine"
  compileSdk = 37
- defaultConfig { applicationId = "com.tcrrry.lyrics.plugin.compiler"; minSdk = 26; targetSdk = 37; versionCode = 4; versionName = "1.0.3"; buildConfigField("String","HOST_PACKAGE","\"com.apple.android.music\"") }
+ defaultConfig { applicationId = "com.tcrrry.lyrics.plugin.compiler"; minSdk = (pluginManifest["minAndroidApi"] as Number).toInt(); targetSdk = 37; versionCode = 4; versionName = "1.0.3"; buildConfigField("String","HOST_PACKAGE","\"com.apple.android.music\"") }
  buildFeatures { buildConfig = true; compose = true }
  defaultConfig { buildConfigField("String", "PLUGIN_VERSION", "\"${pluginManifest["versionName"]}\"") }
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
@@ -20,6 +20,7 @@ val glassRendering = listOf(
  "org.jetbrains:annotations:26.1.0",
 )
 dependencies {
+ implementation(project(":lyrics"))
  compileOnly(files(rootProject.file("lib/ampp-plugin-api-v1.jar")))
  compileOnly(glassHost)
  glassRendering.forEach { compileOnly(it); testImplementation(it) }
@@ -31,6 +32,7 @@ dependencies {
  implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
  implementation("com.atilika.kuromoji:kuromoji-ipadic:0.9.0")
  implementation("androidx.recyclerview:recyclerview:1.4.0")
+ implementation("org.java-websocket:Java-WebSocket:1.6.0")
  testImplementation("androidx.constraintlayout:constraintlayout:2.2.1")
  testImplementation("com.google.android.flexbox:flexbox:3.0.0")
  testImplementation("junit:junit:4.13.2")

@@ -1,21 +1,34 @@
 package com.tcrrry.lyrics.engine.ui
 
+import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.unit.Density
+import com.kyant.backdrop.Backdrop
 import java.util.WeakHashMap
 
 /** Inherit the settings surface through view ancestry; scoped calls cannot leave a sticky mode. */
@@ -47,13 +60,22 @@ internal object SettingsSurfaceContext {
     }
 }
 
-/** Opaque, host-colored base: glass controls must not reveal the player from this entrance. */
-internal class SettingsHostBackdrop(private val color: Int) : SettingsPanelBackdrop {
+/** Opaque, host-colored panel base preventing artwork/lyrics bleed-through. */
+@Suppress("UNUSED_PARAMETER")
+internal class SettingsHostBackdrop(
+    private val color: Int,
+    activity: Activity? = null,
+    consumer: View? = null,
+) : SettingsPanelBackdrop {
     val dark = Color.luminance(color) < .5f
     override val washColor = Color.TRANSPARENT
     override val hasSnapshot = true
     override val isCoordinatesDependent = false
-    override fun capture(ready: (Boolean) -> Unit) = ready(true)
+
+    override fun capture(ready: (Boolean) -> Unit) {
+        ready(true)
+    }
+
     override fun drawNative(canvas: Canvas, view: View, paint: Paint, destination: RectF): Boolean {
         canvas.drawColor(color)
         return true

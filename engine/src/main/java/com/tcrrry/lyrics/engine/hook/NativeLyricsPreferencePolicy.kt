@@ -6,14 +6,24 @@ internal object NativeLyricsPreferencePolicy {
     fun refreshForNativeDocument(preferNative: Boolean, selectedSource: String?, preparedTiming: TtmlTimingMode?, preparing: Boolean): Boolean =
         preferNative || (selectedSource == null && !preparing && preparedTiming != TtmlTimingMode.WORD)
     fun preferNative(qualityFirst: Boolean, selectedSource: String?, nativeTtml: String? = null,
-        hasCustomLyrics: Boolean = false): Boolean =
-        selectedSource == LyricsSourceMenuPolicy.NATIVE || (selectedSource == null && !hasCustomLyrics &&
-            (qualityFirst || nativeTtml?.let(TtmlTimingPolicy::hasTimedWords) == true))
+        hasCustomLyrics: Boolean = false): Boolean {
+        if (selectedSource == LyricsSourceMenuPolicy.NATIVE) return true
+        if (selectedSource != null || hasCustomLyrics) return false
+        if (nativeTtml != null && TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml)) return false
+        return qualityFirst || nativeTtml?.let(TtmlTimingPolicy::hasTimedWords) == true
+    }
     /** Only automatic word-first matching can fall back to the original line document. */
     fun useNativeLineFallback(selectedSource: String?, nativeTtml: String?, candidateTtml: String?,
-        hasCustomLyrics: Boolean = false): Boolean =
-        selectedSource == null && !hasCustomLyrics && nativeTtml != null && hasContent(nativeTtml) &&
-            (candidateTtml == null || !TtmlTimingPolicy.hasTimedWords(candidateTtml))
+        hasCustomLyrics: Boolean = false): Boolean {
+        if (selectedSource != null || hasCustomLyrics || nativeTtml == null || !hasContent(nativeTtml)) return false
+        if (TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml) &&
+            candidateTtml != null &&
+            !TtmlTimingPolicy.isExplicitlyUntimed(candidateTtml)
+        ) {
+            return false
+        }
+        return candidateTtml == null || !TtmlTimingPolicy.hasTimedWords(candidateTtml)
+    }
 
     fun sourceRank(source: String?, sourceOrder: List<String>): Int {
         if (sourceOrder.isEmpty()) {
@@ -38,6 +48,7 @@ internal object NativeLyricsPreferencePolicy {
         if (sourceOrder.isEmpty()) return preferNative(qualityFirst, selectedSource, nativeTtml, hasCustomLyrics)
         if (selectedSource == LyricsSourceMenuPolicy.NATIVE) return true
         if (selectedSource != null || hasCustomLyrics) return false
+        if (nativeTtml != null && TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml)) return false
         if (sourceRank("APPLE_NATIVE", sourceOrder) != 0) return false
         return qualityFirst || nativeTtml?.let(TtmlTimingPolicy::hasTimedWords) == true
     }
@@ -53,6 +64,9 @@ internal object NativeLyricsPreferencePolicy {
     ): Boolean {
         if (selectedSource != null || hasCustomLyrics || nativeTtml == null || !hasContent(nativeTtml)) return false
         if (candidateTtml == null) return true
+        if (TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml) && !TtmlTimingPolicy.isExplicitlyUntimed(candidateTtml)) {
+            return false
+        }
         val nativeRank = sourceRank("APPLE_NATIVE", sourceOrder)
         val candidateRank = sourceRank(candidateSource, sourceOrder)
         if (qualityFirst) return nativeRank < candidateRank
@@ -76,6 +90,7 @@ internal object NativeLyricsPreferencePolicy {
         if (preparedTiming != null && preparedSource == "APPLE_NATIVE") return false
         if (selectedSource == LyricsSourceMenuPolicy.NATIVE) return true
         if (nativeTtml == null || !hasContent(nativeTtml)) return false
+        if (TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml)) return false
         if (preparedTiming != null) {
             val nativeRank = sourceRank("APPLE_NATIVE", sourceOrder)
             val preparedRank = sourceRank(preparedSource, sourceOrder)
@@ -84,7 +99,18 @@ internal object NativeLyricsPreferencePolicy {
             val preparedWord = preparedTiming == TtmlTimingMode.WORD
             return if (nativeWord != preparedWord) nativeWord else nativeRank < preparedRank
         }
-        return if (preparing) preferNativeBeforeSearch(qualityFirst, selectedSource, nativeTtml, hasCustomLyrics, sourceOrder) else true
+        return false
+    }
+
+    fun retainsExisting(qualityFirst: Boolean, previousSource: String, previousTtml: String,
+        incomingSource: String?, incomingTtml: String?, sourceOrder: List<String>): Boolean {
+        if (incomingTtml == null || !hasContent(incomingTtml)) return true
+        if (!qualityFirst) {
+            val oldWord = TtmlTimingPolicy.hasTimedWords(previousTtml)
+            val newWord = TtmlTimingPolicy.hasTimedWords(incomingTtml)
+            if (oldWord != newWord) return oldWord
+        }
+        return sourceRank(previousSource, sourceOrder) < sourceRank(incomingSource, sourceOrder)
     }
 
     private val paragraph = Regex("(?is)<p\\b[^>]*>(.*?)</p\\s*>")

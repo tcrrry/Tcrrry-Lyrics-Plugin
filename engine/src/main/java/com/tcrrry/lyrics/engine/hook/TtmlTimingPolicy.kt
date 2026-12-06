@@ -99,6 +99,27 @@ object TtmlTimingPolicy {
 
     fun isWord(ttml: String): Boolean = modeOf(ttml) == TtmlTimingMode.WORD
 
+    /** True only when the document declares `timing="None"` and contains no line/word timestamps. */
+    fun isExplicitlyUntimed(ttml: String): Boolean {
+        val root = rootTag.find(ttml)?.value ?: return false
+        val declared = timingAttribute.find(root)?.let { match ->
+            match.groups[1]?.value ?: match.groups[2]?.value
+        }?.trim() ?: return false
+        if (!declared.equals("None", ignoreCase = true)) return false
+        val body = Regex("(?is)<body\\b[^>]*>(.*?)</body\\s*>").find(ttml)?.groupValues?.get(1) ?: return true
+        val hasTimedSpan = Regex("(?is)<span\\b([^>]*)>").findAll(body).any { span ->
+            val attrs = span.groupValues[1]
+            Regex("(?i)\\bbegin\\s*=").containsMatchIn(attrs) &&
+                Regex("(?i)\\bend\\s*=").containsMatchIn(attrs)
+        }
+        val hasTimedParagraph = Regex("(?is)<p\\b([^>]*)>").findAll(body).any { paragraph ->
+            val attrs = paragraph.groupValues[1]
+            Regex("(?i)\\bbegin\\s*=").containsMatchIn(attrs) &&
+                Regex("(?i)\\bend\\s*=").containsMatchIn(attrs)
+        }
+        return !hasTimedSpan && !hasTimedParagraph
+    }
+
     /** Word declaration alone is insufficient; auxiliary/head spans are excluded. */
     fun hasTimedWords(ttml: String): Boolean {
         if (!isWord(ttml)) return false

@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.ScrollView
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -25,21 +26,29 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import java.util.WeakHashMap
 import kotlin.math.abs
 
@@ -64,16 +73,77 @@ internal data class SettingsGlassBounds(val view: View, val style: SettingsGlass
 internal fun SettingsLiquidSegments(group: SettingsSegmentedControl, backdrop: Backdrop,
     colors: SettingsColors, modifier: Modifier) {
     val density = LocalDensity.current
-    HostLiquidBottomTabs(selectedTabIndex = { group.selectedIndex },
-        onTabSelected = { if (group.isAttachedToWindow) group.select(it) },
-        backdrop = backdrop, tabsCount = group.choices.size, modifier = modifier,
-        accentOverride = Color(colors.primary), panelHeight = with(density) { group.height.toDp() }, panelBlur = 4.dp) {
-        group.choices.forEachIndexed { index, caption ->
-            HostLiquidBottomTab(onClick = { if (group.isAttachedToWindow) group.select(index) }) {
-                BasicText(caption, Modifier.padding(horizontal = 8.dp), style = TextStyle(color = Color(colors.text),
-                    fontSize = with(density) { group.labels[index].textSize.toSp() },
-                    fontWeight = FontWeight.Medium, textAlign = TextAlign.Center))
+    val accent = Color(colors.primary)
+    val foreground = Color(colors.text)
+    val horizPadding = if (group.choices.size >= 4) 3.dp else 8.dp
+    val panelHeight = with(density) { group.height.toDp() }
+    val tabContent: @Composable androidx.compose.foundation.layout.RowScope.(Boolean, Int?) -> Unit =
+        { refraction, idleAccentIndex ->
+            group.choices.forEachIndexed { index, caption ->
+                val idleSelected = index == idleAccentIndex
+                HostLiquidBottomTab(
+                    onClick = if (refraction) null else {
+                        { if (group.isAttachedToWindow) group.select(index) }
+                    },
+                    cellIndex = index,
+                ) {
+                    BasicText(
+                        caption,
+                        Modifier.padding(horizontal = horizPadding),
+                        maxLines = 1,
+                        softWrap = false,
+                        style = TextStyle(
+                            color = if (idleSelected) accent else foreground,
+                            fontSize = with(density) { group.labels[index].textSize.toSp() },
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                        ),
+                    )
+                }
             }
+        }
+    val composeView = LocalView.current
+    var surfaceCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val surfaceLayer = rememberLayerBackdrop {
+        val coords = surfaceCoords
+        if (backdrop is SettingsGlassBackdrop && coords != null && coords.isAttached) {
+            val viewPos = IntArray(2)
+            SettingsDialogMotion.layoutPositionOnScreen(composeView, viewPos)
+            val local = coords.localToRoot(Offset.Zero)
+            with(backdrop) {
+                drawAtScreenOrigin(viewPos[0].toFloat() + local.x, viewPos[1].toFloat() + local.y)
+            }
+        } else {
+            with(backdrop) { drawBackdrop(this@rememberLayerBackdrop, coords, null) }
+        }
+    }
+    val bleedPx = with(density) { 40.dp.roundToPx() }
+    Box(modifier) {
+        Spacer(
+            Modifier
+                .layout { measurable, constraints ->
+                    val w = (constraints.maxWidth + bleedPx * 2).coerceAtLeast(1)
+                    val h = (constraints.maxHeight + bleedPx * 2).coerceAtLeast(1)
+                    val placeable = measurable.measure(Constraints.fixed(w, h))
+                    layout(0, 0) { placeable.place(-bleedPx, -bleedPx) }
+                }
+                .onGloballyPositioned { surfaceCoords = it }
+                .layerBackdrop(surfaceLayer),
+        )
+        HostLiquidBottomTabs(
+            selectedTabIndex = { group.selectedIndex },
+            onTabSelected = { if (group.isAttachedToWindow) group.select(it) },
+            backdrop = surfaceLayer,
+            tabsCount = group.choices.size,
+            modifier = Modifier.fillMaxSize(),
+            accentOverride = accent,
+            panelHeight = panelHeight,
+            panelBlur = 4.dp,
+            diffusion = 0.5f,
+            clear = false,
+            refractionContent = { tabContent(true, null) },
+        ) { idleAccentIndex ->
+            tabContent(false, idleAccentIndex)
         }
     }
 }
@@ -112,7 +182,7 @@ internal class SettingsGlassControls(private val panel: ViewGroup, private val c
     private val bindings = mutableMapOf<View, Binding>()
     private var groups by mutableStateOf(emptyList<SettingsGlassBounds>())
     private val inlineGroups = mutableSetOf<SettingsSegmentedControl>()
-    private val frosted: Backdrop
+    private val glassBackdrop: Backdrop = (backdrop as? SettingsPanelBackdrop)?.glassBackdrop ?: backdrop
     private var enabled = false
     private var closed = false
     private var tracking: SettingsSegmentedControl? = null
@@ -126,14 +196,6 @@ internal class SettingsGlassControls(private val panel: ViewGroup, private val c
 
     init {
         host?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        frosted = object : Backdrop {
-            override val isCoordinatesDependent = backdrop.isCoordinatesDependent
-            override fun DrawScope.drawBackdrop(density: Density, coordinates: LayoutCoordinates?,
-                layerBlock: (GraphicsLayerScope.() -> Unit)?) {
-                with(backdrop) { this@drawBackdrop.drawBackdrop(density, coordinates, layerBlock) }
-                drawRect(Color((backdrop as? SettingsPanelBackdrop)?.washColor ?: SettingsFrostedPalette.defaultWash(colors.dark)))
-            }
-        }
         host?.content {
             val density = LocalDensity.current
             Box(Modifier.fillMaxSize()) {
@@ -142,7 +204,7 @@ internal class SettingsGlassControls(private val panel: ViewGroup, private val c
                     Box(Modifier.absoluteOffset { IntOffset(surface.clipLeft, surface.clipTop) }
                         .requiredSize(with(density) { (surface.clipRight - surface.clipLeft).toDp() },
                             with(density) { (surface.clipBottom - surface.clipTop).toDp() }).clipToBounds()) {
-                        SettingsLiquidSegments(group, frosted, colors,
+                        SettingsLiquidSegments(group, glassBackdrop, colors,
                             Modifier.absoluteOffset { IntOffset(surface.left - surface.clipLeft, surface.top - surface.clipTop) }
                                 .requiredSize(with(density) { surface.width.toDp() }, with(density) { surface.height.toDp() }))
                     }
@@ -224,7 +286,7 @@ internal class SettingsGlassControls(private val panel: ViewGroup, private val c
         inlineGroups.filter { it !in local }.forEach { it.releaseInlineGlass(); inlineGroups.remove(it) }
         local.filter { it !in inlineGroups }.forEach { group ->
             inlineGroups += group
-            runCatching { group.attachInlineGlass(frosted, colors) }
+            runCatching { group.attachInlineGlass(glassBackdrop, colors, settingsGlassContext(group.context, dark = colors.dark)) }
                 .onFailure { android.util.Log.w("TcrrrySettings", "Inline liquid selection unavailable", it) }
         }
         // Native plates stay on their own views. Do not recreate them during each fling frame.

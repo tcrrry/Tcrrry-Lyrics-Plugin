@@ -58,9 +58,13 @@ internal object JapanesePronunciationSupplement {
     fun cacheMatches(ttml: String, enabled: Boolean, primary: Boolean = false): Boolean =
         !ttml.take(2048).contains("<!--tcrrry-lyrics-v1 ") || ttml.take(2048).contains(cacheMarker(enabled, primary))
 
-    fun fill(result: DirectLyricsRepository.Result): DirectLyricsRepository.Result {
-        val originals = DesktopLyricsTtmlConverter.pronunciationLines(result)
+    fun fill(result: DirectLyricsRepository.Result,
+        estimated: List<DesktopLyricsTtmlConverter.TimedText> = emptyList(),
+    ): DirectLyricsRepository.Result {
+        val originals = if (estimated.isEmpty()) DesktopLyricsTtmlConverter.pronunciationLines(result)
+            else estimated.map { it.start to it.text }
         val native = DesktopLyricsTtmlConverter.pronunciationEntries(result)
+            .filter { estimated.isEmpty() || it.first in result.supplementalPronunciationStarts }
         val added = originals.mapNotNull { (start, text) ->
             if (!kana.containsMatchIn(text) || text.length > 500) return@mapNotNull null
             val existing = native.minByOrNull { kotlin.math.abs(it.first - start) }
@@ -82,11 +86,23 @@ internal object JapanesePronunciationSupplement {
         )
     }
 
+    private fun foldMacronChar(c: Char): Char = when (c) {
+        'ā', 'â', 'à', 'á' -> 'a'
+        'ī', 'î', 'ì', 'í' -> 'i'
+        'ū', 'û', 'ù', 'ú' -> 'u'
+        'ē', 'ê', 'è', 'é' -> 'e'
+        'ō', 'ô', 'ò', 'ó' -> 'o'
+        else -> c
+    }
+
     /** Match the supplied reading against dictionary alternatives, never guess timestamp splits. */
     @Synchronized internal fun alignedUnits(original: String, pronunciation: String, spatialVariants: Boolean = false): List<ReadingUnit>? {
         if (original.length > 500 || pronunciation.length > 2000) return null
         fun normalize(value: String) = value.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
-        val expected = normalize(pronunciation)
+        fun foldNormalized(value: String) = value.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT).let { text ->
+            if (!spatialVariants) text else text.map(::foldMacronChar).joinToString("")
+        }
+        val expected = foldNormalized(pronunciation)
         if (expected.isEmpty()) return null
         val positions = pronunciation.indices.filter { pronunciation[it].isLetterOrDigit() }
         val preferred = units(original).orEmpty().groupBy { it.start }
@@ -160,8 +176,13 @@ internal object JapanesePronunciationSupplement {
             }
             when (original[start]) {
                 'を' -> candidates += start + 1 to "wo"
+                'ヲ' -> if (spatialVariants) candidates += start + 1 to "wo"
                 'は' -> candidates += start + 1 to "wa"
                 'へ' -> candidates += start + 1 to "e"
+                'ん', 'ン' -> if (spatialVariants) {
+                    candidates += start + 1 to "nn"
+                    candidates += start + 1 to "m"
+                }
                 'づ', 'ヅ' -> if (spatialVariants) {
                     candidates += start + 1 to "du"
                     candidates += start + 1 to "dzu"
@@ -194,6 +215,9 @@ internal object JapanesePronunciationSupplement {
                     return listOf(ReadingUnit(start, end, actual)) + tail
                 }
             }
+            if (variants && (original[start] == 'っ' || original[start] == 'ッ' || original[start] == 'ー')) {
+                solve(start + 1, offset)?.let { return it }
+            }
             failed += state
             return null
         }
@@ -203,7 +227,7 @@ internal object JapanesePronunciationSupplement {
         // into a second pass, after all existing exact readings have failed.
         variants = true
         failed.clear()
-        budget = 8192
+        budget = 16384
         return solve(0, 0)?.takeIf { it.isNotEmpty() }
     }
 
@@ -211,6 +235,124 @@ internal object JapanesePronunciationSupplement {
 
     @Synchronized internal fun characterReadings(text: String): List<String> =
         tokenizer.alternatives(text).map { KanaRomaji.convert(it) }.distinct()
+
+    internal fun kanaToRomaji(text: String): String = KanaRomaji.convert(text)
+
+    internal fun katakanaToHiragana(text: String): String = buildString(text.length) {
+        for (c in text) {
+            append(if (c in '\u30A1'..'\u30F6') (c.code - 0x60).toChar() else c)
+        }
+    }
+
+    internal fun isKanjiChar(c: Char): Boolean =
+        Character.UnicodeScript.of(c.code) == Character.UnicodeScript.HAN || c == '々'
+
+    @Synchronized internal fun characterHiraganaReadings(text: String): List<String> {
+        val base = tokenizer.alternatives(text).map(::katakanaToHiragana).filter { it.isNotBlank() }.distinct()
+        val result = LinkedHashSet<String>(base)
+        for (reading in base) {
+            val first = reading.firstOrNull() ?: continue
+            val voiced = when (first) {
+                'か' -> 'が'; 'き' -> 'ぎ'; 'く' -> 'ぐ'; 'け' -> 'げ'; 'こ' -> 'ご'
+                'さ' -> 'ざ'; 'し' -> 'じ'; 'す' -> 'ず'; 'せ' -> 'ぜ'; 'そ' -> 'ぞ'
+                'た' -> 'だ'; 'ち' -> 'ぢ'; 'つ' -> 'づ'; 'て' -> 'で'; 'と' -> 'ど'
+                'は' -> 'ば'; 'ひ' -> 'び'; 'ふ' -> 'ぶ'; 'へ' -> 'べ'; 'ほ' -> 'ぼ'
+                else -> null
+            }
+            if (voiced != null) result += voiced + reading.drop(1)
+            val halfVoiced = when (first) {
+                'は' -> 'ぱ'; 'ひ' -> 'ぴ'; 'ふ' -> 'ぷ'; 'へ' -> 'ぺ'; 'ほ' -> 'ぽ'
+                else -> null
+            }
+            if (halfVoiced != null) result += halfVoiced + reading.drop(1)
+            if (reading.length >= 2 && reading.last() in "くきつち") {
+                result += reading.dropLast(1) + 'っ'
+            }
+        }
+        return result.toList()
+    }
+
+    /** Extract Hiragana readings only for Kanji segments (excluding okurigana and pure-kana tokens). */
+    @Synchronized internal fun kanjiKanaUnits(text: String): List<ReadingUnit>? {
+        if (text.length > 500) return null
+        val tokens = tokenizer.tokenize(text)
+        val result = ArrayList<ReadingUnit>()
+        for (token in tokens) {
+            val surface = token.surface
+            if (surface.none(::isKanjiChar)) continue
+            val rawReading = token.reading?.takeUnless { it == "*" || it.isBlank() } ?: continue
+            val fullHira = katakanaToHiragana(rawReading)
+            if (fullHira.isBlank() || fullHira.any(::isKanjiChar)) continue
+
+            data class Run(val start: Int, val end: Int, val kanji: Boolean)
+            val runs = ArrayList<Run>()
+            var pos = 0
+            while (pos < surface.length) {
+                val isK = isKanjiChar(surface[pos])
+                val start = pos
+                while (pos < surface.length && isKanjiChar(surface[pos]) == isK) pos++
+                runs += Run(start, pos, isK)
+            }
+            val firstKanji = runs.indexOfFirst { it.kanji }
+            val lastKanji = runs.indexOfLast { it.kanji }
+            if (firstKanji < 0) continue
+
+            var hiraStart = 0
+            var hiraEnd = fullHira.length
+            if (firstKanji > 0) {
+                val prefix = katakanaToHiragana(surface.substring(0, runs[firstKanji].start))
+                if (prefix.isNotEmpty() && fullHira.startsWith(prefix)) hiraStart = prefix.length
+            }
+            if (lastKanji < runs.lastIndex) {
+                val suffix = katakanaToHiragana(surface.substring(runs[lastKanji].end))
+                if (suffix.isNotEmpty() && hiraEnd - hiraStart > suffix.length &&
+                    fullHira.substring(0, hiraEnd).endsWith(suffix)) {
+                    hiraEnd -= suffix.length
+                }
+            }
+            if (hiraStart >= hiraEnd) continue
+            val trimmedHira = fullHira.substring(hiraStart, hiraEnd)
+            val baseOffset = token.position
+
+            if (firstKanji == lastKanji) {
+                result += ReadingUnit(baseOffset + runs[firstKanji].start, baseOffset + runs[firstKanji].end, trimmedHira)
+                continue
+            }
+
+            // Multiple Kanji runs separated by okurigana (e.g. 思い出す -> 思 / い / 出).
+            val innerRuns = runs.subList(firstKanji, lastKanji + 1)
+            val matched = ArrayList<ReadingUnit>()
+            var cursor = 0
+            var ok = true
+            var index = 0
+            while (index < innerRuns.size) {
+                val run = innerRuns[index]
+                if (!run.kanji) { index++; continue }
+                val nextOkuri = innerRuns.getOrNull(index + 1)
+                if (nextOkuri == null) {
+                    val piece = trimmedHira.substring(cursor)
+                    if (piece.isBlank()) { ok = false; break }
+                    matched += ReadingUnit(baseOffset + run.start, baseOffset + run.end, piece)
+                    cursor = trimmedHira.length
+                    break
+                }
+                val anchor = katakanaToHiragana(surface.substring(nextOkuri.start, nextOkuri.end))
+                val found = if (anchor.isEmpty()) -1 else trimmedHira.indexOf(anchor, cursor + 1)
+                if (found <= cursor) { ok = false; break }
+                val piece = trimmedHira.substring(cursor, found)
+                if (piece.isBlank()) { ok = false; break }
+                matched += ReadingUnit(baseOffset + run.start, baseOffset + run.end, piece)
+                cursor = found + anchor.length
+                index += 2
+            }
+            if (ok && matched.isNotEmpty()) {
+                result += matched
+            } else {
+                result += ReadingUnit(baseOffset + runs[firstKanji].start, baseOffset + runs[lastKanji].end, trimmedHira)
+            }
+        }
+        return result
+    }
 
     @Synchronized internal fun units(text: String): List<ReadingUnit>? {
         if (text.length > 500) return null

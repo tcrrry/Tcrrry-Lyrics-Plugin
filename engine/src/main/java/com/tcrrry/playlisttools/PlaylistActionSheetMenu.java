@@ -16,12 +16,15 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 public final class PlaylistActionSheetMenu {
     private static final String EXPORT_ROW_ID = "tcrrry_export_playlist_menu_row";
     private static final String EXPORT_ROW_LABEL = "导出播放列表";
+    private static final String LISTEN_QUEUE_ROW_ID = "tcrrry_listen_queue_menu_row";
+    private static final String LISTEN_QUEUE_ROW_LABEL = "发到一起听待播";
 
     private final PluginContext runtime;
     private final HostContract host;
@@ -31,6 +34,8 @@ public final class PlaylistActionSheetMenu {
     private final Supplier<PlaylistModels.ExportFormat> formatSupplier;
     private final Function<String, PlaylistExporter.ExportOptions> optionsProvider;
     private final BiConsumer<String, String> uriRecorder;
+    private volatile BooleanSupplier listenQueueEnabledSupplier;
+    private volatile Consumer<Object> listenQueueHandler;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final List<PluginRegistration> registrations = new ArrayList<>();
     private final ThreadLocal<Boolean> readingNativeCount = new ThreadLocal<>();
@@ -64,12 +69,19 @@ public final class PlaylistActionSheetMenu {
         this.uriRecorder = uriRecorder;
     }
 
+    public void setListenQueueAction(BooleanSupplier enabledSupplier, Consumer<Object> handler) {
+        this.listenQueueEnabledSupplier = enabledSupplier;
+        this.listenQueueHandler = handler;
+    }
+
     public void install() {
         PluginHooks hooks = runtime.getHooks();
 
         registrations.add(hooks.hook(host.actionSheetGetItemCountMethod, false, new PluginHook() {
             @Override public void after(PluginCall call) {
-                if (!enabledSupplier.getAsBoolean()
+                boolean anyEnabled = enabledSupplier.getAsBoolean()
+                        || (listenQueueEnabledSupplier != null && listenQueueEnabledSupplier.getAsBoolean());
+                if (!anyEnabled
                         || Boolean.TRUE.equals(readingNativeCount.get())
                         || call.getThrowable() != null) {
                     return;
@@ -81,8 +93,9 @@ public final class PlaylistActionSheetMenu {
                 }
                 try {
                     Object target = host.actionSheetTargetItemField.get(adapter);
-                    if (isExportablePlaylistTarget(target)) {
-                        call.returnResult(((Integer) result) + 1);
+                    int extra = (canShowExportForTarget(target) ? 1 : 0) + (canShowListenQueueForTarget(target) ? 1 : 0);
+                    if (extra > 0) {
+                        call.returnResult(((Integer) result) + extra);
                     }
                 } catch (Exception error) {
                     runtime.log("ActionSheet getItemCount hook failed", error);
@@ -92,7 +105,9 @@ public final class PlaylistActionSheetMenu {
 
         registrations.add(hooks.hook(host.actionSheetGetItemAtIndexMethod, false, new PluginHook() {
             @Override public void before(PluginCall call) {
-                if (!enabledSupplier.getAsBoolean()) {
+                boolean anyEnabled = enabledSupplier.getAsBoolean()
+                        || (listenQueueEnabledSupplier != null && listenQueueEnabledSupplier.getAsBoolean());
+                if (!anyEnabled) {
                     return;
                 }
                 Object adapter = call.getReceiver();
@@ -103,16 +118,26 @@ public final class PlaylistActionSheetMenu {
                 int index = (Integer) args[0];
                 try {
                     Object target = host.actionSheetTargetItemField.get(adapter);
-                    if (!isExportablePlaylistTarget(target)) {
+                    boolean showExport = canShowExportForTarget(target);
+                    boolean showListen = canShowListenQueueForTarget(target);
+                    if (!showExport && !showListen) {
                         return;
                     }
                     int nativeCount = readNativeItemCount(adapter);
-                    if (index == nativeCount) {
-                        Context ctx = (Context) host.actionSheetTargetContextField.get(adapter);
-                        if (ctx == null) {
-                            ctx = runtime.getApplication();
+                    Context ctx = (Context) host.actionSheetTargetContextField.get(adapter);
+                    if (ctx == null) {
+                        ctx = runtime.getApplication();
+                    }
+                    if (showExport && showListen) {
+                        if (index == nativeCount) {
+                            call.returnResult(createMenuItem(ctx, EXPORT_ROW_LABEL, EXPORT_ROW_ID, host.actionSheetExportIconResId));
+                        } else if (index == nativeCount + 1) {
+                            call.returnResult(createMenuItem(ctx, LISTEN_QUEUE_ROW_LABEL, LISTEN_QUEUE_ROW_ID, host.actionSheetAddToQueueIconResId));
                         }
-                        call.returnResult(createExportMenuItem(ctx));
+                    } else if (showExport && index == nativeCount) {
+                        call.returnResult(createMenuItem(ctx, EXPORT_ROW_LABEL, EXPORT_ROW_ID, host.actionSheetExportIconResId));
+                    } else if (showListen && index == nativeCount) {
+                        call.returnResult(createMenuItem(ctx, LISTEN_QUEUE_ROW_LABEL, LISTEN_QUEUE_ROW_ID, host.actionSheetAddToQueueIconResId));
                     }
                 } catch (Exception error) {
                     runtime.log("ActionSheet getItemAtIndex hook failed", error);
@@ -131,18 +156,42 @@ public final class PlaylistActionSheetMenu {
                 if (clickedItem == null || !host.baseContentItemClass.isInstance(clickedItem)) {
                     return;
                 }
+                Object id;
                 try {
-                    Object id = host.baseContentGetIdMethod.invoke(clickedItem);
-                    if (!EXPORT_ROW_ID.equals(id)) {
-                        return;
-                    }
+                    id = host.baseContentGetIdMethod.invoke(clickedItem);
                 } catch (Exception error) {
                     runtime.log("ActionSheet click item id check failed", error);
+                    return;
+                }
+                boolean isExport = EXPORT_ROW_ID.equals(id);
+                boolean isListenQueue = LISTEN_QUEUE_ROW_ID.equals(id);
+                if (!isExport && !isListenQueue) {
                     return;
                 }
 
                 // Always consume our injected item click before native dispatch.
                 call.returnResult(null);
+
+                if (isListenQueue) {
+                    Object unwrappedTarget = null;
+                    try {
+                        Object rawTarget = host.actionSheetClickTargetItemField.get(handler);
+                        unwrappedTarget = unwrapTarget(rawTarget);
+                        Object fragment = host.actionSheetFragmentField.get(handler);
+                        if (fragment != null) {
+                            host.actionSheetDismissMethod.invoke(fragment);
+                        }
+                    } catch (Exception error) {
+                        runtime.log("ActionSheet dismiss or listen target extraction failed", error);
+                    }
+                    Consumer<Object> queueCallback = listenQueueHandler;
+                    if (unwrappedTarget != null && queueCallback != null) {
+                        queueCallback.accept(unwrappedTarget);
+                    } else {
+                        showToast("当前未连接到可传歌的一起听房间", Toast.LENGTH_SHORT);
+                    }
+                    return;
+                }
 
                 if (!enabledSupplier.getAsBoolean()) {
                     try {
@@ -194,17 +243,27 @@ public final class PlaylistActionSheetMenu {
         }
     }
 
-    private Object createExportMenuItem(Context ctx) throws Exception {
+    private Object createMenuItem(Context ctx, String label, String rowId, int iconResId) throws Exception {
         Drawable icon = null;
-        if (ctx != null && host.actionSheetExportIconResId != 0) {
+        if (ctx != null && iconResId != 0) {
             try {
-                icon = ctx.getDrawable(host.actionSheetExportIconResId);
+                icon = ctx.getDrawable(iconResId);
             } catch (Exception ignored) {}
         }
-        Object item = host.commonHeaderItemCtor.newInstance(EXPORT_ROW_LABEL, icon);
+        Object item = host.commonHeaderItemCtor.newInstance(label, icon);
         host.commonHeaderSetEnabledMethod.invoke(item, true);
-        host.baseContentSetIdMethod.invoke(item, EXPORT_ROW_ID);
+        host.baseContentSetIdMethod.invoke(item, rowId);
         return item;
+    }
+
+    private boolean canShowExportForTarget(Object target) {
+        return enabledSupplier.getAsBoolean() && isExportablePlaylistTarget(target);
+    }
+
+    private boolean canShowListenQueueForTarget(Object target) {
+        return listenQueueEnabledSupplier != null
+                && listenQueueEnabledSupplier.getAsBoolean()
+                && isShareableListenTarget(target);
     }
 
     private boolean isExportablePlaylistTarget(Object rawTarget) {
@@ -213,6 +272,25 @@ public final class PlaylistActionSheetMenu {
             return false;
         }
         return !callBool(unwrapped, "isFolder", false);
+    }
+
+    private boolean isShareableListenTarget(Object rawTarget) {
+        Object unwrapped = unwrapTarget(rawTarget);
+        if (unwrapped == null) {
+            return false;
+        }
+        if (callBool(unwrapped, "isFolder", false)
+                || callBool(unwrapped, "isLiveRadio", false)
+                || callBool(unwrapped, "hasVideo", false)) {
+            return false;
+        }
+        String simpleName = unwrapped.getClass().getSimpleName();
+        if ("BaseShow".equals(simpleName) || "MusicVideo".equals(simpleName) || "Trailer".equals(simpleName)) {
+            return false;
+        }
+        return host.playlistCollectionItemClass.isInstance(unwrapped)
+                || host.albumCollectionItemClass.isInstance(unwrapped)
+                || host.basePlaybackItemClass.isInstance(unwrapped);
     }
 
     private Object unwrapTarget(Object rawTarget) {

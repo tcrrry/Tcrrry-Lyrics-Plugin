@@ -1,0 +1,247 @@
+package com.tcrrry.lyrics.engine.hook
+
+import com.tcrrry.lyrics.lyrickt.LyricKanaRuby
+import com.tcrrry.lyrics.lyrickt.LyricLine
+import com.tcrrry.lyrics.lyrickt.LyricSong
+import com.tcrrry.lyrics.lyrickt.LyricToken
+import com.tcrrry.lyrics.lyrickt.LyricVoice
+import com.tcrrry.lyrics.plugin.TestPluginContext
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(manifest = Config.NONE, sdk = [35])
+class LyricKtPronunciationTest {
+    @Test fun lineTimedReadingGetsSpatialTokensWithoutWordTimes() {
+        TestPluginContext.attach()
+        try {
+            val voice = LyricVoice(text = "君は東京へ行く", pronunciation = "kimi wa toukyou e iku")
+            val result = LyricKtPronunciation.spatialVoice(voice)
+            assertEquals(voice.text, result.tokens.joinToString("") { it.text })
+            assertTrue(result.tokens.any { it.pronunciation.isNotBlank() })
+            assertTrue(result.tokens.all { !it.isTimed })
+            assertEquals(voice.pronunciation, result.pronunciation)
+        } finally { TestPluginContext.current.close() }
+    }
+    @Test fun wholeLineReadingIsRecoveredUsingBaselineDictionaryWithoutChangingTimes() {
+        TestPluginContext.attach()
+        try {
+            val words = listOf("君", "は", "東京", "へ", "行く")
+            val voice = LyricVoice(text = words.joinToString(""), pronunciation = "kimi wa toukyou e iku",
+                tokens = words.mapIndexed { i, word -> LyricToken(1000L + i * 500, 1500L + i * 500, word) })
+            val result = LyricKtPronunciation.alignVoice(voice)
+            assertEquals("", result.pronunciation)
+            assertEquals(listOf("kimi", "wa", "toukyou", "e", "iku"),
+                result.tokens.map { it.pronunciation.replace(" ", "") })
+            assertEquals(voice.tokens.map { Triple(it.text, it.begin, it.end) },
+                result.tokens.map { Triple(it.text, it.begin, it.end) })
+        } finally { TestPluginContext.current.close() }
+    }
+    @Test fun unverifiedAndAlreadyPairedReadingsArePreserved() {
+        val unknown = LyricVoice(tokens = listOf(LyricToken(1000, 2000, "hello")), pronunciation = "unrelated")
+        assertSame(unknown, LyricKtPronunciation.alignVoice(unknown))
+        val paired = unknown.copy(tokens = listOf(unknown.tokens[0].copy(pronunciation = "hello")))
+        assertSame(paired, LyricKtPronunciation.alignVoice(paired))
+    }
+
+    @Test fun japaneseKanjiOnlyHiraganaLeavesKanaEmptyAndSkipsChineseSongs() {
+        TestPluginContext.attach()
+        try {
+            val jaSong = LyricSong(
+                timing = "Word",
+                lines = listOf(
+                    LyricLine(
+                        1000L, 4000L,
+                        LyricVoice(
+                            text = "君は東京へ行く",
+                            pronunciation = "kimi wa toukyou e iku",
+                            tokens = listOf("君", "は", "東京", "へ", "行く").mapIndexed { i, w ->
+                                LyricToken(1000L + i * 500, 1500L + i * 500, w)
+                            },
+                        ),
+                    ),
+                    LyricLine(
+                        4500L, 8000L,
+                        LyricVoice(
+                            text = "夜空を見上げる",
+                            tokens = listOf("夜空", "を", "見上げる").mapIndexed { i, w ->
+                                LyricToken(4500L + i * 500, 5000L + i * 500, w)
+                            },
+                        ),
+                    ),
+                ),
+            )
+            val aligned = LyricKtPronunciation.align(jaSong)
+            val line1 = aligned.lines[0].main.tokens
+            assertEquals(listOf("kimi", "wa", "toukyou", "e", "iku"), line1.map { it.pronunciation.replace(" ", "") })
+            assertEquals(listOf(LyricKanaRuby(0, 1, "きみ")), line1[0].kanaRuby)
+            assertTrue(line1[1].kanaRuby.isEmpty())
+            assertEquals(listOf(LyricKanaRuby(0, 2, "とうきょう")), line1[2].kanaRuby)
+            assertTrue(line1[3].kanaRuby.isEmpty())
+            assertEquals(listOf(LyricKanaRuby(0, 1, "い")), line1[4].kanaRuby)
+
+            val line2 = aligned.lines[1].main.tokens
+            assertEquals(listOf(LyricKanaRuby(0, 2, "よぞら")), line2[0].kanaRuby)
+            assertTrue(line2[1].kanaRuby.isEmpty())
+            assertEquals(listOf(LyricKanaRuby(0, 2, "みあ")), line2[2].kanaRuby)
+
+            val splitTokens = LyricKtPronunciation.annotateKanjiKana(
+                LyricVoice(tokens = listOf(LyricToken(1000, 1500, "東"), LyricToken(1500, 2000, "京"))),
+            )
+            assertEquals(listOf(LyricKanaRuby(0, 1, "とう")), splitTokens.tokens[0].kanaRuby)
+            assertEquals(listOf(LyricKanaRuby(0, 1, "きょう")), splitTokens.tokens[1].kanaRuby)
+
+            val zhSong = LyricSong(
+                timing = "Word",
+                lines = listOf(
+                    LyricLine(
+                        1000L, 3000L,
+                        LyricVoice(
+                            text = "夜空中最亮的星",
+                            tokens = listOf(LyricToken(1000L, 3000L, "夜空中最亮的星")),
+                        ),
+                    ),
+                ),
+            )
+            val zhAligned = LyricKtPronunciation.align(zhSong)
+            assertTrue(zhAligned.lines[0].main.tokens.all { it.kanaRuby.isEmpty() })
+        } finally { TestPluginContext.current.close() }
+    }
+
+    @Test fun byYourSideMireiLinesRecoverPerWordAlignmentAcrossSplitTokens() {
+        TestPluginContext.attach()
+        try {
+            fun tok(vararg words: String) = words.mapIndexed { i, w ->
+                LyricToken(1000L + i * 250L, 1250L + i * 250L, w)
+            }
+            val song = LyricSong(
+                timing = "Word",
+                lines = listOf(
+                    LyricLine(1000L, 3000L, LyricVoice(
+                        text = "どうせこの世界は",
+                        pronunciation = "do u se ko no se kai wa",
+                        tokens = tok("ど", "う", "せ", "こ", "の", "世", "界", "は"),
+                    )),
+                    LyricLine(3500L, 5500L, LyricVoice(
+                        text = "僕が思うよりも",
+                        pronunciation = "boku ga omo u yo li mo",
+                        tokens = tok("僕", "が", "思", "う", "よ", "り", "も"),
+                    )),
+                    LyricLine(6000L, 8000L, LyricVoice(
+                        text = "残酷で",
+                        pronunciation = "zan koku de",
+                        tokens = tok("残", "酷", "で"),
+                    )),
+                    LyricLine(8500L, 11000L, LyricVoice(
+                        text = "いつからか期待すること",
+                        pronunciation = "yi cu ka la ka ki tai su lu ko to",
+                        tokens = tok("いつ", "から", "か", "期待", "する", "こと"),
+                    )),
+                    LyricLine(11500L, 14500L, LyricVoice(
+                        text = "怖がるようになった",
+                        pronunciation = "kowa ga lu yo u ni na ta",
+                        tokens = tok("怖", "が", "る", "よ", "う", "に", "な", "っ", "た"),
+                    )),
+                ),
+            )
+            val aligned = LyricKtPronunciation.align(song)
+            for ((index, line) in aligned.lines.withIndex()) {
+                assertEquals("line $index whole-line fallback should be cleared", "", line.main.pronunciation)
+                val nonEmptyTokens = line.main.tokens.count { it.pronunciation.isNotBlank() }
+                assertTrue("line $index should have per-token readings", nonEmptyTokens >= line.main.tokens.size - 1)
+            }
+            assertEquals(listOf("do", "u", "se", "ko", "no", "se", "kai", "wa"),
+                aligned.lines[0].main.tokens.map { it.pronunciation.replace(" ", "") })
+            assertEquals(listOf("boku", "ga", "omo", "u", "yo", "li", "mo"),
+                aligned.lines[1].main.tokens.map { it.pronunciation.replace(" ", "") })
+            assertEquals(listOf("zan", "koku", "de"),
+                aligned.lines[2].main.tokens.map { it.pronunciation.replace(" ", "") })
+            assertEquals(listOf("yicu", "kala", "ka", "kitai", "sulu", "koto"),
+                aligned.lines[3].main.tokens.map { it.pronunciation.replace(" ", "") })
+            assertEquals(listOf("kowa", "ga", "lu", "yo", "u", "ni", "na", "", "ta"),
+                aligned.lines[4].main.tokens.map { it.pronunciation.replace(" ", "") })
+            assertEquals(listOf(LyricKanaRuby(0, 1, "こわ")), aligned.lines[4].main.tokens[0].kanaRuby)
+        } finally { TestPluginContext.current.close() }
+    }
+
+    @Test fun stageTwoResilientAlignerRecoversGikunWhileRejectingUnrelatedLines() {
+        TestPluginContext.attach()
+        try {
+            val gikunVoice = LyricVoice(
+                text = "宇宙を駆ける",
+                pronunciation = "so ra o ka ke lu",
+                tokens = listOf("宇宙", "を", "駆", "け", "る").mapIndexed { i, w ->
+                    LyricToken(1000L + i * 300L, 1300L + i * 300L, w)
+                },
+            )
+            val alignedGikun = LyricKtPronunciation.alignVoice(gikunVoice, allowResilientFallback = true)
+            assertEquals("", alignedGikun.pronunciation)
+            assertEquals(listOf("sora", "o", "ka", "ke", "lu"),
+                alignedGikun.tokens.map { it.pronunciation.replace(" ", "") })
+
+            val unrelated = LyricVoice(
+                text = "夜空を見上げる",
+                pronunciation = "abc def ghi jkl",
+                tokens = listOf("夜空", "を", "見", "上", "げ", "る").mapIndexed { i, w ->
+                    LyricToken(1000L + i * 300L, 1300L + i * 300L, w)
+                },
+            )
+            assertSame(unrelated, LyricKtPronunciation.alignVoice(unrelated, allowResilientFallback = true))
+        } finally { TestPluginContext.current.close() }
+    }
+
+    @Test fun primaryPronunciationPairsOriginalCharactersDirectlyAboveRomajiUnits() {
+        TestPluginContext.attach()
+        try {
+            val syllables = listOf(
+                "wasu" to false, "re" to false, "ra" to false, "re" to false, "ta" to false, "ra" to true,
+                "so" to false, "n" to false, "na" to true,
+                "tsugou" to false, "yo" to false, "ku" to false, "na" to false, "i" to false,
+            )
+            var t = 1000L
+            val timedTokens = syllables.map { (text, spaceAfter) ->
+                val tok = LyricToken(t, t + 200L, text, spaceAfter = spaceAfter)
+                t += 200L
+                tok
+            }
+            val originalText = "忘れられたら そんな都合良くない"
+            val wordVoice = LyricVoice(
+                text = "wasureraretara sonna tsugouyokunai",
+                pronunciation = originalText,
+                tokens = timedTokens,
+            )
+            val wordAligned = LyricKtPronunciation.align(
+                LyricSong(timing = "Word", lines = listOf(LyricLine(1000L, t, wordVoice))),
+            ).lines[0].main
+            assertEquals("", wordAligned.pronunciation)
+            assertEquals(
+                listOf("忘", "れ", "ら", "れ", "た", "ら", "そ", "ん", "な", "都合", "良", "く", "な", "い"),
+                wordAligned.tokens.map { it.pronunciation },
+            )
+            assertEquals(
+                timedTokens.map { Triple(it.text, it.begin, it.end) },
+                wordAligned.tokens.map { Triple(it.text, it.begin, it.end) },
+            )
+
+            val lineVoice = LyricVoice(
+                text = "wasureraretara sonna tsugouyokunai",
+                pronunciation = originalText,
+            )
+            val lineAligned = LyricKtPronunciation.align(
+                LyricSong(timing = "Line", lines = listOf(LyricLine(1000L, t, lineVoice))),
+            ).lines[0].main
+            assertTrue(lineAligned.tokens.all { !it.isTimed })
+            assertEquals(
+                listOf("忘", "れ", "ら", "れ", "た", "ら", "そ", "ん", "な", "都合", "良", "く", "な", "い"),
+                lineAligned.tokens.map { it.pronunciation },
+            )
+            assertEquals(
+                "wasureraretara sonna tsugouyokunai",
+                lineAligned.tokens.joinToString("") { it.text + if (it.spaceAfter) " " else "" },
+            )
+        } finally { TestPluginContext.current.close() }
+    }
+}

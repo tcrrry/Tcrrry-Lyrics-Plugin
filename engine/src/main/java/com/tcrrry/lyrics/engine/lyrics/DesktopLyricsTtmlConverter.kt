@@ -8,11 +8,26 @@ internal object DesktopLyricsTtmlConverter {
     private data class Word(val start: Long, val end: Long, val text: String)
     private data class Line(val start: Long, val end: Long, val words: List<Word>,
         val sourceText: String = words.joinToString("") { it.text })
-    private data class TimedText(val start: Long, val text: String)
+    internal data class TimedText(val start: Long, val text: String)
 
     private val wordLine = Regex("^\\[(\\d+),(\\d+)\\](.*)$")
     private val wordToken = Regex("\\((\\d+),(\\d+)(?:,\\d+)?\\)")
     private val lrcStamp = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?\\]")
+
+    internal fun estimatedLines(result: DirectLyricsRepository.Result, expectedDurationMs: Long): List<TimedText> {
+        if (parseLrc(result.lyrics).isNotEmpty() || parseWords(result.wordLyrics).isNotEmpty()) return emptyList()
+        return estimatePlainLines(result, expectedDurationMs)
+    }
+
+    private fun estimatePlainLines(result: DirectLyricsRepository.Result, expectedDurationMs: Long): List<TimedText> {
+        val plain = result.lyrics.lineSequence().map(String::trim)
+            .filter { it.isNotBlank() && !it.matches(Regex("^\\[[^]]+]$")) }
+            .take(200).toList()
+        val duration = expectedDurationMs.takeIf { it > 0L } ?: result.durationMs
+        val interval = if (plain.isNotEmpty() && duration > 0L)
+            (duration / plain.size).coerceIn(1_500L, 10_000L) else 4_000L
+        return plain.mapIndexed { index, text -> TimedText(index * interval, text) }
+    }
 
     internal fun pronunciationLines(result: DirectLyricsRepository.Result): List<Pair<Long, String>> {
         val words = parseWords(result.wordLyrics)
@@ -31,17 +46,10 @@ internal object DesktopLyricsTtmlConverter {
         smoothShortUnits: Boolean = false,
         hideOpeningCredits: Boolean = false,
     ): String? {
-        val timed = parseLrc(result.lyrics)
-        val ordinary = if (timed.isNotEmpty()) timed else {
-            val plain = result.lyrics.lineSequence().map(String::trim)
-                .filter { it.isNotBlank() && !it.matches(Regex("^\\[[^]]+]$")) }
-                .take(200).toList()
-            val duration = expectedDurationMs.takeIf { it > 0L } ?: result.durationMs
-            val interval = if (plain.isNotEmpty() && duration > 0L)
-                (duration / plain.size).coerceIn(1_500L, 10_000L) else 4_000L
-            plain.mapIndexed { index, text -> TimedText(index * interval, text) }
-        }
         val words = parseWords(result.wordLyrics)
+        val timed = parseLrc(result.lyrics)
+        val estimated = words.isEmpty() && timed.isEmpty()
+        val ordinary = if (estimated) estimatePlainLines(result, expectedDurationMs) else timed
         val lines = if (words.isNotEmpty()) words else ordinary.mapIndexed { index, line ->
             val next = ordinary.getOrNull(index + 1)?.start
                 ?: expectedDurationMs.takeIf { it > line.start }
@@ -56,6 +64,7 @@ internal object DesktopLyricsTtmlConverter {
         val visibleKeys = lines.indices.filterNot { it in hidden }.withIndex()
             .associate { it.value to "L${it.index + 1}" }
         val translations = parseLrc(result.translatedLyrics)
+            .filter { !estimated || it.start in result.supplementalTranslationStarts }
         val chineseSong = ChineseSubtitlePolicy.isChineseSong(lines.filterIndexed { index, _ -> index !in hidden }
             .map { it.words.joinToString("") { word -> word.text } })
         val selectedTranslations = lines.mapIndexed { index, line ->
@@ -69,6 +78,7 @@ internal object DesktopLyricsTtmlConverter {
         val translated = selectedTranslations.map { it?.text }
         val hasTranslation = translated.any { !it.isNullOrBlank() }
         val romanized = parseLrc(result.romanizedLyrics)
+            .filter { !estimated || it.start in result.supplementalPronunciationStarts }
         val selectedPronunciation = lines.mapIndexed { index, line ->
             if (index in hidden) return@mapIndexed null
             romanized.minByOrNull { kotlin.math.abs(it.start - line.start) }
@@ -96,15 +106,15 @@ internal object DesktopLyricsTtmlConverter {
                     })
             }
         } else emptyList()
-        // Never create phonetic sub-word timestamps. Incomplete alignment uses
-        // native Line mode for the whole displayed track, avoiding fake precision.
+        // Fallback per unaligned line instead of downgrading the entire track to Line mode.
         val displayedWordTimed = words.isNotEmpty() && (!emphasizePronunciation ||
-            pronunciation.indices.all { pronunciation[it].isNullOrBlank() || mapped.getOrNull(it) != null })
+            pronunciation.all { it.isNullOrBlank() } || mapped.any { it != null })
         val displayedLines = if (emphasizePronunciation) lines.mapIndexed { index, line ->
             val phonetic = pronunciation[index]?.takeIf(String::isNotBlank)
+            val aligned = mapped.getOrNull(index)
             when {
                 phonetic == null -> line
-                displayedWordTimed -> line.copy(words = requireNotNull(mapped[index]))
+                displayedWordTimed && aligned != null -> line.copy(words = aligned)
                 else -> line.copy(words = listOf(Word(line.start, line.end, phonetic)))
             }
         } else lines
@@ -115,6 +125,7 @@ internal object DesktopLyricsTtmlConverter {
         val presentation = DesktopLyricsPresentation(
             source = result.source.takeIf { it in setOf("QQ音乐", "网易云音乐", "LRCLIB") } ?: "未知",
             wordTimed = displayedWordTimed,
+            estimatedTiming = estimated,
             platformTranslation = selectedTranslations.filterNotNull().any { it.start !in result.supplementalTranslationStarts },
             apiTranslation = usedSupplement && result.supplementalTranslationKind == "api",
             offlineTranslation = usedSupplement && result.supplementalTranslationKind == "offline",
@@ -214,7 +225,19 @@ internal object DesktopLyricsTtmlConverter {
         return result
     }
 
-    private fun normalizedReading(text: String) = text.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
+    private fun foldMacronChar(c: Char): Char = when (c) {
+        'ā', 'â', 'à', 'á' -> 'a'
+        'ī', 'î', 'ì', 'í' -> 'i'
+        'ū', 'û', 'ù', 'ú' -> 'u'
+        'ē', 'ê', 'è', 'é' -> 'e'
+        'ō', 'ô', 'ò', 'ó' -> 'o'
+        else -> c
+    }
+
+    private fun normalizedReading(text: String) = text.filter(Char::isLetterOrDigit)
+        .lowercase(Locale.ROOT)
+        .map(::foldMacronChar)
+        .joinToString("")
 
     /** Reading groups borrow only actual source token ranges, never fabricated syllable times. */
     internal fun alignNativePronunciation(words: List<Triple<Long, Long, String>>, pronunciation: String,
@@ -228,15 +251,49 @@ internal object DesktopLyricsTtmlConverter {
 
     private fun alignPronunciation(line: Line, pronunciation: String, suppliedUnits: List<JapanesePronunciationSupplement.ReadingUnit>? = null): List<Word>? {
         val original = line.words.joinToString("") { it.text }
-        val korean = KoreanPronunciationAlignment.units(original, pronunciation)?.map {
-            JapanesePronunciationSupplement.ReadingUnit(it.start, it.end, it.text)
+        val units = suppliedUnits ?: run {
+            val rubyUnits = JapaneseRubyAlignment.align(original, pronunciation)?.units?.map {
+                JapanesePronunciationSupplement.ReadingUnit(it.start, it.end, it.reading)
+            }
+            if (rubyUnits != null) {
+                rubyUnits
+            } else {
+                val korean = KoreanPronunciationAlignment.units(original, pronunciation)?.map {
+                    JapanesePronunciationSupplement.ReadingUnit(it.start, it.end, it.text)
+                }
+                if (korean != null) {
+                    korean
+                } else {
+                    if (!Regex("[ぁ-ゖァ-ヺ\\p{IsHan}]").containsMatchIn(original)) return null
+                    LanguagePronunciationSupplement.alignedCantoneseUnits(original, pronunciation)?.map {
+                        JapanesePronunciationSupplement.ReadingUnit(it.start, it.end, it.text)
+                    } ?: JapanesePronunciationSupplement.alignedUnits(original, pronunciation, spatialVariants = true)
+                        ?: return null
+                }
+            }
         }
-        if (suppliedUnits == null && korean == null && !Regex("[ぁ-ゖァ-ヺ\\p{IsHan}]").containsMatchIn(original)) return null
-        val cantonese = if(suppliedUnits==null && korean==null) LanguagePronunciationSupplement.alignedCantoneseUnits(original,pronunciation)?.map {
-            JapanesePronunciationSupplement.ReadingUnit(it.start,it.end,it.text)
-        } else null
-        val units = suppliedUnits ?: korean ?: cantonese ?: JapanesePronunciationSupplement.alignedUnits(original, pronunciation) ?: return null
         if (normalizedReading(units.joinToString(" ") { it.text }) != normalizedReading(pronunciation)) return null
+        val hasSpaceAfterUnit = BooleanArray((units.size - 1).coerceAtLeast(0)) { true }
+        if (units.size > 1) {
+            val positions = pronunciation.indices.filter { pronunciation[it].isLetterOrDigit() }
+            val unitBounds = ArrayList<IntRange>(units.size)
+            var posOffset = 0
+            var mappedCleanly = true
+            for (u in units) {
+                val len = normalizedReading(u.text).length
+                if (len == 0 || posOffset + len > positions.size) {
+                    mappedCleanly = false
+                    break
+                }
+                unitBounds += positions[posOffset]..positions[posOffset + len - 1]
+                posOffset += len
+            }
+            if (mappedCleanly && posOffset == positions.size) {
+                for (i in 0 until units.lastIndex) {
+                    hasSpaceAfterUnit[i] = pronunciation.substring(unitBounds[i].last + 1, unitBounds[i + 1].first).any(Char::isWhitespace)
+                }
+            }
+        }
         var cursor = 0
         val ranges = line.words.map { word ->
             val start = cursor
@@ -261,8 +318,17 @@ internal object DesktopLyricsTtmlConverter {
         return groups.map { group ->
             val touched = line.words.indices.filter { index -> group.any { overlaps(units[it], ranges[index]) } }
             if (touched.isEmpty()) return null
-            Word(touched.minOf { line.words[it].start }, touched.maxOf { line.words[it].end },
-                group.joinToString(" ") { units[it].text } + if (group.last() != units.lastIndex) " " else "")
+            val text = buildString {
+                group.forEachIndexed { pos, unitIdx ->
+                    if (pos > 0) {
+                        val prevIdx = group[pos - 1]
+                        if ((prevIdx until unitIdx).any { hasSpaceAfterUnit[it] }) append(' ')
+                    }
+                    append(units[unitIdx].text)
+                }
+                if (group.last() != units.lastIndex && hasSpaceAfterUnit[group.last()]) append(' ')
+            }
+            Word(touched.minOf { line.words[it].start }, touched.maxOf { line.words[it].end }, text)
         }
     }
 

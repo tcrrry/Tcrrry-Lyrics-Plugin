@@ -11,6 +11,7 @@ import android.widget.TextView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -69,5 +70,44 @@ class IosPlayerMoreMenuViewTest {
         }
         assertEquals(listOf("喜爱", "分享"), labels)
         assertFalse(labels.contains("下载"))
+    }
+
+    @Test fun groupsListenTogetherQueueActionIntoQueueSection() {
+        val grouped = PlayerMenuLayout.groups(
+            listOf(
+                PlayerMenuAction("ADD_TO_PLAYLIST", 0),
+                PlayerMenuAction("PLAY_NEXT", 1),
+                PlayerMenuAction("ADD_TO_QUEUE", 2),
+                PlayerMenuAction("tcrrry_listen_queue_menu_row", 3),
+                PlayerMenuAction("OPEN_ALBUM", 4),
+            ),
+            isPlaylist = false,
+        )
+        val queueSection = grouped.sections.first { section ->
+            section.any { it.key == "PLAY_NEXT" }
+        }
+        assertTrue(queueSection.any { it.key == "ADD_TO_QUEUE" })
+        assertTrue(queueSection.any { it.key == "tcrrry_listen_queue_menu_row" })
+    }
+
+    @Test fun placesSleepTimerDirectlyBeforeShareLyricsInPlayerMenu() {
+        val grouped = PlayerMenuLayout.groups(
+            listOf(
+                PlayerMenuAction("OPEN_ALBUM", 0),
+                PlayerMenuAction("SHARE_LYRICS", 1),
+                PlayerMenuAction("VIEW_SONG_CREDITS", 2),
+                PlayerMenuAction("SLEEP_TIMER", 3),
+                PlayerMenuAction("REMOVE_FROM_PLAYLIST", 4),
+            ),
+            isPlaylist = false,
+        )
+        val infoSection = grouped.sections.first { section ->
+            section.any { it.key == "SHARE_LYRICS" }
+        }
+        val sleepIndex = infoSection.indexOfFirst { it.key == "SLEEP_TIMER" }
+        val lyricsIndex = infoSection.indexOfFirst { it.key == "SHARE_LYRICS" }
+        assertTrue(sleepIndex >= 0 && lyricsIndex >= 0)
+        assertEquals(lyricsIndex - 1, sleepIndex)
+        assertTrue(grouped.sections.last().any { it.key == "REMOVE_FROM_PLAYLIST" })
     }
 }

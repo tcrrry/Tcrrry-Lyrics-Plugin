@@ -273,7 +273,9 @@ internal class AudioAnalysisProvider(
     }
 
     private fun fetchAppleAnalysisById(id: String): SongAudioAnalysis? = runCatching {
-        val resolver = loader.loadClass("n9.d")
+        val resolver = listOf("wf1", "n9.d").firstNotNullOfOrNull { name ->
+            runCatching { loader.loadClass(name) }.getOrNull()
+        } ?: return null
         val method = resolver.getDeclaredMethod("e", String::class.java).apply { isAccessible = true }
         val analysis = method.invoke(null, id) ?: return null
         parse(analysis)?.also {

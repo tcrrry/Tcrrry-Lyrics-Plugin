@@ -10,7 +10,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /** Native rows choose the popup width; this MATCH_PARENT row fits it in the final pass. */
-internal class NativeLyricsMenuRowLayout(context: Context, label: String, detail: String = "", autoSizeLabel: Boolean = true, labelSizePx: Float? = null, private val intrinsicWidth: Boolean = false) : LinearLayout(context) {
+internal class NativeLyricsMenuRowLayout(context: Context, label: String, detail: String = "", autoSizeLabel: Boolean = true, labelSizePx: Float? = null, private val intrinsicWidth: Boolean = false, private val drawTopDivider: Boolean = true) : LinearLayout(context) {
     private val separator = Paint().apply {
         color = 0x33FFFFFF
         strokeWidth = context.resources.displayMetrics.density
@@ -60,6 +60,7 @@ internal class NativeLyricsMenuRowLayout(context: Context, label: String, detail
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (!drawTopDivider) return
         val y = separator.strokeWidth / 2
         canvas.drawLine(0f, y, width.toFloat(), y, separator)
     }

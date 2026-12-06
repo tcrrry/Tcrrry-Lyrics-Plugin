@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'">
+<script>
+(() => {
+    "use strict";
+    const maxBytes = 32768;
+    const encoder = new TextEncoder();
+    let peer;
+    let channel;
+    const emit = (type, value = "") => DirectBridge.event(JSON.stringify({type, value}));
+
+    function bind(dataChannel) {
+        if (channel || dataChannel.label !== "listen-together-v1") {
+            dataChannel.close();
+            return;
+        }
+        channel = dataChannel;
+        channel.onopen = () => emit("open");
+        channel.onclose = () => emit("closed");
+        channel.onerror = () => emit("failed");
+        channel.onmessage = event => {
+            if (typeof event.data === "string" && encoder.encode(event.data).length <= maxBytes) {
+                emit("message", event.data);
+            }
+        };
+    }
+
+    function gather() {
+        if (peer.iceGatheringState === "complete") return Promise.resolve();
+        return new Promise(resolve => {
+            const finish = () => {
+                clearTimeout(timeout);
+                peer.removeEventListener("icegatheringstatechange", changed);
+                resolve();
+            };
+            const changed = () => {
+                if (peer.iceGatheringState === "complete") finish();
+            };
+            const timeout = setTimeout(finish, 10000);
+            peer.addEventListener("icegatheringstatechange", changed);
+            changed();
+        });
+    }
+
+    async function handle(command, value) {
+        if (command === "send") {
+            if (channel?.readyState !== "open" || channel.bufferedAmount > 262144) throw new Error();
+            channel.send(value);
+            return;
+        }
+        if (command === "answer") {
+            await peer.setRemoteDescription({type: "answer", sdp: value});
+            return;
+        }
+        if (peer || (command !== "host" && command !== "guest")) throw new Error();
+        if (typeof RTCPeerConnection !== "function") {
+            emit("unavailable");
+            return;
+        }
+        peer = new RTCPeerConnection({
+            iceServers: [{urls: "stun:stun.cloudflare.com:3478"}]
+        });
+        peer.onconnectionstatechange = () => {
+            if (peer.connectionState === "failed") emit("failed");
+        };
+        if (command === "host") {
+            bind(peer.createDataChannel("listen-together-v1"));
+            await peer.setLocalDescription(await peer.createOffer());
+        } else {
+            peer.ondatachannel = event => bind(event.channel);
+            await peer.setRemoteDescription({type: "offer", sdp: value});
+            await peer.setLocalDescription(await peer.createAnswer());
+        }
+        await gather();
+        const sdp = peer.localDescription.sdp;
+        const candidates = sdp.split(/\r?\n/).filter(line => line.startsWith("a=candidate:"));
+        const count = type => candidates.filter(line => line.includes(` typ ${type}`)).length;
+        emit("gathered", JSON.stringify({host: count("host"), srflx: count("srflx")}));
+        if (!candidates.length) {
+            emit("no-candidates");
+            return;
+        }
+        emit("description", sdp);
+    }
+
+    window.directRoom = (command, value) => handle(command, value).catch(() => emit("failed"));
+    emit("ready");
+})();
+</script>

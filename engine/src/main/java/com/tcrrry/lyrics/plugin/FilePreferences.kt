@@ -13,17 +13,46 @@ import java.util.concurrent.CopyOnWriteArraySet
 class FilePreferences(private val file:File):SharedPreferences {
     private val lock=Any()
     private val listeners=CopyOnWriteArraySet<SharedPreferences.OnSharedPreferenceChangeListener>()
+    private var lastModified=if(file.isFile) file.lastModified() else -1L
+    private var lastLength=if(file.isFile) file.length() else -1L
+    private var lastStatNanos=System.nanoTime()
     private var values:Map<String,Any> = if(file.isFile) decode(file.readText()) else emptyMap()
-    override fun getAll():Map<String,*> =synchronized(lock){values.mapValues { (_,v)->if(v is Set<*>) v.toSet() else v }}
-    override fun getString(key:String?,defValue:String?)=synchronized(lock){values[key] as? String ?: defValue}
-    override fun getStringSet(key:String?,defValues:MutableSet<String>?):MutableSet<String>?=synchronized(lock){
-        @Suppress("UNCHECKED_CAST") (values[key] as? Set<String>)?.toMutableSet() ?: defValues?.toMutableSet()
+
+    private fun notifyListeners(changed:Collection<String>) {
+        if(changed.isEmpty()||listeners.isEmpty()) return
+        val notify=Runnable { changed.forEach { key->listeners.forEach { it.onSharedPreferenceChanged(this@FilePreferences,key) } } }
+        val mainLooper=runCatching { android.os.Looper.getMainLooper() }.getOrNull()
+        val isMain=mainLooper!=null&&runCatching { android.os.Looper.myLooper()==mainLooper }.getOrDefault(false)
+        if(mainLooper==null||isMain) notify.run() else android.os.Handler(mainLooper).post(notify)
     }
-    override fun getInt(key:String?,defValue:Int)=synchronized(lock){values[key] as? Int ?: defValue}
-    override fun getLong(key:String?,defValue:Long)=synchronized(lock){values[key] as? Long ?: defValue}
-    override fun getFloat(key:String?,defValue:Float)=synchronized(lock){values[key] as? Float ?: defValue}
-    override fun getBoolean(key:String?,defValue:Boolean)=synchronized(lock){values[key] as? Boolean ?: defValue}
-    override fun contains(key:String?)=synchronized(lock){key in values}
+
+    private fun syncFromDisk(force:Boolean=false) {
+        val changed=synchronized(lock) {
+            val now=System.nanoTime()
+            if(!force&&now-lastStatNanos<150_000_000L) return
+            lastStatNanos=now
+            val exists=file.isFile
+            val modified=if(exists) file.lastModified() else -1L
+            val length=if(exists) file.length() else -1L
+            if(modified==lastModified&&length==lastLength) return
+            val next=if(exists) runCatching { decode(file.readText()) }.getOrNull() ?: return else emptyMap()
+            lastModified=modified
+            lastLength=length
+            if(next==values) emptyList() else (values.keys+next.keys).filter { values[it]!=next[it] }.also { values=next }
+        }
+        notifyListeners(changed)
+    }
+
+    override fun getAll():Map<String,*> { syncFromDisk(); return synchronized(lock){values.mapValues { (_,v)->if(v is Set<*>) v.toSet() else v }} }
+    override fun getString(key:String?,defValue:String?):String? { syncFromDisk(); return synchronized(lock){values[key] as? String ?: defValue} }
+    override fun getStringSet(key:String?,defValues:MutableSet<String>?):MutableSet<String>? { syncFromDisk(); return synchronized(lock){
+        @Suppress("UNCHECKED_CAST") (values[key] as? Set<String>)?.toMutableSet() ?: defValues?.toMutableSet()
+    } }
+    override fun getInt(key:String?,defValue:Int):Int { syncFromDisk(); return synchronized(lock){values[key] as? Int ?: defValue} }
+    override fun getLong(key:String?,defValue:Long):Long { syncFromDisk(); return synchronized(lock){values[key] as? Long ?: defValue} }
+    override fun getFloat(key:String?,defValue:Float):Float { syncFromDisk(); return synchronized(lock){values[key] as? Float ?: defValue} }
+    override fun getBoolean(key:String?,defValue:Boolean):Boolean { syncFromDisk(); return synchronized(lock){values[key] as? Boolean ?: defValue} }
+    override fun contains(key:String?):Boolean { syncFromDisk(); return synchronized(lock){key in values} }
     override fun registerOnSharedPreferenceChangeListener(listener:SharedPreferences.OnSharedPreferenceChangeListener?) { if(listener!=null)listeners+=listener }
     override fun unregisterOnSharedPreferenceChangeListener(listener:SharedPreferences.OnSharedPreferenceChangeListener?) { if(listener!=null)listeners-=listener }
     override fun edit():SharedPreferences.Editor=Editor()
@@ -51,13 +80,15 @@ class FilePreferences(private val file:File):SharedPreferences {
                         FileOutputStream(temp).use { out->out.write(encode(next).toByteArray());out.fd.sync() }
                         Files.move(temp.toPath(),file.toPath(),StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE)
                         values=next
+                        lastModified=file.lastModified()
+                        lastLength=file.length()
+                        lastStatNanos=System.nanoTime()
                     } finally { temp.delete() }
                     true
                 } catch(_:Exception){false}
             }
             if(success) {
-                val notify=Runnable { changed.forEach { key->listeners.forEach { it.onSharedPreferenceChanged(this@FilePreferences,key) } } }
-                if(android.os.Looper.myLooper()==android.os.Looper.getMainLooper())notify.run() else android.os.Handler(android.os.Looper.getMainLooper()).post(notify)
+                notifyListeners(changed)
             }
             return success
         }

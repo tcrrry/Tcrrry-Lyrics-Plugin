@@ -30,9 +30,14 @@ internal object HostLiquidControls {
     internal val tabs1024 = tabs1017.dropLast(5) + listOf(f3) + tabs1017.takeLast(5)
     internal val tabs171 = tabs1017.dropLast(5) +
         listOf("kotlin.jvm.functions.Function2", "boolean", f3) + tabs1017.takeLast(5) + "int"
+    internal val tabs172 = tabsBase.take(9) +
+        listOf("float", "boolean", "float", f3, f0, "kotlin.jvm.functions.Function2", f0,
+            "float", "float", "boolean", f3, "boolean", f3, "kotlin.jvm.functions.Function4",
+            composer, "int", "int", "int", "int")
     internal val tabLegacy = listOf("androidx.compose.foundation.layout.RowScope", f0,
         "androidx.compose.ui.Modifier", f3, composer, "int", "int")
     internal val tab1017 = tabLegacy.take(3) + "androidx.compose.ui.graphics.Shape" + tabLegacy.drop(3)
+    internal val tab172 = tab1017.take(4) + "java.lang.Integer" + tab1017.drop(4)
 
     internal fun matches(method: Method, name: String, parameters: List<String>): Boolean =
         method.name == name && JavaModifier.isStatic(method.modifiers) &&
@@ -45,21 +50,67 @@ internal object HostLiquidControls {
 
     val tabs: Method by lazy {
         select(Class.forName(prefix + "LiquidBottomTabsKt", false, loader).declaredMethods,
-            listOf("LiquidBottomTabs-_qkcEIo" to tabs171, "LiquidBottomTabs-zD62xY4" to tabs1024,
+            listOf("LiquidBottomTabs-gSoOK5k" to tabs172, "LiquidBottomTabs-_qkcEIo" to tabs171, "LiquidBottomTabs-zD62xY4" to tabs1024,
                 "LiquidBottomTabs-g4fP9js" to tabs1017, "LiquidBottomTabs-AKObu6Q" to tabsLegacy))
     }
     val tab: Method by lazy {
         select(Class.forName(prefix + "LiquidBottomTabKt", false, loader).declaredMethods,
-            listOf("LiquidBottomTab" to tab1017, "LiquidBottomTab" to tabLegacy))
+            listOf("LiquidBottomTab" to tab172, "LiquidBottomTab" to tab1017, "LiquidBottomTab" to tabLegacy))
     }
 }
 
 @OptIn(InternalComposeApi::class)
 @Composable
-internal fun HostLiquidBottomTabs(selectedTabIndex: () -> Int, onTabSelected: (Int) -> Unit,
-    backdrop: Backdrop, tabsCount: Int, modifier: Modifier, accentOverride: Color,
-    panelHeight: Dp, panelBlur: Dp, content: @Composable RowScope.() -> Unit) {
+internal fun HostLiquidBottomTabs(
+    selectedTabIndex: () -> Int,
+    onTabSelected: (Int) -> Unit,
+    backdrop: Backdrop,
+    tabsCount: Int,
+    modifier: Modifier,
+    accentOverride: Color,
+    panelHeight: Dp,
+    panelBlur: Dp,
+    diffusion: Float = 0.5f,
+    clear: Boolean = false,
+    refractionContent: (@Composable RowScope.() -> Unit)? = null,
+    content: @Composable RowScope.(idleAccentIndex: Int?) -> Unit,
+) {
     val method = HostLiquidControls.tabs
+    if (method.parameterCount == HostLiquidControls.tabs172.size) {
+        method.invoke(
+            null,
+            selectedTabIndex,
+            onTabSelected,
+            backdrop,
+            tabsCount,
+            modifier,
+            accentOverride.value.toLong(),
+            null,
+            { _: Int -> true },
+            panelHeight.value,
+            diffusion,
+            clear,
+            0f,
+            null,
+            { 0f },
+            null,
+            null,
+            1f,
+            1f,
+            false,
+            null,
+            false,
+            refractionContent,
+            content,
+            currentComposer,
+            0,
+            0,
+            0,
+            0,
+        )
+        return
+    }
+    val legacyContent: @Composable RowScope.() -> Unit = { content(selectedTabIndex()) }
     val arguments = mutableListOf<Any?>(selectedTabIndex, onTabSelected, backdrop, tabsCount,
         modifier, accentOverride.value.toLong(), null, { _: Int -> true }, panelHeight.value,
         panelBlur.value, 0f, null)
@@ -69,19 +120,26 @@ internal fun HostLiquidBottomTabs(selectedTabIndex: () -> Int, onTabSelected: (I
     }
     if (method.parameterCount == HostLiquidControls.tabs1024.size) arguments.add(null)
     if (is171) arguments.addAll(listOf(null, false, null))
-    arguments.addAll(listOf(content, currentComposer, 0, 0, 0))
+    arguments.addAll(listOf(legacyContent, currentComposer, 0, 0, 0))
     if (is171) arguments.add(0)
     method.invoke(null, *arguments.toTypedArray())
 }
 
 @OptIn(InternalComposeApi::class)
 @Composable
-internal fun RowScope.HostLiquidBottomTab(onClick: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun RowScope.HostLiquidBottomTab(
+    onClick: (() -> Unit)?,
+    cellIndex: Int? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val method = HostLiquidControls.tab
-    val arguments = mutableListOf<Any?>(this, onClick, Modifier)
-    val withShape = method.parameterCount == HostLiquidControls.tab1017.size
+    val withCellIndex = method.parameterCount == HostLiquidControls.tab172.size
+    val withShape = withCellIndex || method.parameterCount == HostLiquidControls.tab1017.size
+    val effectiveClick: Any? = if (withCellIndex) onClick else (onClick ?: {})
+    val arguments = mutableListOf<Any?>(this, effectiveClick, Modifier)
     if (withShape) arguments.add(null)
-    // The new Shape argument uses the host's own default capsule.
+    if (withCellIndex) arguments.add(cellIndex)
+    // The new Shape argument uses the host's own default capsule ($default = 4).
     arguments.addAll(listOf(content, currentComposer, 0, if (withShape) 4 else 0))
     method.invoke(null, *arguments.toTypedArray())
 }

@@ -169,6 +169,39 @@ class AutoLyricsSourceResolverTest {
         assertEquals("am-lyrics", wordResolver.fetch(42L, DesktopLyricsTrack("song", "artist"))?.source)
     }
 
+    @Test fun sessionCacheReusesHitsAndMissesUntilInvalidated() {
+        var amllCalls = 0
+        var authorCalls = 0
+        val resolver = AutoLyricsSourceResolver(
+            listOf(
+                AutoLyricsSource(com.tcrrry.lyrics.engine.model.CustomLyricsSources.AMLL) {
+                    amllCalls++
+                    null
+                },
+                AutoLyricsSource(com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS) {
+                    authorCalls++
+                    WORD_TTML
+                },
+            ),
+            cacheSessionResults = true,
+        )
+        val track = DesktopLyricsTrack("song", "artist", appleMusicId = 42L)
+        assertEquals(com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS, resolver.fetch(42L, track)?.source)
+        assertEquals(com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS, resolver.fetch(42L, track)?.source)
+        assertEquals(0, amllCalls) // author returned Word first; AMLL skipped cleanly
+        assertEquals(1, authorCalls)
+
+        // When selected explicitly to the missing repository, the miss is cached too.
+        assertNull(resolver.fetch(42L, track, selectedRepository = com.tcrrry.lyrics.engine.model.CustomLyricsSources.AMLL))
+        assertNull(resolver.fetch(42L, track, selectedRepository = com.tcrrry.lyrics.engine.model.CustomLyricsSources.AMLL))
+        assertEquals(1, amllCalls)
+
+        // Explicit invalidation forces a fresh fetch.
+        resolver.invalidate(42L)
+        assertEquals(com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS, resolver.fetch(42L, track)?.source)
+        assertEquals(2, authorCalls)
+    }
+
     private companion object {
         const val WORD_TTML =
             "<tt xmlns:itunes=\"urn\" itunes:timing=\"Word\"><body>" +

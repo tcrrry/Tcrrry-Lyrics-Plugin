@@ -47,6 +47,7 @@ internal object CurrentLyricsSourceStatus {
     }
 
     @Volatile private var refreshHandler: ((Long, Boolean) -> Boolean)? = null
+    @Volatile private var immediateRefreshHandler: ((Long) -> Boolean)? = null
     @Volatile private var auxiliaryReloadHandler: ((Long) -> Boolean)? = null
 
     @Volatile private var pageHandler: ((Any) -> Unit)? = null
@@ -62,8 +63,10 @@ internal object CurrentLyricsSourceStatus {
     }
 
     fun installRefreshHandler(handler: (Long, Boolean) -> Boolean) { refreshHandler = handler }
+    fun installImmediateRefreshHandler(handler: (Long) -> Boolean) { immediateRefreshHandler = handler }
     fun refresh(id: Long): Boolean = refreshHandler?.invoke(id, true) ?: false
     fun refreshSilently(id: Long): Boolean = refreshHandler?.invoke(id, false) ?: false
+    fun refreshImmediately(id: Long): Boolean = immediateRefreshHandler?.invoke(id) ?: refreshSilently(id)
     fun installAuxiliaryReloadHandler(handler: (Long) -> Boolean) { auxiliaryReloadHandler = handler }
     fun reloadAuxiliaries(id: Long): Boolean = auxiliaryReloadHandler?.invoke(id) ?: false
 
@@ -195,14 +198,21 @@ internal object CurrentLyricsSourceStatus {
         val effectiveSource = presentation?.source?.takeIf { it in LyricsSourceMenuPolicy.thirdPartySources }
             ?.let { "desktop-lyrics:$it" } ?: source
         val metadata = TtmlTimingPolicy.metadataOf(ttml)
+        val untimed = TtmlTimingPolicy.isExplicitlyUntimed(ttml)
+        val timingLabel = when {
+            presentation?.estimatedTiming == true -> "无时间戳估算"
+            metadata.timingMode == TtmlTimingMode.WORD -> "逐字"
+            untimed -> "无时间轴"
+            else -> "逐行"
+        }
         val origins = TtmlAuxiliaryOrigins.read(ttml)
         val detail = if (origins != null) buildList {
-            add(if (metadata.timingMode == TtmlTimingMode.WORD) "逐字" else "逐行")
+            add(timingLabel)
             origins.detail().takeIf(String::isNotBlank)?.let(::add)
             if (presentation?.primaryPronunciation == true) add(NativeLyricsPhoneticPresentation.alignmentDetail(ttml)
                 ?: if (metadata.timingMode == TtmlTimingMode.WORD) "发音逐段高亮" else "发音逐行显示")
         }.joinToString(" · ") else presentation?.detail() ?: buildList {
-            add(if (metadata.timingMode == TtmlTimingMode.WORD) "逐字" else "逐行")
+            add(timingLabel)
             if (metadata.hasTranslation) add("含译文")
         }.joinToString(" · ")
         context.pluginPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -220,7 +230,12 @@ internal object CurrentLyricsSourceStatus {
 
     fun recordNativeApplied(context: Context, id: Long, ttml: String? = null) {
         val detail = ttml?.let { document ->
-            listOf(if (TtmlTimingPolicy.isWord(document)) "逐字" else "逐行",
+            val label = when {
+                TtmlTimingPolicy.isWord(document) -> "逐字"
+                TtmlTimingPolicy.isExplicitlyUntimed(document) -> "无时间轴"
+                else -> "逐行"
+            }
+            listOf(label,
                 TtmlAuxiliaryOrigins.original("APPLE_NATIVE", document).detail()).filter(String::isNotBlank).joinToString(" · ")
         }.orEmpty()
         context.pluginPreferences(PREFS, Context.MODE_PRIVATE).edit()

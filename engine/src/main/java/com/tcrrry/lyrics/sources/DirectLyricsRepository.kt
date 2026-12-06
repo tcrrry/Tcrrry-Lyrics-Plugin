@@ -82,12 +82,25 @@ class DirectLyricsRepository @JvmOverloads constructor(
     private data class JsonMatch(val value: JSONObject, val score: Int)
     private data class SearchPlan(val track: String, val query: String, val includesArtist: Boolean)
     private data class ResolvedIdentity(val track: String, val artist: String, val album: String)
-    private data class QqRichLyrics(
+    internal data class QqRichLyrics(
         val lineLyrics: String,
         val translatedLyrics: String,
         val wordLyrics: String,
         val romanizedLyrics: String,
         val romanizedWordLyrics: String,
+    )
+    enum class SourceProbeStatus { OK, DEGRADED, FAILED }
+    data class SourceProbeItem(
+        val name: String,
+        val provider: String,
+        val status: SourceProbeStatus,
+        val latencyMs: Long,
+        val detail: String,
+    )
+    data class SourceProbeReport(
+        val probeTrack: String,
+        val items: List<SourceProbeItem>,
+        val checkedAtMs: Long,
     )
     private val identityCache = ConcurrentHashMap<String, ResolvedIdentity>()
     private val artistAliasCache = ConcurrentHashMap<String, Set<String>>()
@@ -385,12 +398,21 @@ class DirectLyricsRepository @JvmOverloads constructor(
         )
         planLoop@ for (plan in searchPlans(track, artist)) {
             val searchTrack = plan.track
-            val searchUrl = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp" +
+            val primaryUrl = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp" +
                 "?format=json&p=1&n=${searchResultLimit(searchTrack)}&w=${encode(plan.query)}"
-            val root = JSONObject(getText(searchUrl, headers))
-            val songs = root.optJSONObject("data")
+            var root = runCatching { JSONObject(getText(primaryUrl, headers)) }.getOrNull()
+            var songs = root?.optJSONObject("data")
                 ?.optJSONObject("song")
-                ?.optJSONArray("list") ?: continue
+                ?.optJSONArray("list")
+            if (songs == null || songs.length() == 0) {
+                val fallbackUrl = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp" +
+                    "?format=json&p=1&n=${searchResultLimit(searchTrack)}&w=${encode(plan.query)}"
+                root = runCatching { JSONObject(getText(fallbackUrl, headers)) }.getOrNull()
+                songs = root?.optJSONObject("data")
+                    ?.optJSONObject("song")
+                    ?.optJSONArray("list")
+            }
+            if (songs == null) continue
             val rejectedSongMids = mutableSetOf<String>()
             var best: Result? = null
             var firstSong: JSONObject? = null
@@ -436,7 +458,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
                 val songMid = song.optString("songmid")
                 val richLyrics = song.optLong("songid", 0L).takeIf { it > 0L }?.let { songId ->
-                    runCatching { queryQqRichLyrics(songId, headers, track) }
+                    runCatching { queryQqRichLyrics(songId, headers, track, song) }
                         .onFailure { error ->
                             Log.w(
                                 LOG_TAG,
@@ -503,7 +525,128 @@ class DirectLyricsRepository @JvmOverloads constructor(
         return null
     }
 
-    private fun queryQqRichLyrics(songId: Long, headers: Map<String, String>, track: String): QqRichLyrics? {
+    private fun queryQqRichLyrics(
+        songId: Long,
+        headers: Map<String, String>,
+        track: String,
+        song: JSONObject? = null,
+    ): QqRichLyrics? {
+        val musicu = runCatching { queryQqMusicuRichLyrics(songId, headers, track, song) }
+            .onFailure { error ->
+                Log.w(
+                    LOG_TAG,
+                    "QQ musicu QRC failed for $songId: ${error.javaClass.simpleName}: " +
+                        error.message.orEmpty().take(80),
+                )
+            }
+            .getOrNull()
+        if (musicu != null && musicu.wordLyrics.isNotBlank()) {
+            return musicu
+        }
+        val legacy = runCatching { queryQqLegacyDownloadRichLyrics(songId, headers, track) }.getOrNull()
+        return when {
+            musicu == null -> legacy
+            legacy == null -> musicu
+            legacy.wordLyrics.isNotBlank() -> legacy.copy(
+                translatedLyrics = legacy.translatedLyrics.ifBlank { musicu.translatedLyrics },
+                romanizedLyrics = legacy.romanizedLyrics.ifBlank { musicu.romanizedLyrics },
+                romanizedWordLyrics = legacy.romanizedWordLyrics.ifBlank { musicu.romanizedWordLyrics },
+            )
+            else -> musicu.copy(
+                translatedLyrics = musicu.translatedLyrics.ifBlank { legacy.translatedLyrics },
+                romanizedLyrics = musicu.romanizedLyrics.ifBlank { legacy.romanizedLyrics },
+                romanizedWordLyrics = musicu.romanizedWordLyrics.ifBlank { legacy.romanizedWordLyrics },
+            )
+        }
+    }
+
+    private fun queryQqMusicuRichLyrics(
+        songId: Long,
+        headers: Map<String, String>,
+        track: String,
+        song: JSONObject? = null,
+    ): QqRichLyrics? {
+        fun b64(text: String): String = java.util.Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))
+        val songName = song?.optString("songname").orEmpty().ifBlank { track }
+        val singerName = song?.optJSONArray("singer")?.joinNames("name").orEmpty()
+        val albumName = song?.optString("albumname").orEmpty()
+        val interval = song?.optLong("interval", 0L) ?: 0L
+        val request = JSONObject()
+            .put("comm", JSONObject().put("ct", 19).put("cv", 2111))
+            .put(
+                "request",
+                JSONObject()
+                    .put("module", "music.musichallSong.PlayLyricInfo")
+                    .put("method", "GetPlayLyricInfo")
+                    .put(
+                        "param",
+                        JSONObject()
+                            .put("songID", songId)
+                            .put("songName", b64(songName))
+                            .put("singerName", b64(singerName))
+                            .put("albumName", b64(albumName))
+                            .put("interval", interval)
+                            .put("crypt", 1)
+                            .put("ct", 19)
+                            .put("cv", 2111)
+                            .put("type", 0)
+                            .put("qrc", 1)
+                            .put("qrc_t", 0)
+                            .put("lrc_t", 0)
+                            .put("trans", 1)
+                            .put("trans_t", 0)
+                            .put("roma", 1)
+                            .put("roma_t", 0),
+                    ),
+            )
+        val body = postText(
+            "https://u.y.qq.com/cgi-bin/musicu.fcg",
+            headers + ("Referer" to "https://y.qq.com/") + ("User-Agent" to "QQMusic/2111"),
+            request.toString().toByteArray(Charsets.UTF_8),
+            "application/json; charset=UTF-8",
+        )
+        return parseQqMusicuRichLyrics(body, track)
+    }
+
+    internal fun parseQqMusicuRichLyrics(responseBody: String, track: String): QqRichLyrics? {
+        val root = runCatching { JSONObject(responseBody) }.getOrNull() ?: return null
+        if (root.optInt("code", -1) != 0) return null
+        val req = root.optJSONObject("request") ?: root.optJSONObject("req") ?: return null
+        if (req.optInt("code", -1) != 0) return null
+        val data = req.optJSONObject("data") ?: return null
+        val rawLyric = data.optString("lyric")
+        if (rawLyric.isBlank()) return null
+        val original = extractQqLyricContent(decodeQqTrack(rawLyric))
+        val lineLyrics = qrcToLineLrc(original)
+        if (!isUsableLyrics(lineLyrics) || isTitleOnlyLyrics(lineLyrics, track)) return null
+
+        val translatedPayload = data.optString("trans")
+            .takeIf { it.isNotBlank() }
+            ?.let(::decodeQqTrack)
+            ?.let(::extractQqLyricContent)
+            .orEmpty()
+        val translated = cleanQqTranslation(qrcToLineLrc(translatedPayload))
+
+        val romaPayload = data.optString("roma")
+            .takeIf { it.isNotBlank() }
+            ?.let(::decodeQqTrack)
+            ?.let(::extractQqLyricContent)
+            .orEmpty()
+        val romanized = qrcToLineLrc(romaPayload)
+        val romanizedWord = qrcToCanonicalWordLyrics(romaPayload)
+        val hasWordTiming = Regex("^\\[\\d+,\\d+]", RegexOption.MULTILINE).containsMatchIn(original) &&
+            Regex("\\(\\d+,\\d+(?:,\\d+)?\\)").containsMatchIn(original)
+
+        return QqRichLyrics(
+            lineLyrics = lineLyrics,
+            translatedLyrics = translated,
+            wordLyrics = if (hasWordTiming) qrcToCanonicalWordLyrics(original) else "",
+            romanizedLyrics = romanized,
+            romanizedWordLyrics = romanizedWord,
+        )
+    }
+
+    private fun queryQqLegacyDownloadRichLyrics(songId: Long, headers: Map<String, String>, track: String): QqRichLyrics? {
         val response = postFormText(
             "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg",
             headers + ("Referer" to "https://c.y.qq.com/"),
@@ -541,6 +684,147 @@ class DirectLyricsRepository @JvmOverloads constructor(
             romanizedLyrics = romanized,
             romanizedWordLyrics = qqRomanizedWordLyrics(response),
         )
+    }
+
+    fun probeLyricsSources(): SourceProbeReport {
+        val probeTrack = "Lemon"
+        val probeArtist = "米津玄师"
+        val qqHeaders = mapOf(
+            "Accept" to "application/json",
+            "Referer" to "https://y.qq.com/",
+            "User-Agent" to USER_AGENT,
+        )
+        val neHeaders = mapOf(
+            "Accept" to "application/json",
+            "Referer" to "https://music.163.com/",
+            "User-Agent" to USER_AGENT,
+        )
+        val query = "$probeTrack $probeArtist"
+
+        var qqSong: JSONObject? = null
+        val qqSearchItem = runProbe("QQ音乐 · 搜索接口", "QQ音乐") {
+            val url = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=3&w=${encode(query)}"
+            val root = JSONObject(getText(url, qqHeaders))
+            val list = root.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
+            val hit = list?.optJSONObject(0)
+            qqSong = hit
+            val id = hit?.optLong("songid", 0L) ?: 0L
+            if (hit != null && id > 0L) {
+                SourceProbeStatus.OK to "匹配：${hit.optString("songname")} (ID $id)"
+            } else {
+                SourceProbeStatus.FAILED to "搜索无结果"
+            }
+        }
+
+        var neSongId = 0L
+        val neSearchItem = runProbe("网易云音乐 · 搜索接口", "网易云音乐") {
+            val root = searchNetEase(query, type = 1, limit = 3)
+            val songs = netEaseSongs(root)
+            val hit = songs.optJSONObject(0)
+            neSongId = hit?.optLong("id", 0L) ?: 0L
+            if (hit != null && neSongId > 0L) {
+                SourceProbeStatus.OK to "匹配：${hit.optString("name")} (ID $neSongId)"
+            } else {
+                SourceProbeStatus.FAILED to "搜索无结果"
+            }
+        }
+
+        val targetQqSong = qqSong
+        val targetQqId = targetQqSong?.optLong("songid", 0L)?.takeIf { it > 0L } ?: 213086592L
+        val targetNeId = neSongId.takeIf { it > 0L } ?: 536622304L
+
+        val probePool = Executors.newFixedThreadPool(3) { runnable ->
+            Thread(runnable, "lyrics-source-probe").apply { isDaemon = true }
+        }
+        return try {
+            val musicuFuture = probePool.submit(Callable {
+                runProbe("QQ音乐 · 逐字主源 (musicu)", "QQ音乐") {
+                    val rich = queryQqMusicuRichLyrics(targetQqId, qqHeaders, probeTrack, targetQqSong)
+                    when {
+                        rich == null -> SourceProbeStatus.FAILED to "未返回可解码歌词"
+                        rich.wordLyrics.isNotBlank() -> SourceProbeStatus.OK to buildQqProbeSummary(rich)
+                        else -> SourceProbeStatus.DEGRADED to "仅逐行歌词（缺少逐字时间轴）"
+                    }
+                }
+            })
+            val legacyFuture = probePool.submit(Callable {
+                runProbe("QQ音乐 · 逐字备源 (lyric_download)", "QQ音乐") {
+                    val rich = queryQqLegacyDownloadRichLyrics(targetQqId, qqHeaders, probeTrack)
+                    when {
+                        rich == null -> SourceProbeStatus.FAILED to "未返回可解码歌词"
+                        rich.wordLyrics.isNotBlank() -> SourceProbeStatus.OK to buildQqProbeSummary(rich)
+                        else -> SourceProbeStatus.DEGRADED to "仅逐行歌词（缺少逐字时间轴）"
+                    }
+                }
+            })
+            val netEaseFuture = probePool.submit(Callable {
+                runProbe("网易云音乐 · 歌词接口 (LRC / YRC)", "网易云音乐") {
+                    val lyricUrl = "https://music.163.com/api/song/lyric?os=pc&id=$targetNeId&lv=-1&kv=-1&tv=-1&yv=-1&rv=-1"
+                    val root = JSONObject(getText(lyricUrl, neHeaders))
+                    val lrc = root.optJSONObject("lrc")?.optString("lyric").orEmpty()
+                    val yrc = root.optJSONObject("yrc")?.optString("lyric").orEmpty()
+                    val tlyric = root.optJSONObject("tlyric")?.optString("lyric").orEmpty()
+                    val roma = netEaseRomanizedLyrics(root)
+                    when {
+                        !isUsableLyrics(lrc) && !isUsableLyrics(yrc) -> SourceProbeStatus.FAILED to "未返回可用歌词"
+                        yrc.isNotBlank() -> {
+                            val parts = buildList {
+                                add("YRC逐字")
+                                if (tlyric.isNotBlank()) add("译文")
+                                if (roma.isNotBlank()) add("罗马音")
+                            }
+                            SourceProbeStatus.OK to "可用：${parts.joinToString(" / ")}"
+                        }
+                        else -> SourceProbeStatus.DEGRADED to "LRC逐行可用（无YRC逐字）"
+                    }
+                }
+            })
+            val items = listOf(
+                qqSearchItem,
+                musicuFuture.get(8L, TimeUnit.SECONDS),
+                legacyFuture.get(8L, TimeUnit.SECONDS),
+                neSearchItem,
+                netEaseFuture.get(8L, TimeUnit.SECONDS),
+            )
+            SourceProbeReport(
+                probeTrack = "$probeTrack - $probeArtist",
+                items = items,
+                checkedAtMs = System.currentTimeMillis(),
+            )
+        } finally {
+            probePool.shutdownNow()
+        }
+    }
+
+    private fun buildQqProbeSummary(rich: QqRichLyrics): String {
+        val parts = buildList {
+            if (rich.wordLyrics.isNotBlank()) add("QRC逐字") else add("LRC逐行")
+            if (rich.translatedLyrics.isNotBlank()) add("译文")
+            if (rich.romanizedLyrics.isNotBlank()) add("罗马音")
+        }
+        return "可用：${parts.joinToString(" / ")}"
+    }
+
+    private fun runProbe(
+        name: String,
+        provider: String,
+        block: () -> Pair<SourceProbeStatus, String>,
+    ): SourceProbeItem {
+        val startNs = System.nanoTime()
+        return try {
+            val (status, detail) = block()
+            val ms = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            val adjusted = if (status == SourceProbeStatus.OK && ms >= 2_500L) {
+                SourceProbeStatus.DEGRADED to "$detail（响应较慢）"
+            } else {
+                status to detail
+            }
+            SourceProbeItem(name, provider, adjusted.first, ms, adjusted.second)
+        } catch (error: Throwable) {
+            val ms = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            val msg = error.message?.take(60)?.ifBlank { null } ?: error.javaClass.simpleName
+            SourceProbeItem(name, provider, SourceProbeStatus.FAILED, ms, "请求失败：$msg")
+        }
     }
 
     internal fun completeQqLyrics(result: Result): Result = QqLyricsCompleteness.repair(result) {

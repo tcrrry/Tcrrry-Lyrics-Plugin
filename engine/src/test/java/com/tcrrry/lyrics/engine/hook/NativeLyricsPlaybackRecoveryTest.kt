@@ -132,17 +132,30 @@ class NativeLyricsPlaybackRecoveryTest {
     }
     @org.junit.Before fun attach() { TestPluginContext.attach() }
     @org.junit.After fun close() { TestPluginContext.current.close() }
-    private fun fixture(position: Long = 210000): Triple<Activity, Fragment, NativeLyricsPlaybackRecovery> {
+    private fun fixture(position: Long = 210000, nativeDisplay: (Any) -> Boolean = { true }): Triple<Activity, Fragment, NativeLyricsPlaybackRecovery> {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
         val owner = Fragment(activity)
         owner.browser.position = position
         activity.setContentView(owner.getView())
-        val recovery = requireNotNull(NativeLyricsPlaybackRecovery.resolve(Fragment::class.java) { 123L })
+        val recovery = requireNotNull(NativeLyricsPlaybackRecovery.resolve(Fragment::class.java, nativeDisplay) { 123L })
         PluginLifetime.close(recovery::close)
         recovery.watch(owner)
         return Triple(activity, owner, recovery)
     }
     private fun tick() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+    @Test fun nativeFallbackRegainsRecoveryAfterIndependentDisplayStopsOwningThePage() {
+        var independent = true
+        val (activity, owner, recovery) = fixture(10000, nativeDisplay = { !independent })
+        owner.browser.position = 50000
+        repeat(3) { tick(); draw(owner) }
+        assertTrue(owner.b1.positions.isEmpty())
+        independent = false
+        owner.browser.playing = false
+        tick(); draw(owner)
+        assertEquals(2, owner.Z0.first)
+        assertEquals(listOf(50000L), owner.b1.positions)
+        recovery.close(); activity.finish()
+    }
     private fun draw(owner: Fragment) {
         owner.getView().viewTreeObserver.dispatchOnPreDraw()
         shadowOf(Looper.getMainLooper()).idle()

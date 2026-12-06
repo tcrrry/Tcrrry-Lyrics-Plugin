@@ -55,6 +55,34 @@ internal object CrossSourceAuxiliary {
         return TtmlSubtitleTrack.attachPronunciation(primary, values) ?: primary
     }
 
+    fun enrichFromTtml(primary: String, previous: String): String {
+        val target = rows(primary)
+        val old = rows(previous)
+        val translated = TtmlSubtitleTrack.subtitleValues(previous)
+        val readings = TtmlSubtitleTrack.subtitleValues(previous, true)
+        val pairs = target.mapNotNull { row ->
+            val other = old.singleOrNull { it.text == row.text && row.text.isNotBlank() &&
+                kotlin.math.abs(it.start - row.start) <= 1200L } ?: return@mapNotNull null
+            if (target.count { it.text == other.text && kotlin.math.abs(it.start - other.start) <= 1200L } != 1)
+                return@mapNotNull null
+            row.index to other.index
+        }
+        val ordered = pairs.filter { (a, b) -> pairs.none { (c, d) -> (c < a && d > b) || (c > a && d < b) } }
+        var result = TtmlSubtitleTrack.attach(primary, ordered.mapNotNull { (a, b) -> translated[b]?.let { a to it } }.toMap()) ?: primary
+        result = TtmlSubtitleTrack.attachPronunciation(result, ordered.mapNotNull { (a, b) -> readings[b]?.let { a to it } }.toMap()) ?: result
+        if (result != primary) {
+            val current = TtmlAuxiliaryOrigins.read(primary) ?: TtmlAuxiliaryOrigins.original(AutoLyricsCachePolicy.readSource(primary).orEmpty(), primary)
+            val old = TtmlAuxiliaryOrigins.read(previous) ?: TtmlAuxiliaryOrigins.original(AutoLyricsCachePolicy.readSource(previous).orEmpty(), previous)
+            val addedTranslation = TtmlSubtitleTrack.subtitleValues(result).keys - TtmlSubtitleTrack.subtitleValues(primary).keys
+            val addedReading = TtmlSubtitleTrack.subtitleValues(result, true).keys - TtmlSubtitleTrack.subtitleValues(primary, true).keys
+            result = current.copy(
+                translation = current.translation + if (addedTranslation.isNotEmpty()) old.translation else emptySet(),
+                pronunciation = current.pronunciation + if (addedReading.isNotEmpty()) old.pronunciation else emptySet()
+            ).attach(result)
+        }
+        return result
+    }
+
     fun enrich(primary: String, source: DirectLyricsRepository.Result): String {
         val supplement = DesktopLyricsTtmlConverter.convert(source) ?: return primary
         val targetRows = rows(primary); val otherRows = rows(supplement)

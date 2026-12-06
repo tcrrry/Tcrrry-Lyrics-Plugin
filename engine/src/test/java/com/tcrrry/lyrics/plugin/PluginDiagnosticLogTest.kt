@@ -58,5 +58,8 @@ class PluginDiagnosticLogTest {
         assertTrue(PluginDiagnosticLog.clear(app, PluginDiagnosticLog.Channel.LYRICS))
         assertFalse(PluginDiagnosticLog.channelInfo(app, PluginDiagnosticLog.Channel.LYRICS).exists)
         assertEquals("", PluginDiagnosticLog.readTail(app, PluginDiagnosticLog.Channel.LYRICS))
+        val summary = PluginDiagnosticLog.menuSummary(app)
+        assertFalse(summary.contains("USB", ignoreCase = true))
+        assertTrue(summary.contains("智能混音"))
     }
 }

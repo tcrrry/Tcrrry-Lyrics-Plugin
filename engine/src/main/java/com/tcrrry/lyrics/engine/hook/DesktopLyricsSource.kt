@@ -110,6 +110,7 @@ internal class DesktopLyricsSource(
         )
         CurrentLyricsSourceStatus.rememberMatchResult(context, track.appleMusicId, result)
         val offset = CurrentLyricsSourceStatus.offsetMs(context, track.appleMusicId, result.source)
+        val estimated = DesktopLyricsTtmlConverter.estimatedLines(result, track.durationMs)
         val translationPrefs = context.pluginPreferences("supplement_translation", Context.MODE_PRIVATE)
         val mode = translationPrefs.getString("mode", "off").orEmpty()
         val translationKey = "$key|${result.source}|${result.recordId}|$mode|${translationRevisions[track.appleMusicId] ?: 0}|" +
@@ -126,7 +127,7 @@ internal class DesktopLyricsSource(
                     CurrentLyricsSourceStatus.rememberTranslationStatus(context, track.appleMusicId, "正在检查平台译文并补充缺失句子")
                     runCatching { translationExecutor.execute {
                         try {
-                            val filled = supplement.fill(result, mode)
+                            val filled = supplement.fill(result, mode, estimated)
                             if (activeTranslationKeys[track.appleMusicId] == translationKey) {
                                 completedTranslations[translationKey] = filled
                                 CurrentLyricsSourceStatus.rememberTranslationStatus(context, track.appleMusicId, filled.status)
@@ -149,7 +150,7 @@ internal class DesktopLyricsSource(
         val primaryPronunciation = context.pluginPreferences("japanese_pronunciation", Context.MODE_PRIVATE)
             .getBoolean("primary", false) && NativeLyricsEmphasisVisibility.visible(context)
         val withJapanesePronunciation = if (pronunciationEnabled) runCatching {
-            com.tcrrry.lyrics.engine.lyrics.JapanesePronunciationSupplement.fill(complete)
+            com.tcrrry.lyrics.engine.lyrics.JapanesePronunciationSupplement.fill(complete, estimated)
         }.getOrElse {
             ModernXposedRuntime.log("Japanese pronunciation unavailable: ${it.javaClass.simpleName}")
             complete

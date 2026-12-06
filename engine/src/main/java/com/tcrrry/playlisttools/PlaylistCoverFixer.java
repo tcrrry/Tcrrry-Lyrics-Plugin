@@ -14,12 +14,12 @@ import java.util.List;
 
 public final class PlaylistCoverFixer {
     private final PluginContext runtime;
-    private final HostContract host;
+    private final PlaylistCoverHostContract host;
     private final CoverStore store;
     private final List<PluginRegistration> registrations = new ArrayList<>();
     private final ThreadLocal<Boolean> reentrancyGuard = new ThreadLocal<>();
 
-    public PlaylistCoverFixer(PluginContext runtime, HostContract host, CoverStore store) {
+    public PlaylistCoverFixer(PluginContext runtime, PlaylistCoverHostContract host, CoverStore store) {
         this.runtime = runtime;
         this.host = host;
         this.store = store;

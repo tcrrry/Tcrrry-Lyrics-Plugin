@@ -154,4 +154,29 @@ class NativeLyricsPhoneticPresentationTest {
         assertEquals(setOf("author"), TtmlAuxiliaryOrigins.original("am-lyrics", word).translation)
         assertEquals("来源自带译文 · 来源自带发音", TtmlAuxiliaryOrigins.original("amll", word).detail())
     }
+    @Test fun mireiRainLinesKeepFineGrainedWordTimingWithoutBreakingContinuousRomaji() {
+        val line1Original = "忘れられたら そんな都合良くない"
+        val spans1 = line1Original.mapIndexed { i, ch ->
+            "<span begin=\"${1000 + i * 200}ms\" end=\"${1200 + i * 200}ms\">$ch</span>"
+        }.joinToString("")
+        val line2Original = "夜中のコンビニも ふざけ合う歯磨きも"
+        val spans2 = line2Original.mapIndexed { i, ch ->
+            "<span begin=\"${6000 + i * 200}ms\" end=\"${6200 + i * 200}ms\">$ch</span>"
+        }.joinToString("")
+        val input = """<tt xmlns:itunes="urn:itunes" itunes:timing="Word"><head><metadata><transliterations><transliteration xml:lang="ja-Latn"><text for="L1">wasureraretara sonna tsugouyokunai</text><text for="L2">yonaka no konbini mo fuzakeau hamigaki mo</text></transliteration></transliterations></metadata></head><body><p itunes:key="L1" begin="1s" end="5s">$spans1</p><p itunes:key="L2" begin="6s" end="11s">$spans2</p></body></tt>"""
+        val rendered = NativeLyricsPhoneticPresentation.render(input, true, smoothShortUnits = false)
+        assertTrue(TtmlTimingPolicy.isWord(rendered))
+        assertTrue(rendered.contains(">wasu</span><span"))
+        assertTrue(rendered.contains(">ra</span> <span"))
+        assertTrue(rendered.contains(">ko</span><span"))
+        assertTrue(rendered.contains(">n</span><span"))
+        assertTrue(rendered.contains(">hamiga</span><span"))
+        assertTrue(rendered.contains(">ki</span> <span"))
+        assertEquals("wasureraretara sonna tsugouyokunai", rendered.let {
+            Regex("""<p itunes:key="L1"[^>]*>(.*?)</p>""").find(it)!!.groupValues[1].replace(Regex("<[^>]+>"), "")
+        })
+        assertEquals("yonaka no konbini mo fuzakeau hamigaki mo", rendered.let {
+            Regex("""<p itunes:key="L2"[^>]*>(.*?)</p>""").find(it)!!.groupValues[1].replace(Regex("<[^>]+>"), "")
+        })
+    }
 }

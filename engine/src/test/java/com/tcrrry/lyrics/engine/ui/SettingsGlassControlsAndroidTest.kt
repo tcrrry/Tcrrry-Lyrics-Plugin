@@ -216,4 +216,40 @@ class SettingsGlassControlsAndroidTest {
         assertFalse(group.glassActive)
         assertTrue(group.labels.none { it.currentTextColor == android.graphics.Color.TRANSPARENT })
     }
+
+    @Test fun wrapContentSegmentedControlWithInlineBleedDoesNotExpandToScrollHeight() {
+        val context = activity()
+        val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(context).apply { addView(body) }
+        val group = SettingsSegmentedControl(context, "Mode", listOf("局域网", "服务器"), 0) {}
+            .apply { inlineGlass = true }
+        body.addView(group, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        layout(scroll, 1000, 2400)
+        val expectedCompactHeight = group.measuredHeight
+        assertTrue(expectedCompactHeight in 1..200)
+
+        group.attachInlineGlass(backdrop, SettingsColors.Light, context)
+        val host = (0 until group.childCount).map { group.getChildAt(it) }.filterIsInstance<SettingsGlassHostView>().single()
+        // Geometry test only: host Compose resources are supplied by AM++, not this compiler APK.
+        host.compose.visibility = View.GONE
+
+        group.measure(
+            View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.AT_MOST),
+        )
+        assertEquals(expectedCompactHeight, group.measuredHeight)
+        assertTrue(group.measuredHeight in 1..400)
+
+        host.measure(
+            View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.AT_MOST),
+        )
+        assertEquals(0, host.measuredHeight)
+        host.measure(
+            View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(120, View.MeasureSpec.EXACTLY),
+        )
+        assertEquals(600, host.measuredWidth)
+        assertEquals(120, host.measuredHeight)
+    }
 }

@@ -1,19 +1,42 @@
 package com.tcrrry.lyrics.engine.hook
 import com.tcrrry.lyrics.plugin.PluginStorage.pluginPreferences
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.ColorStateList
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.Build
+import android.util.TypedValue
 import android.view.GestureDetector
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.ViewTreeObserver
+import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.Toast
 import android.widget.TextView
 import com.tcrrry.lyrics.engine.ModuleConstants
+import com.tcrrry.lyrics.engine.ui.SettingsDialogMotion
+import com.tcrrry.lyrics.engine.ui.settingsGlassContext
+import dev.kifranei.ampp.media.DialogWindowBackdrop
+import dev.kifranei.ampp.media.GlassPlayerMoreMenu
+import dev.kifranei.ampp.media.GlassPopupMotion
+import dev.kifranei.ampp.media.PluginGlassHostView
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
@@ -21,9 +44,247 @@ import java.util.WeakHashMap
 /** Extends only Apple's lyrics translations popup; native auxiliary rows remain owned by Apple. */
 internal object NativeLyricsSourceMenu {
     private const val ROW_TAG = "tcrrry_native_lyrics_source_row"
+    private const val SPLIT_ACTIONS_TAG = "tcrrry_lyrics_split_actions_row"
     private const val EMPHASIS_TAG = "tcrrry_lyrics_emphasis_row"
+    private const val CHAT_TAG = "tcrrry_listen_chat_row"
+    private const val CHAT_DIVIDER_TAG = "tcrrry_listen_chat_divider"
     private const val DIVIDER_TAG = "tcrrry_native_lyrics_source_divider"
+    private const val MENU_SCROLL_TAG = "tcrrry_lyrics_menu_scroll"
+    private val PLUGIN_TAGS = setOf(ROW_TAG, SPLIT_ACTIONS_TAG, EMPHASIS_TAG, CHAT_TAG, CHAT_DIVIDER_TAG, DIVIDER_TAG)
     private val anchors = Collections.synchronizedMap(WeakHashMap<View, Int>())
+
+    internal class MaxHeightMenuScrollView(
+        context: Context,
+        var maxHeightPx: Int,
+    ) : android.widget.ScrollView(context) {
+        var savedBackground: Drawable? = null
+        var savedElevation: Float = 0f
+
+        init {
+            scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
+            isVerticalScrollBarEnabled = true
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength((14 * resources.displayMetrics.density).toInt())
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isFillViewport = false
+            if (Build.VERSION.SDK_INT >= 29) {
+                val density = resources.displayMetrics.density
+                verticalScrollbarThumbDrawable = GradientDrawable().apply {
+                    setColor(0x66FFFFFF)
+                    cornerRadius = 2f * density
+                    setSize((3 * density).toInt().coerceAtLeast(1), (24 * density).toInt())
+                }
+            }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val cap = maxHeightPx.coerceAtLeast(1)
+            val boundedHeight = when (MeasureSpec.getMode(heightMeasureSpec)) {
+                MeasureSpec.UNSPECIFIED -> MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
+                else -> MeasureSpec.makeMeasureSpec(minOf(cap, MeasureSpec.getSize(heightMeasureSpec)), MeasureSpec.AT_MOST)
+            }
+            super.onMeasure(widthMeasureSpec, boundedHeight)
+        }
+    }
+
+    internal class GlassMenuPopupContainer(
+        context: Context,
+        val menu: LinearLayout,
+        maxHeightPx: Int,
+        private val anchor: View,
+    ) : FrameLayout(context) {
+        var savedBackground: Drawable? = null
+        var savedElevation: Float = 0f
+        var savedPopupBackground: Drawable? = null
+        var savedAnimationStyle: Int = 0
+        var heightAnimator: ValueAnimator? = null
+
+        val scrollView = MaxHeightMenuScrollView(context, maxHeightPx)
+        private val cornerPx = 22f * resources.displayMetrics.density
+        private var glassHost: PluginGlassHostView? = null
+        private var backdrop: DialogWindowBackdrop? = null
+        private var motion: GlassPopupMotion.Controller? = null
+        private var closed = false
+        private var treeObserver: ViewTreeObserver? = null
+
+        val card: FrameLayout = object : FrameLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val exactHeight = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY
+                val targetExactH = if (exactHeight) MeasureSpec.getSize(heightMeasureSpec).coerceAtLeast(1) else 0
+                val scrollHeightSpec = if (exactHeight) {
+                    MeasureSpec.makeMeasureSpec(targetExactH, MeasureSpec.AT_MOST)
+                } else {
+                    heightMeasureSpec
+                }
+                measureChild(scrollView, widthMeasureSpec, scrollHeightSpec)
+                val w = scrollView.measuredWidth.coerceAtLeast(1)
+                val h = if (exactHeight) targetExactH else scrollView.measuredHeight.coerceAtLeast(1)
+                glassHost?.measure(
+                    MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY),
+                )
+                setMeasuredDimension(w, h)
+            }
+        }.apply {
+            isClickable = true
+            elevation = 14f * resources.displayMetrics.density
+            background = GradientDrawable().apply {
+                cornerRadius = cornerPx
+                setColor(0xCC2C2C2E.toInt())
+                setStroke((resources.displayMetrics.density).toInt().coerceAtLeast(1), 0x36FFFFFF)
+            }
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
+                    outline.alpha = 0.35f
+                }
+            }
+            clipToOutline = true
+        }
+
+        private val preDraw = ViewTreeObserver.OnPreDrawListener {
+            refreshBackdropPosition()
+            revealIfReady()
+            true
+        }
+
+        init {
+            clipChildren = false
+            clipToPadding = false
+            installLiveGlassIfSupported()
+            card.addView(scrollView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                card.alpha = 0f
+            }
+        }
+
+        private fun installLiveGlassIfSupported() {
+            val activity = findActivity(context) ?: return
+            if (Build.VERSION.SDK_INT < 33 || activity.isFinishing || activity.isDestroyed) return
+            val decor = activity.window?.decorView ?: return
+            if (!decor.isAttachedToWindow || decor.width <= 0 || decor.height <= 0) return
+            val hasBackdrop = runCatching {
+                Class.forName("com.kyant.backdrop.DrawBackdropModifierKt", false, NativeLyricsSourceMenu::class.java.classLoader)
+            }.isSuccess
+            if (!hasBackdrop) return
+            val glassCtx = runCatching { settingsGlassContext(activity, dark = true) }.getOrNull() ?: return
+            val host = PluginGlassHostView(glassCtx, bleedDp = 0).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                isClickable = false
+                isFocusable = false
+            }
+            val liveBackdrop = runCatching {
+                DialogWindowBackdrop(activity, host, live = true)
+            }.getOrNull() ?: return
+            host.content {
+                GlassPlayerMoreMenu(liveBackdrop, dark = true, cornerRadiusDp = 22f)
+            }
+            val started = runCatching {
+                var readyResult = true
+                liveBackdrop.capture { ok ->
+                    readyResult = ok
+                    if (!ok && !closed) {
+                        card.background = GradientDrawable().apply {
+                            cornerRadius = cornerPx
+                            setColor(0xCC2C2C2E.toInt())
+                            setStroke((resources.displayMetrics.density).toInt().coerceAtLeast(1), 0x36FFFFFF)
+                        }
+                    }
+                }
+                readyResult
+            }.getOrDefault(false)
+            if (!started) {
+                liveBackdrop.close()
+                return
+            }
+            glassHost = host
+            backdrop = liveBackdrop
+            card.background = GradientDrawable().apply {
+                cornerRadius = cornerPx
+                setColor(0x522C2C2E)
+            }
+            card.addView(host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        }
+
+        private fun revealIfReady() {
+            if (closed || motion != null || card.width <= 1 || card.height <= 1 || !isAttachedToWindow) return
+            val containerLoc = IntArray(2)
+            val anchorLoc = IntArray(2)
+            getLocationOnScreen(containerLoc)
+            anchor.getLocationOnScreen(anchorLoc)
+            val style = if (anchorLoc[1] == 0 && anchor.height == 0 || containerLoc[1] >= anchorLoc[1]) {
+                GlassPopupMotion.Style.TOP_LEFT_MENU
+            } else {
+                GlassPopupMotion.Style.BOTTOM_LEFT_MENU
+            }
+            val controller = GlassPopupMotion.Controller(style, card)
+            motion = controller
+            controller.prepareHidden()
+            controller.revealIfNeeded(card.width, card.height)
+        }
+
+        fun refreshBackdropPosition() {
+            backdrop?.refreshPosition()
+        }
+
+        fun canAnimateDismiss(): Boolean =
+            !closed && isAttachedToWindow && card.isAttachedToWindow &&
+                motion?.isDismissing != true && ValueAnimator.areAnimatorsEnabled()
+
+        fun animateDismiss(onComplete: () -> Unit) {
+            heightAnimator?.cancel()
+            heightAnimator = null
+            card.isClickable = false
+            val controller = motion
+            if (controller != null) {
+                controller.conceal(onComplete)
+            } else {
+                onComplete()
+            }
+        }
+
+        fun closeResources() {
+            if (closed) return
+            closed = true
+            heightAnimator?.cancel()
+            heightAnimator = null
+            motion?.cancel()
+            treeObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
+            treeObserver = null
+            backdrop?.close()
+            backdrop = null
+            glassHost?.let { card.removeView(it) }
+            glassHost = null
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (!closed) {
+                treeObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
+                treeObserver = viewTreeObserver.also { it.addOnPreDrawListener(preDraw) }
+                post { revealIfReady() }
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            closeResources()
+            super.onDetachedFromWindow()
+        }
+    }
+
+    internal fun activeAnchorView(): View? {
+        val snapshot = synchronized(anchors) { anchors.keys.toList() }
+        return snapshot.asReversed().firstOrNull { button ->
+            if (!button.isAttachedToWindow || button.windowVisibility != View.VISIBLE ||
+                button.width <= 0 || button.height <= 0 || button.visibility == View.GONE
+            ) {
+                return@firstOrNull false
+            }
+            val act = findActivity(button.context) ?: return@firstOrNull true
+            !act.isFinishing && !act.isDestroyed
+        }
+    }
 
     internal fun registerAnchor(button: View) {
         if (!anchors.containsKey(button)) anchors[button] = button.visibility
@@ -47,17 +308,26 @@ internal object NativeLyricsSourceMenu {
     }
 
     private val menus = Collections.synchronizedMap(WeakHashMap<LinearLayout, WeakReference<View>>())
+    private val expandedMenus = Collections.synchronizedMap(WeakHashMap<LinearLayout, Boolean>())
+    private val dismissBypass = ThreadLocal<PopupWindow?>()
 
     fun cleanupPluginRows() {
         menus.keys.toList().forEach { menu ->
+            (0 until menu.childCount).map(menu::getChildAt).forEach { child ->
+                child.visibility = View.VISIBLE
+                child.alpha = 1f
+            }
             NativeLyricsAuxiliaryControls.restoreMenu(menu)
-            (0 until menu.childCount).map(menu::getChildAt).filter { it.tag in setOf(ROW_TAG,EMPHASIS_TAG,DIVIDER_TAG) }.forEach(menu::removeView)
+            (0 until menu.childCount).map(menu::getChildAt).filter {
+                it.tag in PLUGIN_TAGS
+            }.forEach(menu::removeView)
         }
         menus.clear()
+        expandedMenus.clear()
         anchors.toMap().forEach { (button, visibility) -> if (button.visibility == View.VISIBLE && visibility == View.GONE) button.visibility=visibility }
         anchors.keys.toList().forEach { button ->
             fun walk(view:View) { if(view is ViewGroup) for(child in (0 until view.childCount).map(view::getChildAt)) {
-                if(child.tag in setOf(ROW_TAG,EMPHASIS_TAG,DIVIDER_TAG)) view.removeView(child) else walk(child)
+                if (child.tag in PLUGIN_TAGS) view.removeView(child) else walk(child)
             } }
             walk(button.rootView)
         }
@@ -65,14 +335,18 @@ internal object NativeLyricsSourceMenu {
     }
 
     fun install(loader: ClassLoader, currentId: () -> Long?, openSettings: (Activity) -> Unit, build: TargetBuild = TargetBuild.UNKNOWN) {
+        val host1629 = build.versionCode == 1629L && build.versionName == "7.1.0-beta"
         NativeLyricsPronunciation.install(loader)
-        NativeLyricsPronunciationSubtitle.install(loader, build)
+        if (!host1629) NativeLyricsPronunciationSubtitle.install(loader, build)
         val fragment = loader.lyricsClass("com.apple.android.music.player.fragment.PlayerLyricsViewFragment")
-        val boundButton: ((Any) -> View?)? = if (((build.versionCode in setOf(1609L,1613L) && build.versionName == "7.0.0-beta") || (build.versionCode == 1614L && build.versionName == "7.0.0") || (build.versionCode == 1622L && build.versionName == "7.0.1") ||
-                (build.versionCode == 1626L && build.versionName == "7.0.3"))) {
+        val boundAnchorSupported = host1629 || (((build.versionCode in setOf(1609L,1613L) && build.versionName == "7.0.0-beta") || (build.versionCode == 1614L && build.versionName == "7.0.0") || (build.versionCode == 1622L && build.versionName == "7.0.1") ||
+                (build.versionCode == 1626L && build.versionName == "7.0.3")))
+        val anchorField = if (host1629) "l0" else "o0"
+        val bindingField = if (host1629) "h0" else "n0"
+        val boundButton: ((Any) -> View?)? = if (boundAnchorSupported) {
             runCatching {
-                val binding = fragment.lyricsDeclaredField("n0").apply { isAccessible = true }
-                val button = binding.type.lyricsDeclaredField("o0").apply { isAccessible = true }
+                val binding = fragment.lyricsDeclaredField(bindingField).apply { isAccessible = true }
+                val button = binding.type.lyricsDeclaredField(anchorField).apply { isAccessible = true }
                 require(button.type == ImageView::class.java)
                 val resolve: (Any) -> View? = { page -> binding.get(page)?.let { button.get(it) as? View } }
                 resolve
@@ -117,9 +391,8 @@ internal object NativeLyricsSourceMenu {
                     }
                 })
         }
-        if (((build.versionCode in setOf(1609L,1613L) && build.versionName == "7.0.0-beta") || (build.versionCode == 1614L && build.versionName == "7.0.0") || (build.versionCode == 1622L && build.versionName == "7.0.1") ||
-                (build.versionCode == 1626L && build.versionName == "7.0.3"))) {
-            runCatching { installBindingAnchorHooks(loader.lyricsClass("q8.Y4")) }
+        if (boundAnchorSupported) {
+            runCatching { installBindingAnchorHooks(fragment.lyricsDeclaredField(bindingField).type, anchorField) }
                 .onFailure { ModernXposedRuntime.log("early lyrics menu anchor unavailable", it) }
         }
         ModernXposedRuntime.hookAllMethods(fragment, "onCreateView", object : ModernMethodHook() {
@@ -144,10 +417,10 @@ internal object NativeLyricsSourceMenu {
         NativeLyricsAuxiliaryControls.install(loader)
         if (boundButton != null) {
             // Do not publish/reapply lyrics from F2: that can recursively invoke F2.
-            installAvailabilityAnchorHooks(fragment, boundButton)
+            installAvailabilityAnchorHooks(fragment, boundButton, if (host1629) "G2" else "F2")
         }
         runCatching {
-            val click = loader.lyricsClass("com.apple.android.music.player.fragment.b0")
+            val click = loader.lyricsClass(if (host1629) "com.apple.android.music.player.fragment.q" else "com.apple.android.music.player.fragment.b0")
             val page = click.lyricsDeclaredField("a").apply { isAccessible = true }
             ModernXposedRuntime.hookMethod(click.getDeclaredMethod("onClick", View::class.java), object : ModernMethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -165,10 +438,10 @@ internal object NativeLyricsSourceMenu {
         ModernXposedRuntime.log("native lyrics source menu installed")
     }
 
-    internal fun installBindingAnchorHooks(binding: Class<*>) {
+    internal fun installBindingAnchorHooks(binding: Class<*>, fieldName: String = "o0") {
         // Register before onCreateView finishes wiring synchronous observers and
         // native availability/control transitions, rather than waiting for its return.
-        val button = binding.lyricsDeclaredField("o0").apply { isAccessible = true }
+        val button = binding.lyricsDeclaredField(fieldName).apply { isAccessible = true }
         require(button.type == ImageView::class.java)
         for (constructor in binding.declaredConstructors) {
             ModernXposedRuntime.hookMethod(constructor, object : ModernMethodHook() {
@@ -181,9 +454,10 @@ internal object NativeLyricsSourceMenu {
     }
 
     internal fun installAvailabilityAnchorHooks(fragment: Class<*>, buttonForPage: (Any) -> View?,
+        evaluator: String = "F2",
         onBound: (View, Any) -> Unit = { button, page -> registerAnchor(button); registerPage(button, page) }) {
         var reports = 0
-        val methods = ModernXposedRuntime.hookAllMethods(fragment, "F2", object : ModernMethodHook() {
+        val methods = ModernXposedRuntime.hookAllMethods(fragment, evaluator, object : ModernMethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (!com.tcrrry.lyrics.plugin.PluginLifetime.alive) return
                 val page = param.thisObject ?: return
@@ -204,7 +478,7 @@ internal object NativeLyricsSourceMenu {
                 else registerAnchor(button)
                 onBound(button, page)
                 if (reports++ < 8) ModernXposedRuntime.log(
-                    "lyrics source anchor after F2: $previous -> ${button.visibility}, immersive=${param.extras["immersive"]}")
+                    "lyrics source anchor after $evaluator: $previous -> ${button.visibility}, immersive=${param.extras["immersive"]}")
             }
         })
         require(methods.isNotEmpty()) { "Missing native lyrics availability update" }
@@ -212,9 +486,37 @@ internal object NativeLyricsSourceMenu {
 
     internal fun installPopupHooks(currentId: () -> Long?, openSettings: (Activity) -> Unit) {
         ModernXposedRuntime.hookMethod(PopupWindow::class.java.getDeclaredMethod("dismiss"), object : ModernMethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val popup = param.thisObject as? PopupWindow ?: return
+                if (dismissBypass.get() === popup || !popup.isShowing) return
+                val container = popup.contentView as? GlassMenuPopupContainer ?: return
+                if (container.tag != MENU_SCROLL_TAG || !container.canAnimateDismiss()) return
+                param.result = null
+                container.animateDismiss {
+                    dismissBypass.set(popup)
+                    try {
+                        if (popup.isShowing) popup.dismiss()
+                    } finally {
+                        dismissBypass.remove()
+                    }
+                }
+            }
+
             override fun afterHookedMethod(param: MethodHookParam) {
                 val popup = param.thisObject as? PopupWindow ?: return
-                if (!popup.isShowing) (popup.contentView as? LinearLayout)?.let(NativeLyricsAuxiliaryControls::restoreMenu)
+                if (!popup.isShowing) {
+                    val menu = restoreWrappedMenu(popup) ?: unwrapMenu(popup.contentView)
+                    menu?.let { m ->
+                        (0 until m.childCount).map(m::getChildAt).forEach { child ->
+                            if (child.tag !in PLUGIN_TAGS) {
+                                child.visibility = View.VISIBLE
+                                child.alpha = 1f
+                            }
+                        }
+                        NativeLyricsAuxiliaryControls.restoreMenu(m)
+                        expandedMenus.remove(m)
+                    }
+                }
             }
         })
         for (method in PopupWindow::class.java.declaredMethods.filter { it.name == "showAsDropDown" }) {
@@ -222,7 +524,7 @@ internal object NativeLyricsSourceMenu {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val anchor = param.args.firstOrNull() as? View ?: return
                     val popup = param.thisObject as? PopupWindow ?: return
-                    val menu = popup.contentView as? LinearLayout ?: return
+                    val menu = unwrapMenu(popup.contentView) ?: return
                     val id = menu.resources.getIdentifier("translations_popup_menu", "id", ModuleConstants.RESOURCE_PACKAGE)
                     val buttonId = anchor.resources.getIdentifier("translations_button", "id", ModuleConstants.RESOURCE_PACKAGE)
                     if (id == 0 || menu.id != id || (!anchors.containsKey(anchor) && (buttonId == 0 || anchor.id != buttonId))) return
@@ -230,39 +532,200 @@ internal object NativeLyricsSourceMenu {
                         registerAnchor(anchor)
                         publishAnchorPage(anchor)
                         anchorPages[anchor]?.get()?.let { NativeLyricsAuxiliaryControls.synchronize(it) }
-                        appendRow(menu, popup, anchor, currentId, openSettings)
-                        anchorPages[anchor]?.get()?.let { page ->
-                            NativeLyricsAuxiliaryControls.extendMenu(page, menu, popup, currentId)
-                        }
-                        moveHostLyricsMenuToBottom(menu)
+                        buildPopupLayout(menu, popup, anchor, anchorPages[anchor]?.get(), currentId, openSettings)
+                        wrapMenuIfOverflowing(popup, menu, anchor, forceWrap = true)
                     }.onFailure { ModernXposedRuntime.log("lyrics source menu extension failed open", it) }
                 }
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val popup = param.thisObject as? PopupWindow ?: return
-                    val menu = popup.contentView as? LinearLayout ?: return
+                    val menu = unwrapMenu(popup.contentView) ?: return
                     val owned = menus[menu]?.get() ?: return
-                    if (!popup.isShowing || menu.findViewWithTag<View>(ROW_TAG) === owned) return
                     val anchor = param.args.firstOrNull() as? View ?: return
-                    // Another embedded menu hook can replace the same tagged row
-                    // after our before-hook, leaving its buttons bound to a different
-                    // source session. Reclaim only that row on this verified popup.
-                    runCatching {
-                        appendRow(menu, popup, anchor, currentId, openSettings)
-                        anchorPages[anchor]?.get()?.let { page ->
-                            NativeLyricsAuxiliaryControls.extendMenu(page, menu, popup, currentId)
+                    if (popup.isShowing && menu.findViewWithTag<View>(ROW_TAG) !== owned) {
+                        // Another embedded menu hook can replace the same tagged row
+                        // after our before-hook, leaving its buttons bound to a different
+                        // source session. Reclaim only that row on this verified popup.
+                        runCatching {
+                            buildPopupLayout(menu, popup, anchor, anchorPages[anchor]?.get(), currentId, openSettings)
+                            resizePopupAfterToggle(popup, menu, anchor)
+                        }.onFailure { ModernXposedRuntime.log("lyrics source menu ownership recovery failed", it) }
+                        return
+                    }
+                    if (expandedMenus[menu] != true) {
+                        val lateHostRows = (0 until menu.childCount)
+                            .map(menu::getChildAt)
+                            .filter { child ->
+                                child is TextView &&
+                                    child.tag != null &&
+                                    child.tag.javaClass == Any::class.java &&
+                                    child.tag !in PLUGIN_TAGS &&
+                                    child.visibility != View.GONE
+                            }
+                        if (lateHostRows.isNotEmpty()) {
+                            runCatching {
+                                moveHostLyricsMenuToBottom(menu)
+                                lateHostRows.forEach { it.visibility = View.GONE }
+                                if (popup.isShowing) {
+                                    resizePopupAfterToggle(popup, menu, anchor)
+                                }
+                            }.onFailure { ModernXposedRuntime.log("lyrics source menu late host row sync failed", it) }
                         }
-                        moveHostLyricsMenuToBottom(menu)
-                    }.onFailure { ModernXposedRuntime.log("lyrics source menu ownership recovery failed", it) }
+                    }
                 }
             })
         }
     }
 
-    private fun appendRow(menu: LinearLayout, popup: PopupWindow, anchor: View, currentId: () -> Long?, openSettings: (Activity) -> Unit) {
-        menu.findViewWithTag<View>(EMPHASIS_TAG)?.let { menu.removeView(it) }
-        menu.findViewWithTag<View>(ROW_TAG)?.let { menu.removeView(it) }
-        menu.findViewWithTag<View>(DIVIDER_TAG)?.let { menu.removeView(it) }
-        // Read Apple's actual main-label size, including its accessibility scaling.
+    private fun unwrapMenu(contentView: View?): LinearLayout? = when {
+        contentView is LinearLayout -> contentView
+        contentView is GlassMenuPopupContainer && contentView.tag == MENU_SCROLL_TAG -> contentView.menu
+        contentView is MaxHeightMenuScrollView && contentView.tag == MENU_SCROLL_TAG ->
+            (0 until contentView.childCount).firstNotNullOfOrNull { contentView.getChildAt(it) as? LinearLayout }
+        else -> null
+    }
+
+    private fun restoreWrappedMenu(popup: PopupWindow): LinearLayout? {
+        val content = popup.contentView
+        if (content is GlassMenuPopupContainer && content.tag == MENU_SCROLL_TAG) {
+            val menu = content.menu
+            content.closeResources()
+            content.scrollView.removeView(menu)
+            menu.background = content.savedBackground
+            menu.elevation = content.savedElevation
+            popup.setBackgroundDrawable(content.savedPopupBackground)
+            popup.animationStyle = content.savedAnimationStyle
+            popup.contentView = menu
+            return menu
+        }
+        val wrapper = content as? MaxHeightMenuScrollView ?: return null
+        if (wrapper.tag != MENU_SCROLL_TAG) return null
+        val menu = (0 until wrapper.childCount).firstNotNullOfOrNull { wrapper.getChildAt(it) as? LinearLayout }
+            ?: return null
+        wrapper.removeView(menu)
+        menu.background = wrapper.savedBackground
+        menu.elevation = wrapper.savedElevation
+        popup.contentView = menu
+        return menu
+    }
+
+    internal fun computeMaxMenuHeightPx(
+        context: Context,
+        anchor: View,
+        preferBelow: Boolean = true,
+        popupTopY: Int? = null,
+    ): Int {
+        val metrics = context.resources.displayMetrics
+        val screenH = metrics.heightPixels
+        val density = metrics.density
+        val visibleFrame = android.graphics.Rect()
+        anchor.rootView?.getWindowVisibleDisplayFrame(visibleFrame)
+        val visibleTop = if (visibleFrame.height() > 0) visibleFrame.top else 0
+        val visibleBottom = if (visibleFrame.height() > 0) visibleFrame.bottom else screenH
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        if (loc[1] <= 0 && anchor.height <= 0) {
+            return (screenH * 0.42f).toInt().coerceAtLeast((180 * density).toInt())
+        }
+        val bottomMargin = (12 * density).toInt()
+        val topMargin = (24 * density).toInt()
+        val minBelowForDownward = (88 * density).toInt()
+        val topStart = popupTopY ?: (loc[1] + anchor.height)
+        val belowSpace = (visibleBottom - topStart - bottomMargin).coerceAtLeast(0)
+        val aboveSpace = (loc[1] - visibleTop - topMargin).coerceAtLeast(0)
+        if (preferBelow && belowSpace >= minBelowForDownward) {
+            return belowSpace
+        }
+        return minOf((screenH * 0.48f).toInt(), maxOf(aboveSpace, belowSpace)).coerceAtLeast((88 * density).toInt())
+    }
+
+    private fun wrapMenuIfOverflowing(
+        popup: PopupWindow,
+        menu: LinearLayout,
+        anchor: View,
+        forceWrap: Boolean = false,
+    ) {
+        val context = menu.context
+        val maxHeight = computeMaxMenuHeightPx(context, anchor, preferBelow = true)
+        val maxWidth = (context.resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(1)
+        val existingContainer = popup.contentView as? GlassMenuPopupContainer
+        if (existingContainer != null && existingContainer.tag == MENU_SCROLL_TAG && existingContainer.menu === menu) {
+            existingContainer.scrollView.maxHeightPx = maxHeight
+            menu.measure(
+                View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            existingContainer.scrollView.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
+            popup.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            return
+        }
+        val existingWrapper = menu.parent as? MaxHeightMenuScrollView
+        if (existingWrapper != null && existingWrapper.tag == MENU_SCROLL_TAG) {
+            existingWrapper.maxHeightPx = maxHeight
+            menu.measure(
+                View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            existingWrapper.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
+            popup.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            return
+        }
+        if (popup.isShowing) return
+        menu.measure(
+            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        if (!forceWrap && menu.measuredHeight <= maxHeight) return
+        val container = GlassMenuPopupContainer(context, menu, maxHeight, anchor).apply {
+            tag = MENU_SCROLL_TAG
+            savedBackground = menu.background
+            savedElevation = menu.elevation
+            savedPopupBackground = popup.background
+            savedAnimationStyle = popup.animationStyle
+            scrollView.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
+        }
+        menu.background = null
+        menu.elevation = 0f
+        (menu.parent as? ViewGroup)?.removeView(menu)
+        container.scrollView.addView(
+            menu,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        popup.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        popup.animationStyle = 0
+        popup.contentView = container
+        popup.height = ViewGroup.LayoutParams.WRAP_CONTENT
+    }
+
+    private fun glassRowRipple(density: Float): RippleDrawable = RippleDrawable(
+        ColorStateList.valueOf(0x22FFFFFF),
+        null,
+        GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = 12f * density
+        },
+    )
+
+    private fun buildPopupLayout(
+        menu: LinearLayout,
+        popup: PopupWindow,
+        anchor: View,
+        page: Any?,
+        currentId: () -> Long?,
+        openSettings: (Activity) -> Unit,
+    ) {
+        PLUGIN_TAGS.forEach { tag ->
+            menu.findViewWithTag<View>(tag)?.let { menu.removeView(it) }
+        }
+        (0 until menu.childCount).map(menu::getChildAt).forEach { child ->
+            child.visibility = View.VISIBLE
+            child.alpha = 1f
+        }
+        NativeLyricsAuxiliaryControls.restoreMenu(menu)
+        if (page != null) {
+            NativeLyricsAuxiliaryControls.extendMenu(page, menu, popup, currentId)
+        }
+
+        // Read Apple's actual main-label size before detaching native rows for reordering.
         fun labels(view: View): List<TextView> = when (view) {
             is TextView -> listOf(view)
             is ViewGroup -> (0 until view.childCount).flatMap { labels(view.getChildAt(it)) }
@@ -270,6 +733,7 @@ internal object NativeLyricsSourceMenu {
         }
         val labelSizePx = labels(menu).filter { it.visibility != View.GONE }.maxOfOrNull { it.textSize }
         val context = menu.context
+        val density = context.resources.displayMetrics.density
         val app = context.applicationContext
         val songId = currentId() ?: 0L
         val popupRef = WeakReference(popup)
@@ -289,35 +753,46 @@ internal object NativeLyricsSourceMenu {
             toast(if (started) "正在匹配 · $source" else "请重新打开歌词页后生效")
             popupRef.get()?.dismiss()
         }
+
+        val existingChildren = (0 until menu.childCount).map(menu::getChildAt)
+        val hostMenuRows = existingChildren.filter { child ->
+            child is TextView && child.tag != null && child.tag.javaClass == Any::class.java
+        }
+        val auxiliaryRows = existingChildren.filterNot { it in hostMenuRows }
+        menu.removeAllViews()
+
         val replacementOn = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lyricsReplacementEnabled(app)
         val caption = when {
             !replacementOn -> "插件歌词源已关闭"
             songId > 0 -> LyricsSourceMenuPolicy.caption(applied()).substringBefore('／')
             else -> "暂无歌曲"
         }
-        val detail = if (!replacementOn) "使用原生歌词 · 长按打开设置可重新开启"
+        val detail = if (!replacementOn) "使用原生歌词 · 单击右侧插件设置开启"
         else CurrentLyricsSourceStatus.description(app, songId).substringAfter("$caption · ", "")
-        val row = NativeLyricsMenuRowLayout(context, caption, detail, labelSizePx = labelSizePx).apply {
+        val sourceRow = NativeLyricsMenuRowLayout(
+            context, caption, detail, labelSizePx = labelSizePx, intrinsicWidth = true, drawTopDivider = false,
+        ).apply {
             tag = ROW_TAG
+            minimumWidth = (188 * density).toInt()
             isClickable = true
             isFocusable = true
-            contentDescription = if (!replacementOn) "插件歌词源修改已关闭。使用原生歌词，长按打开详细歌词设置可重新开启"
+            contentDescription = if (!replacementOn) "插件歌词源修改已关闭。使用原生歌词，右侧可打开插件设置"
             else "歌词源：${LyricsSourceMenuPolicy.caption(applied())}。$detail。单击切换来源，双击寻找当前源的其他匹配，长按打开详细歌词设置"
         }
-        menus[menu] = WeakReference(row)
-        row.setOnClickListener {
+        menus[menu] = WeakReference(sourceRow)
+        sourceRow.setOnClickListener {
             if (!valid()) return@setOnClickListener
             if (!com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lyricsReplacementEnabled(app)) {
-                toast("已关闭插件歌词源修改，长按可前往开启")
+                toast("已关闭插件歌词源修改，请打开插件设置开启")
                 return@setOnClickListener
             }
             val next = CurrentLyricsSourceStatus.beginSourceCycle(app, songId) ?: return@setOnClickListener
             refresh(next)
         }
         var longPressPoint: android.graphics.PointF? = null
-        row.setOnLongClickListener {
+        sourceRow.setOnLongClickListener {
             if (!valid()) return@setOnLongClickListener true
-            com.tcrrry.lyrics.engine.ui.SettingsDialogMotion.from(row, longPressPoint, returnTo = anchorRef.get() ?: row) {
+            com.tcrrry.lyrics.engine.ui.SettingsDialogMotion.from(sourceRow, longPressPoint, returnTo = anchorRef.get() ?: sourceRow) {
                 popupRef.get()?.dismiss()
                 findActivity(context)?.let(openSettings) ?: toast("暂时无法打开歌词设置")
             }
@@ -327,14 +802,13 @@ internal object NativeLyricsSourceMenu {
             override fun onDown(e: MotionEvent): Boolean = true
             override fun onSingleTapUp(e: MotionEvent): Boolean = true
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                // Confirmation arrives only when Android has ruled out a double tap.
-                if (row.isAttachedToWindow && popupRef.get()?.isShowing == true) row.performClick()
+                if (sourceRow.isAttachedToWindow && popupRef.get()?.isShowing == true) sourceRow.performClick()
                 return true
             }
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                if (!row.isAttachedToWindow || popupRef.get()?.isShowing != true || !valid()) return true
+                if (!sourceRow.isAttachedToWindow || popupRef.get()?.isShowing != true || !valid()) return true
                 if (!com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lyricsReplacementEnabled(app)) {
-                    toast("已关闭插件歌词源修改，长按可前往开启")
+                    toast("已关闭插件歌词源修改，请打开插件设置开启")
                     return true
                 }
                 if (CurrentLyricsSourceStatus.excludeCurrentRecord(app, songId)) {
@@ -345,19 +819,301 @@ internal object NativeLyricsSourceMenu {
             }
             override fun onLongPress(e: MotionEvent) {
                 longPressPoint = android.graphics.PointF(e.rawX, e.rawY)
-                try { row.performLongClick() } finally { longPressPoint = null }
+                try { sourceRow.performLongClick() } finally { longPressPoint = null }
             }
         })
-        row.setOnTouchListener { _, event -> detector.onTouchEvent(event); true }
-        menu.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        menu.addView(NativeLyricsMenuRowLayout(context, "突出：歌词", autoSizeLabel = false, labelSizePx = labelSizePx).apply {
+        val inRoom = com.tcrrry.lyrics.listentogether.ListenTogetherManager.isInRoom()
+        run {
+            val compactH = ((if (inRoom) 38 else 42) * density).toInt()
+            val padH = (16 * density).toInt()
+            val padV = ((if (inRoom) 5 else 6) * density).toInt()
+            sourceRow.minimumHeight = compactH
+            sourceRow.setPadding(padH, padV, padH, padV)
+        }
+        sourceRow.setOnTouchListener { _, event -> detector.onTouchEvent(event); true }
+        sourceRow.background = glassRowRipple(density)
+        menu.addView(sourceRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        appendListenChatRow(menu, context, popupRef, anchorRef, labelSizePx, ::toast)
+
+        val emphasisRow = NativeLyricsMenuRowLayout(context, "突出：歌词", autoSizeLabel = false, labelSizePx = labelSizePx, intrinsicWidth = true).apply {
             tag = EMPHASIS_TAG
+            minimumWidth = (188 * density).toInt()
+            val padH = (16 * density).toInt()
+            val padV = (6 * density).toInt()
+            minimumHeight = (38 * density).toInt()
+            setPadding(padH, padV, padH, padV)
+            background = glassRowRipple(density)
             NativeLyricsEmphasisControl.bind(this, app, songId, ::valid) { primary ->
                 toast(if (primary) "突出发音" else "突出歌词")
                 popupRef.get()?.dismiss()
             }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        moveHostLyricsMenuToBottom(menu)
+        }
+        val expandableRows = auxiliaryRows + listOf(emphasisRow) + hostMenuRows
+        expandableRows.forEach { child ->
+            child.visibility = View.GONE
+        }
+        expandedMenus[menu] = false
+
+        val splitRow = buildSplitActionsRow(
+            context = context,
+            labelSizePx = labelSizePx,
+            popupRef = popupRef,
+            anchorRef = anchorRef,
+            menu = menu,
+            openSettings = openSettings,
+            toast = ::toast,
+        )
+        menu.addView(splitRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        expandableRows.forEach { child ->
+            menu.addView(child, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun buildSplitActionsRow(
+        context: Context,
+        labelSizePx: Float?,
+        popupRef: WeakReference<PopupWindow>,
+        anchorRef: WeakReference<View>,
+        menu: LinearLayout,
+        openSettings: (Activity) -> Unit,
+        toast: (String) -> Unit,
+    ): LinearLayout {
+        val density = context.resources.displayMetrics.density
+        val separatorPaint = Paint().apply {
+            color = 0x33FFFFFF
+            strokeWidth = maxOf(1f, density)
+        }
+        fun makeHalfLabel(textValue: String): TextView = TextView(context).apply {
+            text = textValue
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            textSize = 14f
+            labelSizePx?.let { setTextSize(TypedValue.COMPLEX_UNIT_PX, it) }
+            setPadding((10 * density).toInt(), (7 * density).toInt(), (10 * density).toInt(), (7 * density).toInt())
+            minimumHeight = (40 * density).toInt()
+            background = glassRowRipple(density)
+            isClickable = true
+            isFocusable = true
+        }
+        val moreHalf = makeHalfLabel("更多")
+        val settingsHalf = makeHalfLabel("插件设置")
+        var expanded = false
+
+        fun currentExpandableRows(): List<View> = (0 until menu.childCount)
+            .map(menu::getChildAt)
+            .filter { child ->
+                child.tag != ROW_TAG &&
+                    child.tag != SPLIT_ACTIONS_TAG &&
+                    child.tag != CHAT_TAG &&
+                    child.tag != CHAT_DIVIDER_TAG
+            }
+
+        moreHalf.setOnClickListener {
+            expanded = !expanded
+            expandedMenus[menu] = expanded
+            moreHalf.text = if (expanded) "收起" else "更多"
+            currentExpandableRows().forEach { row ->
+                if (expanded) {
+                    row.visibility = View.VISIBLE
+                    row.alpha = 0f
+                    row.animate().alpha(1f).setDuration(150L).start()
+                } else {
+                    row.animate().cancel()
+                    row.alpha = 1f
+                    row.visibility = View.GONE
+                }
+            }
+            val popup = popupRef.get()
+            val anchor = anchorRef.get()
+            if (popup != null && anchor != null) {
+                resizePopupAfterToggle(popup, menu, anchor, expanded = expanded)
+            }
+        }
+        settingsHalf.setOnClickListener {
+            val anchor = anchorRef.get() ?: settingsHalf
+            SettingsDialogMotion.from(settingsHalf, touch = null, returnTo = anchor) {
+                popupRef.get()?.dismiss()
+                findActivity(context)?.let(openSettings) ?: toast("暂时无法打开歌词设置")
+            }
+        }
+
+        return object : LinearLayout(context) {
+            override fun dispatchDraw(canvas: Canvas) {
+                super.dispatchDraw(canvas)
+                val stroke = separatorPaint.strokeWidth
+                canvas.drawLine(0f, stroke / 2f, width.toFloat(), stroke / 2f, separatorPaint)
+                val centerX = width / 2f
+                canvas.drawLine(centerX, (8 * density), centerX, height - (8 * density), separatorPaint)
+            }
+        }.apply {
+            tag = SPLIT_ACTIONS_TAG
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
+            setWillNotDraw(false)
+            minimumWidth = (188 * density).toInt()
+            addView(moreHalf, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(settingsHalf, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+    }
+
+    private fun resizePopupAfterToggle(
+        popup: PopupWindow,
+        menu: LinearLayout,
+        anchor: View,
+        expanded: Boolean = false,
+    ) {
+        val context = menu.context
+        val density = context.resources.displayMetrics.density
+        val maxWidth = (context.resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(1)
+        val contentBefore = popup.contentView
+        val oldLoc = IntArray(2)
+        val anchorLoc = IntArray(2)
+        val wasShowing = popup.isShowing && contentBefore != null
+        val oldHeight = contentBefore?.height ?: 0
+        if (wasShowing) {
+            contentBefore.getLocationOnScreen(oldLoc)
+            anchor.getLocationOnScreen(anchorLoc)
+        }
+        val anchoredBelow = !wasShowing || oldLoc[1] >= anchorLoc[1]
+        val minTop = (24 * density).toInt()
+        val bottomMargin = (12 * density).toInt()
+        val maxHeight = if (anchoredBelow && wasShowing) {
+            val visibleFrame = android.graphics.Rect()
+            anchor.rootView?.getWindowVisibleDisplayFrame(visibleFrame)
+            val visibleBottom = if (visibleFrame.height() > 0) {
+                visibleFrame.bottom
+            } else {
+                context.resources.displayMetrics.heightPixels
+            }
+            (visibleBottom - oldLoc[1] - bottomMargin).coerceAtLeast((84 * density).toInt())
+        } else if (anchoredBelow) {
+            computeMaxMenuHeightPx(context = context, anchor = anchor, preferBelow = true)
+        } else {
+            (oldLoc[1] + oldHeight - minTop).coerceAtLeast((120 * density).toInt())
+        }
+        menu.measure(
+            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val targetHeight = minOf(menu.measuredHeight, maxHeight).coerceAtLeast(1)
+        val container = popup.contentView as? GlassMenuPopupContainer
+        val scroll = container?.scrollView ?: menu.parent as? MaxHeightMenuScrollView
+        if (scroll != null && (container?.tag == MENU_SCROLL_TAG || scroll.tag == MENU_SCROLL_TAG)) {
+            scroll.maxHeightPx = maxHeight
+            scroll.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
+            if (!expanded) scroll.scrollTo(0, 0)
+            scroll.requestLayout()
+            popup.height = ViewGroup.LayoutParams.WRAP_CONTENT
+        } else {
+            wrapMenuIfOverflowing(popup, menu, anchor)
+        }
+        if (!popup.isShowing) return
+        if (wasShowing && anchoredBelow) {
+            container?.heightAnimator?.cancel()
+            if (container != null && oldHeight > 0 && oldHeight != targetHeight && ValueAnimator.areAnimatorsEnabled()) {
+                container.heightAnimator = ValueAnimator.ofInt(oldHeight, targetHeight).apply {
+                    duration = 210L
+                    interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+                    addUpdateListener { anim ->
+                        if (popup.isShowing) {
+                            popup.update(oldLoc[0], oldLoc[1], -1, anim.animatedValue as Int)
+                            container.refreshBackdropPosition()
+                        }
+                    }
+                    start()
+                }
+            } else {
+                popup.update(oldLoc[0], oldLoc[1], -1, targetHeight)
+                container?.refreshBackdropPosition()
+            }
+        } else if (wasShowing && oldHeight > 0) {
+            val newY = (oldLoc[1] + oldHeight - targetHeight).coerceAtLeast(minTop)
+            popup.update(oldLoc[0], newY, -1, targetHeight)
+            container?.refreshBackdropPosition()
+        } else {
+            popup.update(-1, targetHeight)
+            container?.refreshBackdropPosition()
+        }
+    }
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun appendListenChatRow(
+        menu: LinearLayout,
+        context: Context,
+        popupRef: WeakReference<PopupWindow>,
+        anchorRef: WeakReference<View>,
+        labelSizePx: Float?,
+        toast: (String) -> Unit,
+    ) {
+        val listenManager = com.tcrrry.lyrics.listentogether.ListenTogetherManager
+        if (!com.tcrrry.lyrics.plugin.PluginLifetime.alive || !listenManager.isInRoom()) return
+        val unread = listenManager.unreadChatCount()
+        val paneOpen = com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane.isOpen()
+        val caption = if (unread > 0) "聊天 · $unread" else "聊天"
+        val detail = if (paneOpen) "单击发消息 · 长按切回歌词" else "单击回复 · 长按切换歌词区聊天"
+        val chatRow = NativeLyricsMenuRowLayout(context, caption, detail, labelSizePx = labelSizePx).apply {
+            tag = CHAT_TAG
+            isClickable = true
+            isFocusable = true
+            val density = context.resources.displayMetrics.density
+            val padH = (16 * density).toInt()
+            val padV = (5 * density).toInt()
+            minimumHeight = (38 * density).toInt()
+            setPadding(padH, padV, padH, padV)
+            background = glassRowRipple(density)
+            contentDescription = "一起听聊天。$detail。单击快速发送消息，长按切换歌词区聊天记录"
+        }
+        var chatLongPressPoint: android.graphics.PointF? = null
+        chatRow.setOnClickListener {
+            popupRef.get()?.dismiss()
+            val activity = findActivity(context)
+            if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                com.tcrrry.lyrics.engine.ui.TcrrryLyricsSettingsUi.showListenTogetherDirectKeyboardInput(activity)
+            } else {
+                toast("暂时无法打开聊天输入")
+            }
+        }
+        chatRow.setOnLongClickListener {
+            val activity = findActivity(context)
+            if (activity != null && !activity.isFinishing && !activity.isDestroyed &&
+                com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane.toggleInLyricsArea(activity)
+            ) {
+                popupRef.get()?.dismiss()
+                return@setOnLongClickListener true
+            }
+            com.tcrrry.lyrics.engine.ui.SettingsDialogMotion.from(
+                chatRow,
+                chatLongPressPoint,
+                returnTo = anchorRef.get() ?: chatRow,
+            ) {
+                popupRef.get()?.dismiss()
+                if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                    com.tcrrry.lyrics.engine.ui.TcrrryLyricsSettingsUi.showListenTogetherChatDialog(activity)
+                } else {
+                    toast("暂时无法打开聊天记录")
+                }
+            }
+            true
+        }
+        val chatDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (chatRow.isAttachedToWindow && popupRef.get()?.isShowing == true) {
+                    chatRow.performClick()
+                }
+                return true
+            }
+            override fun onLongPress(e: MotionEvent) {
+                chatLongPressPoint = android.graphics.PointF(e.rawX, e.rawY)
+                try { chatRow.performLongClick() } finally { chatLongPressPoint = null }
+            }
+        })
+        chatRow.setOnTouchListener { _, event -> chatDetector.onTouchEvent(event); true }
+        menu.addView(chatRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     }
 
     /** Keep AM++'s built-in lyrics menu entry at the bottom so plugin rows stay grouped under native toggles. */
@@ -368,7 +1124,7 @@ internal object NativeLyricsSourceMenu {
                 child is TextView &&
                     child.tag != null &&
                     child.tag.javaClass == Any::class.java &&
-                    child.tag !in setOf(ROW_TAG, EMPHASIS_TAG, DIVIDER_TAG)
+                    child.tag !in PLUGIN_TAGS
             }
         for (hostRow in hostRows) {
             if (menu.indexOfChild(hostRow) != menu.childCount - 1) {

@@ -92,7 +92,12 @@ internal class LyricsMoreShareIntegration(private val build: TargetBuild, privat
     }
 
     private fun selectedLyrics(fragment: Any): List<String> = runCatching {
-        val vm = fragment.javaClass.getMethod("h1").invoke(fragment) ?: return emptyList()
+        val vmMethod = fragment.javaClass.methods.firstOrNull {
+            it.parameterCount == 0 && it.returnType.name.endsWith("ShareLyricsLineStateViewModel")
+        } ?: listOf("g1", "h1").firstNotNullOfOrNull { name ->
+            runCatching { fragment.javaClass.getMethod(name) }.getOrNull()
+        } ?: return emptyList()
+        val vm = vmMethod.invoke(fragment) ?: return emptyList()
         val set = vm.javaClass.getMethod("getSelectedLyricLines").invoke(vm) as? SortedSet<*> ?: return emptyList()
         set.mapNotNull { item ->
             if (item == null) return@mapNotNull null

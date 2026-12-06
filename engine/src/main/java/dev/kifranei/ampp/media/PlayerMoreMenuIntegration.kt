@@ -1,5 +1,6 @@
 package dev.kifranei.ampp.media
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
@@ -46,6 +47,8 @@ internal class PlayerMoreMenuIntegration(
         val sourceItemField = runCatching { PluginProfiles.field("more-source-item") }.getOrNull()
         val sourceClass = runCatching { PluginProfiles.field("more-source-commands").declaringClass }.getOrNull()
         val playlistItemClass = runCatching { PluginProfiles.type("com.apple.android.music.model.PlaylistCollectionItem") }.getOrNull()
+        val playbackItemClass = runCatching { PluginProfiles.type("com.apple.android.music.model.BasePlaybackItem") }.getOrNull()
+        val albumItemClass = runCatching { PluginProfiles.type("com.apple.android.music.model.AlbumCollectionItem") }.getOrNull()
         val delegatingClass = runCatching { PluginProfiles.type("com.apple.android.music.model.extensions.DelegatingCollectionItemView") }.getOrNull()
         val delegatingItemField = runCatching { delegatingClass?.getDeclaredField("item")?.apply { isAccessible = true } }.getOrNull()
         val scope = PluginScope()
@@ -53,13 +56,14 @@ internal class PlayerMoreMenuIntegration(
         val pendingActionSheets = IdentityHashMap<Dialog, Any>()
         val surfaces = IdentityHashMap<Dialog, Surface>()
         val bypass = ThreadLocal<Dialog?>()
+        val dismissBypass = ThreadLocal<Dialog?>()
         fun nativeShow(dialog: Dialog) {
             bypass.set(dialog)
             try { dialog.show() } finally { bypass.remove() }
         }
-        fun isNonFolderPlaylist(owner: Any): Boolean {
+        fun isSupportedActionSheetItem(owner: Any): Boolean {
             if (adapterField == null || adapterSourceField == null || sourceItemField == null ||
-                sourceClass == null || playlistItemClass == null
+                sourceClass == null
             ) return false
             return runCatching {
                 val adapter = adapterField.get(owner) ?: return@runCatching false
@@ -71,9 +75,15 @@ internal class PlayerMoreMenuIntegration(
                         target = delegatingItemField.get(target) ?: return@runCatching false
                     }
                 }
-                if (!playlistItemClass.isInstance(target)) return@runCatching false
-                val isFolder = runCatching { target.javaClass.getMethod("isFolder").invoke(target) as? Boolean }.getOrNull()
-                isFolder != true
+                when {
+                    playlistItemClass?.isInstance(target) == true -> {
+                        val isFolder = runCatching { target.javaClass.getMethod("isFolder").invoke(target) as? Boolean }.getOrNull()
+                        isFolder != true
+                    }
+                    playbackItemClass?.isInstance(target) == true -> true
+                    albumItemClass?.isInstance(target) == true -> true
+                    else -> false
+                }
             }.getOrDefault(false)
         }
         try {
@@ -97,7 +107,7 @@ internal class PlayerMoreMenuIntegration(
                     var entryMatch = owners.entries.firstOrNull { it.value.dialog === dialog }
                     if (entryMatch == null) {
                         val pendingOwner = pendingActionSheets.remove(dialog) ?: return
-                        if (!isNonFolderPlaylist(pendingOwner)) return
+                        if (!isSupportedActionSheetItem(pendingOwner)) return
                         owners[pendingOwner] = OwnerEntry(dialog, isPlaylist = true)
                         entryMatch = owners.entries.firstOrNull { it.value.dialog === dialog } ?: return
                     }
@@ -142,9 +152,25 @@ internal class PlayerMoreMenuIntegration(
                     }
                 }
             }, scope))
-            check(MediaRuntime.observeMethod(Dialog::class.java.getDeclaredMethod("dismiss"), object : PluginMethodHook() {
+            check(MediaRuntime.hookMethod(Dialog::class.java.getDeclaredMethod("dismiss"), object : PluginMethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val dialog = param.thisObject as? Dialog ?: return
+                    if (dismissBypass.get() === dialog) return
+                    val surface = surfaces[dialog] ?: return
+                    if (!surface.canAnimateDismiss()) return
+                    param.result = null
+                    surface.animateDismiss {
+                        dismissBypass.set(dialog)
+                        try {
+                            if (dialog.isShowing) dialog.dismiss()
+                        } finally {
+                            dismissBypass.remove()
+                        }
+                    }
+                }
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    val dialog = param.thisObject as? Dialog
+                    val dialog = param.thisObject as? Dialog ?: return
+                    if (surfaces[dialog]?.isDismissing == true && dialog.isShowing) return
                     surfaces.remove(dialog)?.close()
                     pendingActionSheets.remove(dialog)
                 }
@@ -159,7 +185,7 @@ internal class PlayerMoreMenuIntegration(
             }, scope))
             scope.onClose {
                 surfaces.values.toList().forEach(Surface::close)
-                surfaces.clear(); owners.clear(); pendingActionSheets.clear(); bypass.remove()
+                surfaces.clear(); owners.clear(); pendingActionSheets.clear(); bypass.remove(); dismissBypass.remove()
             }
             scope.activate()
             return TargetCapabilityInstall.Active("Player & playlist commands in floating iOS glass menu installed")
@@ -186,7 +212,9 @@ internal class PlayerMoreMenuIntegration(
         private val dark = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
         private val native = NativePlayerMoreMenu(activity, owner, list, isPlaylist, downloadsProvider) { dialog.dismiss() }
         private val headerInfo = if (isPlaylist) native.playlistHeader() else null
+        private val scrim = ColorDrawable(Color.BLACK).apply { alpha = 0 }
         private val root = FrameLayout(activity).apply {
+            background = scrim
             setOnClickListener { dialog.cancel() }
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
@@ -202,6 +230,12 @@ internal class PlayerMoreMenuIntegration(
             }
             clipToOutline = true
         }
+        private val motion = GlassPopupMotion.Controller(
+            GlassPopupMotion.Style.TOP_RIGHT_MENU,
+            card,
+            scrim,
+            scrimMaxAlpha = 31,
+        )
         private val hidden = FrameLayout(activity).apply { visibility = View.INVISIBLE }
         private val glass = PluginGlassHostView(MediaRuntime.glassContext(activity), bleedDp = 0).apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -209,7 +243,7 @@ internal class PlayerMoreMenuIntegration(
         }
         private val backdrop = DialogWindowBackdrop(activity, glass, live = true)
         private val menu = IosPlayerMoreMenuView(activity, dark, isPlaylist) { entry, view ->
-            if (!closed && entry.enabled) runCatching { entry.perform(view) }
+            if (!closed && !motion.isDismissing && entry.enabled) runCatching { entry.perform(view) }
                 .onFailure { MediaRuntime.log("player_more_glass: native command failed", it) }
         }
         private var tree: ViewTreeObserver? = null
@@ -240,6 +274,7 @@ internal class PlayerMoreMenuIntegration(
             // Use the main Handler: View.post can remain queued on a detached view.
             defer = { action -> main.post { action() } },
             stop = {
+                motion.cancel()
                 root.removeCallbacks(update)
                 root.removeOnAttachStateChangeListener(attached)
                 tree?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw); tree = null
@@ -252,6 +287,15 @@ internal class PlayerMoreMenuIntegration(
                 window.attributes = attributes
             },
         )
+        val isDismissing: Boolean get() = motion.isDismissing
+        fun canAnimateDismiss(): Boolean =
+            mounted && !closed && card.isAttachedToWindow && !activity.isFinishing &&
+                !activity.isDestroyed && ValueAnimator.areAnimatorsEnabled()
+        fun animateDismiss(onComplete: () -> Unit) {
+            root.isClickable = false
+            card.isClickable = false
+            motion.conceal(onComplete)
+        }
         init {
             if (!isPlaylist) native.prepareNavigation(hidden)
             menu.update(native.entries(), headerInfo?.first, headerInfo?.second)
@@ -264,18 +308,20 @@ internal class PlayerMoreMenuIntegration(
         fun capture(ready: (Boolean) -> Unit) = backdrop.capture(ready)
         fun mount() {
             check(!closed)
+            motion.prepareHidden()
             root.addOnAttachStateChangeListener(attached)
             content.addView(root, ViewGroup.LayoutParams(-1, -1))
             mounted = true
             container.visibility = View.INVISIBLE
             window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             window.setWindowAnimations(0)
-            window.setDimAmount(.12f)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window.setDimAmount(0f)
             window.setLayout(-1, -1)
             window.setGravity(android.view.Gravity.FILL)
         }
         private fun layout() {
-            if (closed || !mounted || root.width <= 0 || root.height <= 0) return
+            if (closed || !mounted || motion.isDismissing || root.width <= 0 || root.height <= 0) return
             root.getLocationOnScreen(position)
             val decor = root.rootView
             decor.getLocationOnScreen(windowPosition)
@@ -313,6 +359,7 @@ internal class PlayerMoreMenuIntegration(
                 MediaRuntime.log("player_more_glass: fixed bounds=$target viewport=${root.width}x${root.height} density=${root.resources.displayMetrics.density} safe=$safe")
             }
             backdrop.refreshPosition()
+            motion.revealIfNeeded(target.width, target.height)
         }
         override fun close() = cleanup.close()
     }

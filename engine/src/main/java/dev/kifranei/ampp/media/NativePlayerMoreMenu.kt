@@ -54,6 +54,7 @@ internal class NativePlayerMoreMenu(
         val target = unwrapTarget(raw)
         val name = callNoArgString(target, "getTitle")?.takeIf { it.isNotBlank() } ?: return null
         val sub = callNoArgString(target, "getCuratorName")?.takeIf { it.isNotBlank() }
+            ?: callNoArgString(target, "getArtistName")?.takeIf { it.isNotBlank() }
             ?: callNoArgString(target, "getSubTitle")?.takeIf { it.isNotBlank() }
         return name to sub
     }

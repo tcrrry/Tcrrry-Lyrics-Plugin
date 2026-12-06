@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -25,11 +26,12 @@ import com.kyant.backdrop.Backdrop
 internal interface SettingsPanelBackdrop : Backdrop, AutoCloseable {
     val washColor: Int
     val hasSnapshot: Boolean
+    val glassBackdrop: Backdrop get() = this
     fun capture(ready: (Boolean) -> Unit)
     fun drawNative(canvas: Canvas, view: View, paint: Paint, destination: RectF): Boolean
 }
 
-/** A single pre-blurred texture serves the native plate and the small host selection controls. */
+/** Smoothly blurred frosted snapshot shared across the panel background and Liquid Glass controls. */
 internal class SettingsGlassBackdrop(private val activity: Activity,
     private val consumer: View) : SettingsPanelBackdrop {
     private val source = activity.window.decorView
@@ -86,7 +88,10 @@ internal class SettingsGlassBackdrop(private val activity: Activity,
                         val resultWash = wash
                         main.post {
                             worker = null
-                            if (closed) { resultBitmap?.recycle(); return@post }
+                            if (closed) {
+                                resultBitmap?.recycle()
+                                return@post
+                            }
                             snapshot = resultBitmap
                             image = resultBitmap?.asImageBitmap()
                             washColor = resultWash
@@ -118,17 +123,27 @@ internal class SettingsGlassBackdrop(private val activity: Activity,
 
     override fun DrawScope.drawBackdrop(density: Density, coordinates: LayoutCoordinates?,
         layerBlock: (GraphicsLayerScope.() -> Unit)?) {
-        val captured = image ?: return
         if (closed || coordinates == null || !coordinates.isAttached) return
-        source.getLocationOnScreen(sourcePosition)
         SettingsDialogMotion.layoutPositionOnScreen(consumer, targetPosition)
         val local = coordinates.localToRoot(Offset.Zero)
-        val x = (targetPosition[0] - sourcePosition[0]).toFloat() + local.x
-        val y = (targetPosition[1] - sourcePosition[1]).toFloat() + local.y
-        withTransform({
-            translate(-x, -y)
-            scale(width.toFloat() / captured.width, height.toFloat() / captured.height, Offset.Zero)
-        }) { drawImage(captured) }
+        drawAtScreenOrigin(targetPosition[0].toFloat() + local.x, targetPosition[1].toFloat() + local.y)
+    }
+
+    internal fun DrawScope.drawAtScreenOrigin(screenX: Float, screenY: Float) {
+        if (closed) return
+        val captured = image
+        if (captured != null) {
+            source.getLocationOnScreen(sourcePosition)
+            val x = screenX - sourcePosition[0].toFloat()
+            val y = screenY - sourcePosition[1].toFloat()
+            withTransform({
+                translate(-x, -y)
+                scale(width.toFloat() / captured.width, height.toFloat() / captured.height, Offset.Zero)
+            }) { drawImage(captured) }
+            drawRect(ComposeColor(washColor))
+        } else {
+            drawRect(ComposeColor(SettingsUiTheme.colors(activity).surface))
+        }
     }
 
     override fun close() {

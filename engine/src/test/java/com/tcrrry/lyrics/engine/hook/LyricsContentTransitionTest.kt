@@ -44,4 +44,39 @@ class LyricsContentTransitionTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(800))
         assertEquals(1f,view.alpha,.001f)
     }
+
+    @Test fun revealFromBlankAndFromOutgoingViewRestoreAlphaWithoutMoving() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+        val parent = android.widget.FrameLayout(activity)
+        val outgoing = View(activity)
+        val incoming = View(activity).apply { translationY = 5f }
+        parent.addView(outgoing, android.widget.FrameLayout.LayoutParams(500, 1000))
+        parent.addView(incoming, android.widget.FrameLayout.LayoutParams(500, 1000))
+        activity.setContentView(parent)
+        parent.layout(0, 0, 500, 1000)
+        outgoing.layout(0, 0, 500, 1000)
+        incoming.layout(0, 0, 500, 1000)
+
+        val transition = LyricsContentTransition()
+        // Reveal without outgoing (lyrics load over blank area)
+        transition.reveal(incoming, outgoing = null) { true }
+        assertEquals(0f, incoming.alpha, .001f)
+        incoming.viewTreeObserver.dispatchOnPreDraw()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        assertEquals(1f, incoming.alpha, .001f)
+        assertEquals(5f, incoming.translationY, .001f)
+        assertEquals(0, transition.activeTransitionCount())
+
+        // Reveal crossfading from outgoing view + cancel safety
+        transition.reveal(incoming, outgoing = outgoing) { true }
+        assertEquals(0f, incoming.alpha, .001f)
+        transition.cancel(incoming)
+        assertEquals(1f, incoming.alpha, .001f)
+
+        // DissolveOut snapshot cleanup
+        transition.dissolveOut(incoming)
+        assertEquals(1, transition.activeDissolveCount())
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        assertEquals(0, transition.activeDissolveCount())
+    }
 }

@@ -28,12 +28,23 @@ import com.tcrrry.lyrics.sources.SecretStorage
 import com.tcrrry.lyrics.sources.SupplementTranslation
 import com.tcrrry.lyrics.sources.TranslationApiProfiles
 import android.text.InputType
+import android.view.KeyEvent
+import android.view.inputmethod.EditorInfo
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 /** Independent lyrics controls with the shared host-aware day/night palette. */
 internal object TcrrryLyricsSettingsUi {
     private const val GUIDE_PREFS = "lyrics_operation_guide"
     private var activeGuide: android.app.AlertDialog? = null
+
+    private fun supportsLyricKtControls(): Boolean =
+        com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1626L, 1629L)
+
+    private fun supportsSettingsGlass(): Boolean =
+        Build.VERSION.SDK_INT >= 33 &&
+            com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1609L, 1613L, 1614L, 1622L, 1626L, 1629L)
 
     fun render(activity: Activity, parent: LinearLayout, song: CurrentSongDetails?, refreshPage: () -> Unit,
         settings: ModuleSettings, onSettingsChanged: (ModuleSettings) -> Unit,
@@ -158,12 +169,13 @@ internal object TcrrryLyricsSettingsUi {
                     CurrentLyricsSourceStatus.refreshSilently(id)
                 }
             }.apply { isEnabled = slider.isEnabled; alpha = if (isEnabled) 1f else .45f }, fullMargin(activity, 8))
+            body.addView(checkLyricsSourcesAction(activity), fullMargin(activity, 14))
             body.addView(reloadAuxiliariesAction(activity, id, changed).apply {
                 if (!controlsActive) {
                     isEnabled = false
                     alpha = .45f
                 }
-            }, fullMargin(activity, 14))
+            }, fullMargin(activity, 10))
             val masterFill = when {
                 replacementEnabled && colors.dark -> 0x34E8345C
                 replacementEnabled -> 0xD6FCE8EC.toInt()
@@ -208,14 +220,22 @@ internal object TcrrryLyricsSettingsUi {
         redraw = {
             body.removeAllViews()
             body.addView(title(activity, "歌词偏好", 20f))
+            if (supportsLyricKtControls()) {
+                body.addView(menuRow(activity, "歌词亮度", "调整正文、发音与译文") {
+                    showLyricBrightness(activity)
+                }, fullMargin(activity, 14))
+                addPercentSlider(activity, body, "歌词大小", policy.lyricSize(activity), 70, 150) {
+                    policy.updateLyricSize(activity, it)
+                }
+            }
             body.addView(segmentedChoice(activity, "匹配优先级", listOf("质量优先", "逐字优先"),
-                if (policy.qualityFirst(activity)) 0 else 1) { which ->
+                if (policy.qualityFirst(activity)) 0 else 1, inlineGlass = true) { which ->
                 policy.update(activity, quality = which == 0)
                 CurrentLyricsSourceStatus.refreshSilently(id)
                 refreshPage()
             }, fullMargin(activity, 14))
             body.addView(segmentedChoice(activity, "发音排版", listOf("整行发音", "字词对应"),
-                if (policy.rubyPronunciation(activity)) 1 else 0) { which ->
+                if (policy.rubyPronunciation(activity)) 1 else 0, inlineGlass = true) { which ->
                 val enabled = which == 1
                 policy.updateRubyPronunciation(activity, enabled)
                 com.tcrrry.lyrics.engine.hook.RubyPronunciationRows.refreshMode(enabled)
@@ -228,7 +248,7 @@ internal object TcrrryLyricsSettingsUi {
                 refreshPage()
             }, fullMargin(activity, 14))
             body.addView(menuRow(activity, "自动匹配来源顺序",
-                policy.sourceOrder(activity).joinToString(" › ")) {
+                "首选 · " + policy.sourceOrder(activity).first()) {
                 showSourceOrderEditor(activity, id) {
                     refreshPage()
                     redraw()
@@ -237,6 +257,95 @@ internal object TcrrryLyricsSettingsUi {
         }
         redraw()
         dialog.show()
+    }
+
+    private fun showLyricBrightness(activity: Activity) {
+        val body = card(activity)
+        body.addView(title(activity, "歌词亮度", 20f))
+        body.addView(lyricContrastControls(activity), fullMargin(activity, 12))
+        bubbleDialog(activity, body, compact = true).show()
+    }
+
+    internal fun lyricContrastControls(activity: Activity): LinearLayout {
+        val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.setPaddingRelative(dp(activity, 8), 0, dp(activity, 8), 0)
+        val sliders = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.BrightnessChannel.values().map { channel ->
+            addPercentSlider(activity, body, channel.label, channel.progress(activity), 0, 100) {
+                channel.save(activity, it)
+            }
+        }
+        body.addView(label(activity, "恢复默认", 13f, SettingsUiTheme.colors(activity).primary).apply {
+            minimumHeight = dp(activity, 48)
+            gravity = Gravity.CENTER
+            setPadding(dp(activity, 8), 0, dp(activity, 8), 0)
+            isFocusable = true
+            setOnClickListener {
+                policy.resetTextBrightness(activity)
+                sliders.forEach { it.progress = 50 }
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { gravity = Gravity.END })
+        return body
+    }
+
+    private fun settingsSlider(activity: Activity): SeekBar {
+        val colors = SettingsUiTheme.colors(activity)
+        val thickness = dp(activity, 8)
+        fun capsule(color: Int) = GradientDrawable().apply {
+            cornerRadius = dp(activity, 20).toFloat()
+            setColor(color)
+        }
+        val fill = android.graphics.drawable.ScaleDrawable(capsule(colors.primary), Gravity.LEFT, 1f, -1f)
+        val track = android.graphics.drawable.LayerDrawable(arrayOf(capsule(colors.outline), fill)).apply {
+            setId(0, android.R.id.background)
+            setId(1, android.R.id.progress)
+            for (index in 0..1) {
+                setLayerHeight(index, thickness)
+                setLayerGravity(index, Gravity.FILL_HORIZONTAL or Gravity.CENTER_VERTICAL)
+            }
+        }
+        return SeekBar(activity).apply {
+            progressTintList = null
+            progressBackgroundTintList = null
+            thumbTintList = null
+            splitTrack = false
+            progressDrawable = track
+            thumb = capsule(android.graphics.Color.WHITE).apply {
+                setSize(dp(activity, 24), dp(activity, 20))
+                setStroke(dp(activity, 1), colors.outline)
+            }
+            thumbOffset = dp(activity, 12)
+            setPaddingRelative(dp(activity, 14), 0, dp(activity, 14), 0)
+            minimumHeight = dp(activity, 48)
+        }
+    }
+
+    private fun addPercentSlider(activity: Activity, body: LinearLayout, name: String, initial: Int, low: Int, high: Int, save: (Int) -> Unit): SeekBar {
+        val colors = SettingsUiTheme.colors(activity)
+        val value = label(activity, "$initial%", 14f, colors.secondary).apply {
+            setSingleLine()
+            fontFeatureSettings = "tnum"
+        }
+        val row = LinearLayout(activity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(activity, name, 15f, colors.text),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(value)
+        }
+        body.addView(row, fullMargin(activity, 6))
+        return settingsSlider(activity).apply {
+            min = low; max = high; progress = initial; contentDescription = name
+            minimumHeight = dp(activity, 40)
+
+
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) { value.text = "$progress%" }
+                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar?) { save(progress) }
+            })
+            body.addView(this)
+        }
     }
 
     private fun showLanguageSettings(activity: Activity, id: Long, refreshPage: () -> Unit) {
@@ -259,6 +368,11 @@ internal object TcrrryLyricsSettingsUi {
                 prefs.edit().putBoolean("enabled", enabled).apply()
                 CurrentLyricsSourceStatus.refreshSilently(id); refreshPage()
             }, fullMargin(activity, 8))
+            if (supportsLyricKtControls()) {
+                body.addView(binaryChoice(activity, "日语汉字下方假名", policy.kanjiKanaBelowMain(activity)) { enabled ->
+                    policy.updateKanjiKanaBelowMain(activity, enabled)
+                }, fullMargin(activity, 8))
+            }
             body.addView(binaryChoice(activity, "韩语注音", prefs.getBoolean("korean_enabled", true)) { enabled ->
                 prefs.edit().putBoolean("korean_enabled", enabled).apply()
                 CurrentLyricsSourceStatus.refreshSilently(id); refreshPage()
@@ -267,7 +381,8 @@ internal object TcrrryLyricsSettingsUi {
                 prefs.edit().putBoolean("cantonese_$id", enabled).apply()
                 CurrentLyricsSourceStatus.refreshSilently(id); refreshPage()
             }, fullMargin(activity, 10))
-            body.addView(reloadAuxiliariesAction(activity, id, refreshPage), fullMargin(activity, 14))
+            body.addView(checkLyricsSourcesAction(activity), fullMargin(activity, 14))
+            body.addView(reloadAuxiliariesAction(activity, id, refreshPage), fullMargin(activity, 10))
         }
         redraw()
         dialog.show()
@@ -285,12 +400,11 @@ internal object TcrrryLyricsSettingsUi {
             com.tcrrry.lyrics.plugin.PlaybackModeOptimization.setEnabled(activity, enabled)
         }, fullMargin(activity, 14))
 
-        val tools1626Ready = com.tcrrry.lyrics.plugin.MoreToolsCoordinator.is1626Supported()
         body.addView(binaryChoice(
             activity,
             "强化睡眠定时",
             com.tcrrry.lyrics.plugin.MoreToolsCoordinator.sleepTimerEnabled(activity),
-            enabled = tools1626Ready,
+            enabled = com.tcrrry.lyrics.plugin.MoreToolsCoordinator.isSleepTimerSupported(),
         ) { enabled ->
             com.tcrrry.lyrics.plugin.MoreToolsCoordinator.setSleepTimerEnabled(activity, enabled)
         }, fullMargin(activity, 14))
@@ -299,10 +413,27 @@ internal object TcrrryLyricsSettingsUi {
             activity,
             "自定义歌单封面修复",
             com.tcrrry.lyrics.plugin.MoreToolsCoordinator.coverFixEnabled(activity),
-            enabled = tools1626Ready,
+            enabled = com.tcrrry.lyrics.plugin.MoreToolsCoordinator.isPlaylistCoverSupported(),
         ) { enabled ->
             com.tcrrry.lyrics.plugin.MoreToolsCoordinator.setCoverFixEnabled(activity, enabled)
         }, fullMargin(activity, 14))
+
+        val listenRow = menuRow(activity, "一起听", com.tcrrry.lyrics.plugin.MoreToolsCoordinator.listenTogetherMenuSummary()) {}
+        var listenSummaryView: TextView? = null
+        run {
+            val leftCol = (listenRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
+            listenSummaryView = leftCol?.getChildAt(1) as? TextView
+        }
+        listenRow.setOnClickListener { view ->
+            SettingsDialogMotion.from(view) {
+                showListenTogetherDialog(activity) {
+                    val summary = com.tcrrry.lyrics.plugin.MoreToolsCoordinator.listenTogetherMenuSummary()
+                    listenSummaryView?.text = summary
+                    listenRow.contentDescription = "一起听，$summary"
+                }
+            }
+        }
+        body.addView(listenRow, fullMargin(activity, 14))
 
         val kifRow = menuRow(activity, "Kifranei 媒体插件（移植）", com.tcrrry.lyrics.plugin.MoreToolsCoordinator.kifraneiMenuSummary(activity)) {}
         var kifSummaryView: TextView? = null
@@ -387,7 +518,27 @@ internal object TcrrryLyricsSettingsUi {
         }
         body.addView(logRow, fullMargin(activity, 14))
 
-        body.addView(action(activity, "歌词缓存") { showCacheSettings(activity) }, fullMargin(activity, 14))
+        fun cacheSummary(): String = when (val mb = com.tcrrry.lyrics.engine.hook.LyricsCacheStorage.limitMb(activity)) {
+            0 -> "不保存磁盘缓存 · 管理详情与清理"
+            1024 -> "上限 1 GB · 管理详情与清理"
+            else -> "上限 ${mb} MB · 管理详情与清理"
+        }
+        val cacheRow = menuRow(activity, "歌词缓存", cacheSummary()) {}
+        var cacheSummaryView: TextView? = null
+        run {
+            val leftCol = (cacheRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
+            cacheSummaryView = leftCol?.getChildAt(1) as? TextView
+        }
+        cacheRow.setOnClickListener { view ->
+            SettingsDialogMotion.from(view) {
+                showCacheSettings(activity) {
+                    val summary = cacheSummary()
+                    cacheSummaryView?.text = summary
+                    cacheRow.contentDescription = "歌词缓存，$summary"
+                }
+            }
+        }
+        body.addView(cacheRow, fullMargin(activity, 14))
         body.addView(action(activity, "清理补充译文缓存") {
             val folder = java.io.File(activity.pluginCacheDir, "translations")
             folder.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
@@ -403,10 +554,1155 @@ internal object TcrrryLyricsSettingsUi {
         bubbleDialog(activity, body).show()
     }
 
+    internal fun showListenTogetherDialog(activity: Activity, onChanged: () -> Unit = {}) {
+        val manager = com.tcrrry.lyrics.listentogether.ListenTogetherManager
+        val colors = SettingsUiTheme.colors(activity)
+        val body = card(activity)
+        val initial = manager.snapshot()
+
+        fun formatClock(ms: Long): String {
+            val totalSeconds = (ms.coerceAtLeast(0L)) / 1000L
+            return String.format(Locale.US, "%d:%02d", totalSeconds / 60L, totalSeconds % 60L)
+        }
+
+        body.addView(title(activity, "一起听", 20f))
+        body.addView(
+            label(activity, "关闭面板后房间继续在后台运行", 12.5f, colors.secondary),
+            fullMargin(activity, 6),
+        )
+
+        if (!initial.supported) {
+            val banner = label(
+                activity,
+                "当前宿主版本暂不支持一起听（目前仅适配 Apple Music 7.0.3 / 1626 与 7.1.0-beta / 1629），不影响歌词功能",
+                12.5f,
+                colors.primary,
+            ).apply {
+                setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 14), dp(activity, 10))
+                background = shape(activity, colors.selected, 14, colors.primary)
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Card, accent = true)
+            }
+            body.addView(banner, fullMargin(activity, 10))
+        }
+
+        var selectedMode = manager.preferredMode()
+
+        val lanCodeField = field(activity, "输入 6 位配对码（或粘贴邀请口令）").apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
+        }
+        val lanCreateBtn = action(activity, "创建局域网房间", emphasized = true) {
+            manager.startLanRoom()
+            onChanged()
+        }
+        val lanJoinBtn = action(activity, "加入房间") {
+            val rawInput = lanCodeField.text.toString()
+            val parsedInvite = manager.parseInvite(rawInput)
+            if (parsedInvite != null) {
+                lanCodeField.setText(parsedInvite.code)
+            }
+            manager.joinLanByCode(rawInput)
+            onChanged()
+        }
+        val lanPasteBtn = action(activity, "粘贴口令直连") {
+            val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+            val clipText = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.coerceToText(activity)?.toString()?.trim().orEmpty()
+            val parsedInvite = manager.parseInvite(clipText)
+            val parsedRelay = if (parsedInvite == null && clipText.contains("tcrrry-relay://", ignoreCase = true)) {
+                manager.parseRelayInvite(clipText)
+            } else null
+            when {
+                parsedInvite != null -> {
+                    lanCodeField.setText(parsedInvite.code)
+                    manager.joinWithInvite(clipText)
+                    onChanged()
+                }
+                parsedRelay != null -> {
+                    manager.joinRelayRoom(clipText)
+                    onChanged()
+                }
+                clipText.matches(Regex("[0-9]{6}")) -> {
+                    lanCodeField.setText(clipText)
+                    manager.joinLanByCode(clipText)
+                    onChanged()
+                }
+                else -> toast(activity, "剪贴板未发现有效的邀请口令或 6 位配对码")
+            }
+        }
+        val lanPanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                label(activity, "同一 Wi-Fi / 热点免服务器直连，开启 VPN 也可使用", 12f, colors.secondary),
+                fullMargin(activity, 10),
+            )
+            addView(lanCodeField, fullMargin(activity, 8))
+            addView(pairedActions(activity, lanCreateBtn, lanJoinBtn), fullMargin(activity, 10))
+            addView(lanPasteBtn, fullMargin(activity, 8))
+        }
+
+        val relayCodeField = field(activity, "输入 6 位房间码（或粘贴中继口令）").apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
+        }
+        val relayCreateBtn = action(activity, "创建房间", emphasized = true) {
+            manager.startRelayRoom()
+            onChanged()
+        }
+        val relayJoinBtn = action(activity, "加入房间") {
+            val rawInput = relayCodeField.text.toString()
+            manager.parseRelayInvite(rawInput)?.let { parsed ->
+                relayCodeField.setText(if (parsed.brokerIndex > 0) "${parsed.brokerIndex + 1}-${parsed.code}" else parsed.code)
+            }
+            manager.joinRelayRoom(rawInput)
+            onChanged()
+        }
+        val relayPasteBtn = action(activity, "粘贴口令直连") {
+            val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+            val clipText = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.coerceToText(activity)?.toString()?.trim().orEmpty()
+            val parsedRelay = manager.parseRelayInvite(clipText)
+            val parsedInvite = if (parsedRelay == null) manager.parseInvite(clipText) else null
+            when {
+                parsedRelay != null -> {
+                    relayCodeField.setText(if (parsedRelay.brokerIndex > 0) "${parsedRelay.brokerIndex + 1}-${parsedRelay.code}" else parsedRelay.code)
+                    manager.joinRelayRoom(clipText)
+                    onChanged()
+                }
+                parsedInvite != null -> {
+                    manager.joinWithInvite(clipText)
+                    onChanged()
+                }
+                else -> toast(activity, "剪贴板未发现有效的中继口令或 6 位房间码")
+            }
+        }
+        val relayPanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                label(activity, "免注册免自建，内置多节点公共免费加密中继（端到端加密），4G/5G 跨网 6 位码秒连。", 12f, colors.secondary),
+                fullMargin(activity, 10),
+            )
+            addView(relayCodeField, fullMargin(activity, 8))
+            addView(pairedActions(activity, relayCreateBtn, relayJoinBtn), fullMargin(activity, 10))
+            addView(relayPasteBtn, fullMargin(activity, 8))
+        }
+
+        val addressField = field(activity, "服务器地址（wss://域名/路径）", initial.savedEndpoint).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
+        }
+        val serverCodeField = field(activity, "输入 6 位配对码（创建房间可留空）").apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
+        }
+        val serverCreateBtn = action(activity, "创建房间", emphasized = true) {
+            manager.joinServer(addressField.text.toString(), "", host = true)
+            onChanged()
+        }
+        val serverJoinBtn = action(activity, "加入房间") {
+            val rawInput = serverCodeField.text.toString()
+            val parsedInvite = manager.parseInvite(rawInput)
+            if (parsedInvite != null) {
+                if (manager.shouldRememberCustomEndpoint(parsedInvite.endpoint)) {
+                    addressField.setText(parsedInvite.endpoint.toString())
+                }
+                serverCodeField.setText(parsedInvite.code)
+            }
+            manager.joinServer(addressField.text.toString(), rawInput, host = false)
+            onChanged()
+        }
+        val serverPasteBtn = action(activity, "粘贴口令直连") {
+            val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+            val clipText = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.coerceToText(activity)?.toString()?.trim().orEmpty()
+            val parsedInvite = manager.parseInvite(clipText)
+            val parsedRelay = if (parsedInvite == null && clipText.contains("tcrrry-relay://", ignoreCase = true)) {
+                manager.parseRelayInvite(clipText)
+            } else null
+            when {
+                parsedInvite != null -> {
+                    if (manager.shouldRememberCustomEndpoint(parsedInvite.endpoint)) {
+                        addressField.setText(parsedInvite.endpoint.toString())
+                    }
+                    serverCodeField.setText(parsedInvite.code)
+                    manager.joinWithInvite(clipText)
+                    onChanged()
+                }
+                parsedRelay != null -> {
+                    manager.joinRelayRoom(clipText)
+                    onChanged()
+                }
+                clipText.matches(Regex("[0-9]{6}")) -> {
+                    serverCodeField.setText(clipText)
+                    manager.joinServer(addressField.text.toString(), clipText, host = false)
+                    onChanged()
+                }
+                else -> toast(activity, "剪贴板未发现有效的邀请口令（tcrrry-listen://...#6位码）或 6 位配对码")
+            }
+        }
+        val serverPanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(addressField, fullMargin(activity, 12))
+            addView(serverCodeField, fullMargin(activity, 8))
+            addView(pairedActions(activity, serverCreateBtn, serverJoinBtn), fullMargin(activity, 10))
+            addView(serverPasteBtn, fullMargin(activity, 8))
+        }
+
+        val directCreateBtn = action(activity, "发起 IPv6 直连", emphasized = true) {
+            manager.startDirectRoom()
+            onChanged()
+        }
+        val directCodeField = field(activity, "输入或粘贴对方的口令").apply {
+            setSingleLine(false)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setHorizontallyScrolling(false)
+            maxLines = 3
+            filters = arrayOf(android.text.InputFilter.LengthFilter(
+                com.tcrrry.lyrics.listentogether.DirectRoomCode.MAX_INPUT_LENGTH,
+            ))
+        }
+        val directSubmitBtn = action(activity, "提交口令") {
+            manager.acceptDirectCode(directCodeField.text.toString().trim())
+            onChanged()
+        }
+        val directOutputTitle = title(activity, "邀请口令", 14f)
+        val directOutput = label(activity, "", 12f, colors.text).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+        }
+        val directOutputScroll = android.widget.ScrollView(activity).apply {
+            background = shape(activity, colors.raised, 14, colors.outline)
+            addView(directOutput)
+        }
+        val directOutputSection = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(directOutputTitle, fullMargin(activity, 4))
+            addView(directOutputScroll, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 96),
+            ).apply { topMargin = dp(activity, 6) })
+        }
+        val directCopyBtn = action(activity, "复制口令", emphasized = true) {
+            val snap = manager.snapshot()
+            if (snap.directCode.isNotEmpty()) {
+                val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+                val title = if (snap.directReply) "P2P 应答口令" else "P2P 邀请口令"
+                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText(title, snap.directCode))
+                toast(activity, "已复制，发给对方后请让对方输入并提交")
+            }
+        }
+        val directCancelBtn = action(activity, "取消配对") {
+            manager.leave(notify = false, status = "未加入房间")
+            onChanged()
+        }
+        val directPairActions = pairedActions(activity, directCopyBtn, directCancelBtn)
+        val directPanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                label(
+                    activity,
+                    "仅支持双端均具备公网 IPv6 时无服务器直连（端到端加密）。房主发邀请，成员提交并回传应答，房主再提交应答。\n注：纯 IPv4 宽带/5G 或开启屏蔽 IPv6 的代理时无法打通，请改用「免费中继」或「局域网」。",
+                    12f,
+                    colors.secondary,
+                ),
+                fullMargin(activity, 10),
+            )
+            addView(directCodeField, fullMargin(activity, 8))
+            addView(pairedActions(activity, directCreateBtn, directSubmitBtn), fullMargin(activity, 10))
+            addView(directOutputSection, fullMargin(activity, 8))
+            addView(directPairActions, fullMargin(activity, 8))
+        }
+        val modeIds = listOf("relay", "lan", "p2p", "server")
+        fun showSelectedPanel() {
+            relayPanel.visibility = if (selectedMode == "relay") View.VISIBLE else View.GONE
+            lanPanel.visibility = if (selectedMode == "lan") View.VISIBLE else View.GONE
+            directPanel.visibility = if (selectedMode == "p2p") View.VISIBLE else View.GONE
+            serverPanel.visibility = if (selectedMode == "server") View.VISIBLE else View.GONE
+        }
+        val modeSwitch = SettingsSegmentedControl(
+            activity,
+            "连接模式",
+            listOf("免费中继", "局域网", "IPv6直连", "服务器"),
+            selected = modeIds.indexOf(selectedMode).coerceAtLeast(0),
+        ) { idx ->
+            selectedMode = modeIds[idx]
+            manager.setPreferredMode(selectedMode)
+            showSelectedPanel()
+        }.apply {
+            inlineGlass = true
+        }
+        showSelectedPanel()
+        val connectionButtons = listOf(
+            relayCreateBtn, relayJoinBtn, relayPasteBtn,
+            lanCreateBtn, lanJoinBtn, lanPasteBtn,
+            directCreateBtn, directSubmitBtn,
+            serverCreateBtn, serverJoinBtn, serverPasteBtn,
+        )
+
+        val idleSection = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(modeSwitch, fullMargin(activity, 12))
+            addView(relayPanel)
+            addView(lanPanel)
+            addView(directPanel)
+            addView(serverPanel)
+        }
+        body.addView(idleSection)
+
+        val roomCodeView = title(activity, "", 18f).apply {
+            setTextColor(colors.primary)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                val snap = manager.snapshot()
+                val code = snap.code ?: return@setOnClickListener
+                val copyValue = if (snap.relayRoom && snap.relayBrokerIndex > 0) {
+                    "${snap.relayBrokerIndex + 1}-$code"
+                } else {
+                    code
+                }
+                val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("一起听房间码", copyValue))
+                    toast(activity, "已复制房间码：$copyValue")
+                }
+            }
+        }
+        val lanEndpointView = label(activity, "", 12f, colors.secondary).apply {
+            setLineSpacing(0f, 1.2f)
+            visibility = View.GONE
+        }
+        val statusDetailView = label(activity, "", 13f, colors.text).apply {
+            setLineSpacing(0f, 1.25f)
+        }
+        val noticeView = label(activity, "", 12.5f, colors.primary).apply {
+            visibility = View.GONE
+        }
+        val statusCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12))
+            background = shape(activity, colors.raised, 16, colors.outline)
+            SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+            addView(roomCodeView)
+            addView(lanEndpointView, fullMargin(activity, 4))
+            addView(statusDetailView, fullMargin(activity, 4))
+            addView(noticeView, fullMargin(activity, 4))
+        }
+        body.addView(statusCard, fullMargin(activity, 12))
+        val syncToggleSlot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(syncToggleSlot, fullMargin(activity, 10))
+
+        val nicknameHintView = label(
+            activity,
+            if (initial.detectedAccountName.isNotEmpty()) {
+                "已识别 Apple Music 账号名：${initial.detectedAccountName}（可自定义覆盖）"
+            } else {
+                "用于房间聊天显示，留空则使用默认身份名称"
+            },
+            12f,
+            colors.secondary,
+        )
+        val nicknameField = field(
+            activity,
+            if (initial.detectedAccountName.isNotEmpty()) {
+                "默认：${initial.detectedAccountName}"
+            } else {
+                "输入自定义昵称（默认：${initial.effectiveNickname}）"
+            },
+            initial.customNickname,
+        ).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_DONE
+        }
+        val nicknameSaveBtn = action(activity, "保存") {
+            val raw = nicknameField.text.toString()
+            manager.setCustomNickname(raw)
+            val savedCustom = manager.customNickname()
+            nicknameField.setText(savedCustom)
+            val resolved = manager.effectiveNickname()
+            toast(activity, if (savedCustom.isNotEmpty()) "聊天昵称已设为：$resolved" else "已恢复默认昵称：$resolved")
+            onChanged()
+        }.apply {
+            minimumHeight = dp(activity, 42)
+            setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 8))
+        }
+        val nicknameRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(nicknameField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(activity, 8)
+            })
+            addView(nicknameSaveBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        val nicknameSection = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(title(activity, "我的昵称", 15f), fullMargin(activity, 12))
+            addView(nicknameHintView, fullMargin(activity, 3))
+            addView(nicknameRow, fullMargin(activity, 8))
+        }
+        body.addView(nicknameSection)
+
+        val copyBtn = action(activity, "复制邀请口令") {
+            val shareText = manager.buildInviteShareText() ?: return@action
+            val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("一起听邀请口令", shareText))
+                toast(activity, "已复制邀请口令，发给朋友点「粘贴口令直连」即可")
+            }
+        }
+        val exitBtn = action(activity, "退出房间") {
+            manager.leave(notify = true, status = "已退出房间")
+            onChanged()
+        }
+        val coordinator = com.tcrrry.lyrics.plugin.MoreToolsCoordinator
+        val copyExitRow = pairedActions(activity, copyBtn, exitBtn)
+        val openChatBtn = action(activity, "房间聊天", emphasized = initial.unreadChatCount > 0) {
+            showListenTogetherChatDialog(activity)
+        }
+        val retryBtn = action(activity, "重新加载当前歌曲") {
+            manager.retryCurrentTrack()
+        }
+        val permissionSlot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val autoAddToggleSlot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val menuModeSlot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val restoreHostBtn = action(activity, "恢复使用房主播放器", emphasized = true) {
+            manager.sendControl("local")
+        }
+
+        val playBtn = action(activity, "播放") { manager.sendControl("play") }
+        val pauseBtn = action(activity, "暂停") { manager.sendControl("pause") }
+        val backBtn = action(activity, "后退 15 秒") { manager.sendControl("skip", delta = -15_000) }
+        val advanceBtn = action(activity, "前进 15 秒") { manager.sendControl("skip", delta = 15_000) }
+
+        var draggingProgress = false
+        val progressTimeView = label(activity, "0:00 / 0:00", 12.5f, colors.primary).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val progressSlider = settingsSlider(activity).apply {
+            contentDescription = "房间播放进度"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(seekBar: SeekBar?) { draggingProgress = true }
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser && seekBar != null) {
+                        progressTimeView.text = "${formatClock(progress.toLong())} / ${formatClock(seekBar.max.toLong())}"
+                    }
+                }
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    draggingProgress = false
+                    if (seekBar != null) manager.sendSeek(seekBar.progress.toLong())
+                }
+            })
+        }
+        val progressSection = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(LinearLayout(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(title(activity, "播放进度", 14f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                addView(progressTimeView)
+            }, fullMargin(activity, 12))
+            addView(progressSlider, fullMargin(activity, 6))
+        }
+
+        val songField = field(activity, "粘贴 Apple Music 单曲链接或曲库 ID").apply {
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+        }
+        val switchSongBtn = action(activity, "换到这首歌") {
+            val songId = manager.readCatalogId(songField.text.toString())
+            if (songId == null) {
+                toast(activity, "请粘贴 Apple Music 单曲链接或填写曲库 ID")
+            } else {
+                manager.sendControl("song", song = songId)
+                songField.setText("")
+            }
+        }
+        val controlsSection = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(title(activity, "房间播放控制", 15f), fullMargin(activity, 14))
+            addView(pairedActions(activity, playBtn, pauseBtn), fullMargin(activity, 8))
+            addView(pairedActions(activity, backBtn, advanceBtn), fullMargin(activity, 8))
+            addView(progressSection)
+            addView(songField, fullMargin(activity, 12))
+            addView(switchSongBtn, fullMargin(activity, 8))
+        }
+
+        val sendQueueField = field(activity, "粘贴 Apple Music 单曲 / 专辑 / 歌单链接或 ID").apply {
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+        }
+        val sendNextBtn = action(activity, "下一首插播", emphasized = true) {
+            val raw = sendQueueField.text.toString().trim()
+            if (raw.isEmpty()) {
+                toast(activity, "请粘贴 Apple Music 单曲、专辑或歌单链接")
+            } else {
+                coordinator.sendListenTogetherLink(raw, "next")
+                sendQueueField.setText("")
+            }
+        }
+        val sendTailBtn = action(activity, "加到队尾") {
+            val raw = sendQueueField.text.toString().trim()
+            if (raw.isEmpty()) {
+                toast(activity, "请粘贴 Apple Music 单曲、专辑或歌单链接")
+            } else {
+                coordinator.sendListenTogetherLink(raw, "tail")
+                sendQueueField.setText("")
+            }
+        }
+        val pickPlaylistBtn = action(activity, "从资料库歌单选择发送") {
+            showListenTogetherPlaylistPicker(activity)
+        }
+        val sendQueueHintView = label(
+            activity,
+            "在歌曲、专辑或播放列表点击「···」也可发送；同步跟听时将同时加入本机与房间其他成员待播，「下一首插播」紧跟当前曲播放",
+            12f,
+            colors.secondary,
+        )
+        val sendQueueSection = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(title(activity, "发送歌曲 / 专辑 / 歌单到一起听待播", 15f), fullMargin(activity, 14))
+            addView(sendQueueHintView, fullMargin(activity, 4))
+            addView(sendQueueField, fullMargin(activity, 10))
+            addView(pairedActions(activity, sendNextBtn, sendTailBtn), fullMargin(activity, 8))
+            addView(pickPlaylistBtn, fullMargin(activity, 8))
+        }
+
+        val receivedQueueList = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val receivedQueueSection = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(title(activity, "收到的待播推送", 15f), fullMargin(activity, 14))
+            addView(receivedQueueList, fullMargin(activity, 6))
+        }
+
+        val roomSection = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(copyExitRow, fullMargin(activity, 12))
+            addView(openChatBtn, fullMargin(activity, 8))
+            addView(retryBtn, fullMargin(activity, 8))
+            addView(permissionSlot, fullMargin(activity, 10))
+            addView(autoAddToggleSlot, fullMargin(activity, 8))
+            addView(menuModeSlot, fullMargin(activity, 10))
+            addView(restoreHostBtn, fullMargin(activity, 10))
+            addView(controlsSection)
+            addView(sendQueueSection)
+            addView(receivedQueueSection)
+        }
+        body.addView(roomSection)
+
+        var renderedPermState: Pair<Boolean, Boolean>? = null
+        var renderedSyncState: Boolean? = null
+        var renderedAutoAddState: Boolean? = null
+        var renderedMenuMode: String? = null
+        var renderedReceivedKey: String? = null
+        fun applySnapshot() {
+            val snap = manager.snapshot()
+            val showRoomCode = snap.inRoom && snap.code != null && !snap.directRoom
+            copyBtn.visibility = if (snap.directRoom) View.GONE else View.VISIBLE
+            roomCodeView.visibility = if (showRoomCode) View.VISIBLE else View.GONE
+            if (showRoomCode) roomCodeView.text = "房间码 · ${snap.code}"
+            val showLan = snap.inRoom && snap.lanHost && snap.lanShareEndpoint.isNotEmpty()
+            val showRelay = snap.inRoom && snap.relayRoom
+            lanEndpointView.visibility = if (showLan || showRelay) View.VISIBLE else View.GONE
+            if (showRelay) {
+                lanEndpointView.text = buildString {
+                    val nodeLabel = snap.relayNodeName.ifBlank { "正在连接节点" }
+                    append("免费加密中继 · ").append(nodeLabel).append("（端到端加密）")
+                    if (snap.isHost && snap.relayBrokerIndex > 0 && snap.code != null) {
+                        append("\n已自动切换至备用节点 ").append(snap.relayBrokerIndex + 1)
+                            .append("，请点「复制邀请口令」或让对方输入 ")
+                            .append(snap.relayBrokerIndex + 1).append('-').append(snap.code)
+                    }
+                }
+            } else if (showLan) {
+                lanEndpointView.text = buildString {
+                    append("局域网地址：").append(snap.lanShareEndpoint)
+                    if (snap.lanAlternateEndpoints.isNotEmpty()) {
+                        append("\n备用地址：").append(snap.lanAlternateEndpoints.joinToString(" · "))
+                    }
+                    if (snap.lanShareEndpoint.startsWith("ws://172.")) {
+                        append("\n提示：若当前处于 WSA 模拟器 NAT 网段，建议由手机创建房间并从电脑输入 6 位码加入（或在 WSA 开启高级网络）")
+                    }
+                }
+            }
+            statusDetailView.text = buildString {
+                append(snap.networkStatus)
+                if (snap.playerStatus.isNotBlank()) append('\n').append(snap.playerStatus)
+            }
+            noticeView.visibility = if (snap.notice.isNotBlank()) View.VISIBLE else View.GONE
+            if (snap.notice.isNotBlank()) noticeView.text = snap.notice
+
+            val showStatusCard = snap.inRoom || snap.notice.isNotBlank() || snap.networkStatus != "未加入房间"
+            statusCard.visibility = if (showStatusCard) View.VISIBLE else View.GONE
+            val activeCard = snap.inRoom && snap.connected
+            SettingsGlassMaterial.mark(statusCard, SettingsGlassKind.Card, accent = activeCard)
+
+            idleSection.visibility = if (snap.inRoom) View.GONE else View.VISIBLE
+            if (!snap.inRoom) showSelectedPanel()
+            directPairActions.visibility = if (snap.directPairing) View.VISIBLE else View.GONE
+            val hasDirectCode = snap.directCode.isNotBlank()
+            directOutputSection.visibility = if (hasDirectCode) View.VISIBLE else View.GONE
+            if (directOutput.text.toString() != snap.directCode) {
+                directOutput.text = snap.directCode
+                directOutputScroll.scrollTo(0, 0)
+            }
+            directOutputTitle.text = if (snap.directReply) "应答口令" else "邀请口令"
+            directCopyBtn.isEnabled = hasDirectCode
+            directCopyBtn.text = if (snap.directReply) "复制应答口令" else "复制邀请口令"
+            directCodeField.isEnabled = snap.supported
+            connectionButtons.forEach { button ->
+                button.isEnabled = snap.supported
+                button.alpha = if (snap.supported) 1f else .45f
+            }
+
+            if (renderedSyncState != snap.syncPlaybackEnabled || syncToggleSlot.childCount == 0) {
+                renderedSyncState = snap.syncPlaybackEnabled
+                syncToggleSlot.removeAllViews()
+                syncToggleSlot.addView(
+                    binaryChoice(activity, "同步跟听（关闭后仅互相传歌）", snap.syncPlaybackEnabled) {
+                        manager.setSyncPlaybackEnabled(it)
+                    },
+                )
+            }
+
+            roomSection.visibility = if (snap.inRoom) View.VISIBLE else View.GONE
+            if (snap.inRoom) {
+                val showCopy = manager.buildInviteLink() != null
+                copyBtn.visibility = if (showCopy) View.VISIBLE else View.GONE
+                (exitBtn.layoutParams as? LinearLayout.LayoutParams)?.marginStart = if (showCopy) dp(activity, 5) else 0
+                exitBtn.text = if (snap.isHost) "结束房间" else "退出房间"
+                openChatBtn.text = when {
+                    snap.unreadChatCount > 0 -> "房间聊天 · ${snap.unreadChatCount} 条新消息"
+                    snap.chatMessagesCount > 0 -> "房间聊天（${snap.chatMessagesCount}）"
+                    else -> "房间聊天"
+                }
+
+                retryBtn.visibility = if (snap.syncPlaybackEnabled && snap.loadStalled) View.VISIBLE else View.GONE
+
+                val showPermission = snap.isHost && snap.groupRoom
+                permissionSlot.visibility = if (showPermission) View.VISIBLE else View.GONE
+                if (showPermission) {
+                    val key = snap.membersCanControl to snap.connected
+                    if (renderedPermState != key || permissionSlot.childCount == 0) {
+                        renderedPermState = key
+                        permissionSlot.removeAllViews()
+                        permissionSlot.addView(
+                            binaryChoice(activity, "允许除房主外成员控制与传歌", snap.membersCanControl, enabled = snap.connected) {
+                                manager.toggleMembersControl()
+                            },
+                        )
+                    }
+                } else {
+                    renderedPermState = null
+                }
+
+                if (renderedAutoAddState != snap.autoAddIncomingQueue || autoAddToggleSlot.childCount == 0) {
+                    renderedAutoAddState = snap.autoAddIncomingQueue
+                    autoAddToggleSlot.removeAllViews()
+                    autoAddToggleSlot.addView(
+                        binaryChoice(activity, "收到歌曲自动加入待播", snap.autoAddIncomingQueue) {
+                            manager.setAutoAddIncomingQueue(it)
+                        },
+                    )
+                }
+                if (renderedMenuMode != snap.menuQueueMode || menuModeSlot.childCount == 0) {
+                    renderedMenuMode = snap.menuQueueMode
+                    menuModeSlot.removeAllViews()
+                    menuModeSlot.addView(
+                        segmentedChoice(
+                            activity,
+                            "展开菜单默认插入位置",
+                            listOf("下一首插播", "加到队尾"),
+                            selected = if (snap.menuQueueMode == "tail") 1 else 0,
+                            inlineGlass = true,
+                        ) { idx ->
+                            manager.setMenuQueueMode(if (idx == 1) "tail" else "next")
+                        },
+                    )
+                }
+
+                restoreHostBtn.visibility = if (snap.syncPlaybackEnabled && snap.applyingControl) View.VISIBLE else View.GONE
+                restoreHostBtn.isEnabled = snap.connected
+                restoreHostBtn.alpha = if (snap.connected) 1f else .45f
+
+                controlsSection.visibility = if (snap.syncPlaybackEnabled && snap.canControl) View.VISIBLE else View.GONE
+                val showProgress = snap.syncPlaybackEnabled && snap.canControl && snap.durationMs > 0L
+                progressSection.visibility = if (showProgress) View.VISIBLE else View.GONE
+                if (showProgress && !draggingProgress) {
+                    val dur = snap.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    val cur = snap.positionMs.coerceIn(0L, dur.toLong()).toInt()
+                    if (progressSlider.max != dur) progressSlider.max = dur
+                    progressSlider.progress = cur
+                    progressTimeView.text = "${formatClock(cur.toLong())} / ${formatClock(dur.toLong())}"
+                }
+
+                sendQueueSection.visibility = if (snap.canSendQueue) View.VISIBLE else View.GONE
+                sendQueueHintView.text = if (snap.syncPlaybackEnabled) {
+                    "在歌曲、专辑或播放列表点击「···」也可发送；同步跟听时将同时加入本机与房间其他成员待播，「下一首插播」紧跟当前曲播放"
+                } else {
+                    "仅传歌模式 · 仅发给房间内其他在线成员，不改动本机待播；「下一首插播」紧跟当前曲播放"
+                }
+
+                val showReceived = snap.receivedQueues.isNotEmpty()
+                receivedQueueSection.visibility = if (showReceived) View.VISIBLE else View.GONE
+                if (showReceived) {
+                    val rKey = snap.receivedQueues.joinToString("|") {
+                        "${it.id}:${it.songs.size}:${it.mode}:${it.appliedStatus}"
+                    }
+                    if (renderedReceivedKey != rKey || receivedQueueList.childCount == 0) {
+                        renderedReceivedKey = rKey
+                        receivedQueueList.removeAllViews()
+                        snap.receivedQueues.forEach { entry ->
+                            val rowCard = LinearLayout(activity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
+                                background = shape(activity, colors.raised, 12, colors.outline)
+                                SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+                                addView(title(activity, entry.title.ifBlank { "待播歌曲" }, 14f))
+                                val roleLabel = if (entry.fromRole == "host") "房主" else "成员"
+                                val modeLabel = if (entry.mode == "tail") "加到队尾" else "下一首插播"
+                                addView(
+                                    label(
+                                        activity,
+                                        "$roleLabel 分享 · ${entry.songs.size} 首 · 默认$modeLabel · ${entry.appliedStatus}",
+                                        12f,
+                                        colors.secondary,
+                                    ),
+                                    fullMargin(activity, 3),
+                                )
+                                val nextApply = action(activity, "插播", emphasized = true) {
+                                    manager.applyReceivedQueue(entry.id, true)
+                                }.apply { minimumHeight = dp(activity, 38) }
+                                val tailApply = action(activity, "加到队尾") {
+                                    manager.applyReceivedQueue(entry.id, false)
+                                }.apply { minimumHeight = dp(activity, 38) }
+                                addView(pairedActions(activity, nextApply, tailApply), fullMargin(activity, 8))
+                            }
+                            receivedQueueList.addView(rowCard, fullMargin(activity, 8))
+                        }
+                    }
+                } else {
+                    renderedReceivedKey = null
+                }
+            }
+        }
+
+        val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val stateListener = Runnable { applySnapshot() }
+        val periodicTick = object : Runnable {
+            override fun run() {
+                applySnapshot()
+                uiHandler.postDelayed(this, 350L)
+            }
+        }
+        applySnapshot()
+        val dialog = bubbleDialog(activity, body)
+        manager.addListener(stateListener)
+        uiHandler.postDelayed(periodicTick, 350L)
+        dialog.setOnDismissListener {
+            uiHandler.removeCallbacks(periodicTick)
+            manager.removeListener(stateListener)
+            onChanged()
+        }
+        dialog.show()
+    }
+
+    internal fun showListenTogetherQuickChatDialog(activity: Activity) {
+        showListenTogetherDirectKeyboardInput(activity)
+    }
+
+    internal fun showListenTogetherDirectKeyboardInput(activity: Activity) {
+        val manager = com.tcrrry.lyrics.listentogether.ListenTogetherManager
+        if (!manager.isInRoom()) {
+            showListenTogetherDialog(activity)
+            return
+        }
+        ListenTogetherChatOverlay.clearOverlay()
+        val colors = SettingsUiTheme.colors(activity)
+        val density = activity.resources.displayMetrics.density
+        fun px(v: Int): Int = (v * density + 0.5f).toInt()
+
+        val root = android.widget.FrameLayout(activity).apply {
+            setPadding(px(12), px(8), px(12), px(10))
+            if (Build.VERSION.SDK_INT >= 30) {
+                setOnApplyWindowInsetsListener { v, insets ->
+                    val ime = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                    val nav = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
+                    v.setPadding(px(12), px(8), px(12), maxOf(ime, nav) + px(10))
+                    insets
+                }
+            }
+        }
+        val bar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(14), px(6), px(6), px(6))
+            background = GradientDrawable().apply {
+                setColor(if (colors.dark) 0xEB222228.toInt() else 0xF5F5F5F7.toInt())
+                cornerRadius = px(24).toFloat()
+                setStroke(maxOf(1, px(1)), if (colors.dark) 0x38FFFFFF else 0x24000000)
+            }
+            elevation = px(10).toFloat()
+        }
+
+        val inputField = EditText(activity).apply {
+            hint = "发一条消息..."
+            setTextColor(colors.text)
+            setHintTextColor(colors.muted)
+            textSize = 14.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setSingleLine(true)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            isFocusable = true
+            isFocusableInTouchMode = true
+            showSoftInputOnFocus = true
+            setPadding(px(4), px(8), px(8), px(8))
+        }
+
+        val dialog = android.app.Dialog(activity)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+
+        fun hideImeAndDismiss() {
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+            imm?.hideSoftInputFromWindow(inputField.windowToken, 0)
+            dialog.dismiss()
+        }
+
+        fun submitChat() {
+            val raw = inputField.text.toString()
+            if (manager.sendChat(raw)) {
+                inputField.setText("")
+                hideImeAndDismiss()
+            }
+        }
+
+        inputField.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_SEND ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            ) {
+                submitChat()
+                true
+            } else {
+                false
+            }
+        }
+
+        val sendBtn = TextView(activity).apply {
+            text = "发送"
+            setTextColor(android.graphics.Color.WHITE)
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            minimumHeight = px(36)
+            setPadding(px(16), px(7), px(16), px(7))
+            background = GradientDrawable().apply {
+                setColor(0xFFFA2D48.toInt())
+                cornerRadius = px(18).toFloat()
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { submitChat() }
+        }
+
+        bar.addView(inputField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = px(6)
+        })
+        bar.addView(sendBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(bar, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+
+        dialog.setContentView(root)
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.14f)
+            @Suppress("DEPRECATION")
+            setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                    android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE,
+            )
+            clearFlags(android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        }
+
+        val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val showIme = Runnable {
+            if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@Runnable
+            inputField.requestFocus()
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+            imm?.showSoftInput(inputField, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        }
+        dialog.setOnShowListener {
+            manager.chatDialogVisible = true
+            manager.markChatRead()
+            inputField.post(showIme)
+            uiHandler.postDelayed(showIme, 120L)
+        }
+        dialog.setOnDismissListener {
+            uiHandler.removeCallbacks(showIme)
+            manager.chatDialogVisible = ListenTogetherLyricsChatPane.isOpen()
+        }
+        dialog.show()
+    }
+
+    internal fun showListenTogetherChatDialog(activity: Activity) {
+        val manager = com.tcrrry.lyrics.listentogether.ListenTogetherManager
+        if (!manager.isInRoom()) {
+            showListenTogetherDialog(activity)
+            return
+        }
+        ListenTogetherChatOverlay.clearOverlay()
+        val colors = SettingsUiTheme.colors(activity)
+        val body = card(activity)
+        body.addView(title(activity, "房间聊天", 20f))
+        val subtitleView = label(activity, "", 12.5f, colors.secondary)
+        body.addView(subtitleView, fullMargin(activity, 4))
+
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(listBox, fullMargin(activity, 12))
+
+        val composerField = field(activity, "发一条消息...").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_SEND
+        }
+        fun submitChat() {
+            val raw = composerField.text.toString()
+            if (manager.sendChat(raw)) {
+                composerField.setText("")
+            }
+        }
+        composerField.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_SEND ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            ) {
+                submitChat()
+                true
+            } else {
+                false
+            }
+        }
+
+        val sendBtn = action(activity, "发送", emphasized = true) {
+            submitChat()
+        }.apply {
+            minimumHeight = dp(activity, 44)
+            setPadding(dp(activity, 16), dp(activity, 8), dp(activity, 16), dp(activity, 8))
+        }
+
+        val composerRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 14))
+            addView(composerField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(activity, 8)
+            })
+            addView(sendBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        val footer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                View(activity).apply {
+                    setBackgroundColor(if (colors.dark) 0x28FFFFFF else colors.outline)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(activity, 1))),
+            )
+            addView(composerRow)
+        }
+
+        val dialog = bubbleDialog(activity, body, footer = footer, fixedHeight = true)
+
+        var renderedKey = ""
+        fun renderMessages() {
+            val snap = manager.snapshot()
+            subtitleView.text = "房间 ${snap.code.orEmpty()} · 在线 ${snap.onlineCount} 人 · 当前昵称：${snap.effectiveNickname}"
+            val messages = manager.chatMessages()
+            val key = messages.joinToString("|") { "${it.id}:${it.senderName}:${it.text}" }
+            if (key == renderedKey && listBox.childCount > 0) return
+            renderedKey = key
+            listBox.removeAllViews()
+            if (messages.isEmpty()) {
+                listBox.addView(
+                    label(activity, "还没有聊天记录\n输入消息开始和房间成员聊天", 15f, colors.secondary).apply {
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        setLineSpacing(0f, 1.3f)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(activity, 12), dp(activity, 28), dp(activity, 12), dp(activity, 28))
+                    },
+                    fullMargin(activity, 8),
+                )
+            } else {
+                messages.forEachIndexed { idx, msg ->
+                    val item = buildLyricStyledChatItem(activity, msg, compact = false)
+                    val lp = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        gravity = if (msg.fromSelf) Gravity.END else Gravity.START
+                        topMargin = if (idx == 0) 0 else dp(activity, 10)
+                    }
+                    listBox.addView(item, lp)
+                }
+                body.post {
+                    (body.parent as? android.widget.ScrollView)?.fullScroll(View.FOCUS_DOWN)
+                }
+            }
+        }
+
+        val listener = Runnable {
+            manager.markChatRead()
+            renderMessages()
+        }
+        manager.chatDialogVisible = true
+        manager.markChatRead()
+        renderMessages()
+        manager.addListener(listener)
+        dialog.setOnDismissListener {
+            manager.removeListener(listener)
+            manager.chatDialogVisible = false
+        }
+        dialog.show()
+    }
+
+    private fun buildLyricStyledChatItem(
+        activity: Activity,
+        message: com.tcrrry.lyrics.listentogether.ListenTogetherManager.ChatMessage,
+        compact: Boolean,
+    ): LinearLayout {
+        val colors = SettingsUiTheme.colors(activity)
+        val timeText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.atMs))
+        val roleSuffix = if (message.fromRole == "host") " · 房主" else ""
+        val headerColor = when {
+            message.fromRole == "host" -> if (colors.dark) 0xFFFF5C77.toInt() else colors.primary
+            message.fromSelf -> colors.primary
+            else -> colors.secondary
+        }
+        val fillColor = when {
+            message.fromSelf -> if (colors.dark) 0x3CE8345C else colors.selected
+            colors.dark -> 0x1EFFFFFF
+            else -> colors.raised
+        }
+        val strokeColor = when {
+            message.fromSelf -> colors.primary
+            colors.dark -> 0x32FFFFFF
+            else -> colors.outline
+        }
+
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                dp(activity, if (compact) 12 else 14),
+                dp(activity, if (compact) 8 else 10),
+                dp(activity, if (compact) 12 else 14),
+                dp(activity, if (compact) 8 else 10),
+            )
+            background = shape(activity, fillColor, if (compact) 14 else 16, strokeColor)
+            SettingsGlassMaterial.mark(this, SettingsGlassKind.Card, accent = message.fromSelf)
+            addView(
+                label(
+                    activity,
+                    "${message.senderName}$roleSuffix · $timeText",
+                    if (compact) 11.5f else 12f,
+                    headerColor,
+                ).apply {
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                },
+            )
+            addView(
+                label(
+                    activity,
+                    message.text,
+                    if (compact) 14.5f else 17f,
+                    colors.text,
+                ).apply {
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setLineSpacing(0f, 1.2f)
+                    if (compact) {
+                        maxLines = 2
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    } else {
+                        setTextIsSelectable(true)
+                    }
+                },
+                fullMargin(activity, 3),
+            )
+        }
+    }
+
+    private fun showListenTogetherPlaylistPicker(activity: Activity) {
+        val coordinator = com.tcrrry.lyrics.plugin.MoreToolsCoordinator
+        val colors = SettingsUiTheme.colors(activity)
+        val body = card(activity)
+        body.addView(title(activity, "选择要发送的资料库歌单", 19f))
+        val statusView = label(activity, "正在读取资料库歌单...", 13f, colors.secondary)
+        body.addView(statusView, fullMargin(activity, 8))
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(listBox, fullMargin(activity, 8))
+        val dialog = bubbleDialog(activity, body, compact = true)
+        val closeBtn = action(activity, "关闭") { dialog.dismiss() }
+        body.addView(closeBtn, fullMargin(activity, 12))
+        var closed = false
+        dialog.setOnDismissListener { closed = true }
+        dialog.show()
+
+        if (!coordinator.is1626Supported()) {
+            statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626 与 7.1.0-beta / 1629）"
+            return
+        }
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        coordinator.listPlaylistsAsync(
+            onSuccess = { playlists ->
+                mainHandler.post {
+                    if (closed) return@post
+                    listBox.removeAllViews()
+                    if (playlists.isEmpty()) {
+                        statusView.text = "未读到资料库播放列表，请先打开资料库页面同步后重试"
+                        return@post
+                    }
+                    val syncNote = if (com.tcrrry.lyrics.listentogether.ListenTogetherManager.isSyncPlaybackEnabled()) {
+                        "同步跟听时将同时加入本机与房间其他成员待播"
+                    } else {
+                        "仅传歌模式：发给房间内其他在线成员"
+                    }
+                    statusView.text = "共 ${playlists.size} 个歌单，选择发送方式（$syncNote）"
+                    playlists.forEach { pl ->
+                        val titleText = pl.title?.trim()?.takeIf { it.isNotEmpty() } ?: "未命名歌单"
+                        val countLabel = if (pl.trackCount > 0) "${pl.trackCount} 首歌曲" else "资料库歌单"
+                        val row = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
+                            background = shape(activity, colors.raised, 12, colors.outline)
+                            SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+                            addView(title(activity, titleText, 14f))
+                            addView(label(activity, countLabel, 12f, colors.secondary), fullMargin(activity, 2))
+                            val nextBtn = action(activity, "下一首插播", emphasized = true) {
+                                coordinator.sendListenTogetherPlaylist(pl.persistentId, titleText, "next")
+                                dialog.dismiss()
+                            }.apply { minimumHeight = dp(activity, 38) }
+                            val tailBtn = action(activity, "加到队尾") {
+                                coordinator.sendListenTogetherPlaylist(pl.persistentId, titleText, "tail")
+                                dialog.dismiss()
+                            }.apply { minimumHeight = dp(activity, 38) }
+                            addView(pairedActions(activity, nextBtn, tailBtn), fullMargin(activity, 8))
+                        }
+                        listBox.addView(row, fullMargin(activity, 8))
+                    }
+                }
+            },
+            onError = { error ->
+                mainHandler.post {
+                    if (closed) return@post
+                    statusView.text = error.message ?: "读取资料库歌单失败"
+                }
+            },
+        )
+    }
+
     internal fun showKifraneiSettings(activity: Activity, onChanged: () -> Unit = {}) {
         val coordinator = com.tcrrry.lyrics.plugin.MoreToolsCoordinator
         val colors = SettingsUiTheme.colors(activity)
         val kifReady = coordinator.isKifraneiSupported()
+        val extendedReady = coordinator.isKifraneiExtendedSupported()
+        val chromeReady = coordinator.isKifraneiChromeSupported()
         val oplus = coordinator.isOplusRom()
         val initialCfg = coordinator.kifraneiConfig(activity)
         val initialSnap = coordinator.kifraneiConflictSnapshot(activity)
@@ -463,12 +1759,12 @@ internal object TcrrryLyricsSettingsUi {
             setBinaryEnabled(playerGlassToggle, subActive && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.PLAYER_GLASS))
             setSegmentedEnabled(popupStyleRow, subActive && cfg.playerGlass && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.PLAYER_GLASS))
             popupStyleNote.alpha = if (subActive && cfg.playerGlass) 1f else .55f
-            setBinaryEnabled(playerHandleToggle, subActive && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.PLAYER_CHROME))
-            setBinaryEnabled(systemCornersToggle, subActive && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.PLAYER_CHROME))
-            setBinaryEnabled(volumeBarToggle, subActive && !oplus && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.VOLUME_BAR))
-            setBinaryEnabled(iosControlsToggle, subActive && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.IOS_CONTROLS))
-            setBinaryEnabled(sharingToggle, subActive && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.SHARING))
-            setBinaryEnabled(downloadsToggle, subActive && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.CONTENT_DOWNLOADS))
+            setBinaryEnabled(playerHandleToggle, subActive && chromeReady && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.PLAYER_CHROME))
+            setBinaryEnabled(systemCornersToggle, subActive && chromeReady && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.PLAYER_CHROME))
+            setBinaryEnabled(volumeBarToggle, subActive && extendedReady && !oplus && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.VOLUME_BAR))
+            setBinaryEnabled(iosControlsToggle, subActive && extendedReady && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.IOS_CONTROLS))
+            setBinaryEnabled(sharingToggle, subActive && extendedReady && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.SHARING))
+            setBinaryEnabled(downloadsToggle, subActive && extendedReady && !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.CONTENT_DOWNLOADS))
         }
 
         body.addView(binaryChoice(
@@ -626,7 +1922,7 @@ internal object TcrrryLyricsSettingsUi {
         val initialSnap = coordinator.kifraneiConflictSnapshot(activity)
         val body = card(activity).apply { addView(title(activity, "智能混音（自动过渡）", 20f)) }
 
-        if (!coordinator.isKifraneiSupported()) {
+        if (!coordinator.isKifraneiExtendedSupported()) {
             body.addView(
                 label(activity, "当前 Apple Music 版本暂未适配智能混音", 12.5f, colors.secondary),
                 fullMargin(activity, 8),
@@ -670,7 +1966,7 @@ internal object TcrrryLyricsSettingsUi {
         fun refreshAutoControls() {
             val cfg = coordinator.kifraneiConfig(activity)
             val snap = coordinator.kifraneiConflictSnapshot(activity)
-            val autoUnlocked = coordinator.isKifraneiSupported() &&
+            val autoUnlocked = coordinator.isKifraneiExtendedSupported() &&
                 !snap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.AUTO_TRANSITION)
             setBinaryEnabled(autoTransitionToggle, autoUnlocked)
             setBinaryEnabled(autoShowQueueBtnToggle, autoUnlocked)
@@ -850,15 +2146,14 @@ internal object TcrrryLyricsSettingsUi {
             }, fullMargin(activity, 16))
 
             val fastProgressInit = kotlin.math.round((cfg.fastSpeed - 1.25f) / 0.25f).toInt().coerceIn(0, 7)
-            body.addView(SeekBar(activity).apply {
+            body.addView(settingsSlider(activity).apply {
                 max = 7
                 progress = fastProgressInit
                 isEnabled = subUnlocked
                 alpha = if (subUnlocked) 1f else .45f
-                progressTintList = ColorStateList.valueOf(colors.primary)
-                progressBackgroundTintList = ColorStateList.valueOf(colors.outline)
-                thumbTintList = ColorStateList.valueOf(colors.text)
-                splitTrack = false
+
+
+
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                         val speed = 1.25f + progress * 0.25f
@@ -908,15 +2203,14 @@ internal object TcrrryLyricsSettingsUi {
             }, fullMargin(activity, 16))
 
             val slowProgressInit = kotlin.math.round((cfg.slowSpeed - 0.50f) / 0.05f).toInt().coerceIn(0, 8)
-            body.addView(SeekBar(activity).apply {
+            body.addView(settingsSlider(activity).apply {
                 max = 8
                 progress = slowProgressInit
                 isEnabled = subUnlocked
                 alpha = if (subUnlocked) 1f else .45f
-                progressTintList = ColorStateList.valueOf(colors.primary)
-                progressBackgroundTintList = ColorStateList.valueOf(colors.outline)
-                thumbTintList = ColorStateList.valueOf(colors.text)
-                splitTrack = false
+
+
+
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                         val speed = 0.50f + progress * 0.05f
@@ -999,12 +2293,25 @@ internal object TcrrryLyricsSettingsUi {
             setLineSpacing(0f, 1.25f)
             setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
         }
-        val logScroll = android.widget.ScrollView(activity).apply {
+        val logScroll = object : android.widget.ScrollView(activity) {
+            override fun draw(canvas: android.graphics.Canvas) {
+                val saved = canvas.save()
+                canvas.clipRect(0, 0, width, height)
+                try {
+                    super.draw(canvas)
+                } finally {
+                    canvas.restoreToCount(saved)
+                }
+            }
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(activity, 250),
             ).apply { topMargin = dp(activity, 10) }
             background = shape(activity, colors.raised, 14, colors.outline)
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
             isVerticalScrollBarEnabled = true
             isNestedScrollingEnabled = true
             addView(
@@ -1285,7 +2592,7 @@ internal object TcrrryLyricsSettingsUi {
         fun reloadPlaylists() {
             if (closed || busy) return
             if (!coordinator.is1626Supported()) {
-                statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626）"
+                statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626 与 7.1.0-beta / 1629）"
                 updateBusy(false)
                 return
             }
@@ -1604,7 +2911,7 @@ internal object TcrrryLyricsSettingsUi {
         dialog.show()
     }
 
-    private fun showCacheSettings(activity: Activity) {
+    private fun showCacheSettings(activity: Activity, onChanged: () -> Unit = {}) {
         val storage = com.tcrrry.lyrics.engine.hook.LyricsCacheStorage
         val body = card(activity).apply { addView(title(activity, "歌词缓存", 20f)) }
         val value = title(activity, "", 17f)
@@ -1617,37 +2924,50 @@ internal object TcrrryLyricsSettingsUi {
         fun updateUsage(bytes: Long) {
             usage.text = String.format(Locale.getDefault(), "已使用 %.1f MB", bytes / (1024.0 * 1024.0))
         }
-        body.addView(SeekBar(activity).apply {
+        body.addView(settingsSlider(activity).apply {
             max = storage.MAX_MB / 16
             progress = storage.limitMb(activity) / 16
-            progressTintList = ColorStateList.valueOf(SettingsUiTheme.colors(activity).primary)
-            thumbTintList = progressTintList
+
+
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) { if (fromUser) value.text = capacity(progress * 16) }
                 override fun onStartTrackingTouch(bar: SeekBar?) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar?) {
                     storage.setLimitMb(activity, (bar?.progress ?: 4) * 16)
+                    onChanged()
                     worker.execute { val remaining = storage.trim(activity); handler.post { if (!activity.isFinishing) updateUsage(remaining) } }
                 }
             })
         }, fullMargin(activity, 10))
         body.addView(usage, fullMargin(activity, 8))
+        val details = action(activity, "缓存详情") {
+            showCacheDetailDialog(activity) { remaining ->
+                if (!activity.isFinishing) {
+                    updateUsage(remaining)
+                    onChanged()
+                }
+            }
+        }
+        body.addView(details, fullMargin(activity, 16))
         val clear = action(activity, "清理歌词缓存") {}
         clear.setOnClickListener {
             clear.isEnabled = false
             worker.execute {
                 val remaining = storage.clear(activity)
+                com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.clearIndexCache()
                 handler.post {
                     if (!activity.isFinishing) {
-                        updateUsage(remaining); clear.isEnabled = true
+                        updateUsage(remaining)
+                        onChanged()
+                        clear.isEnabled = true
                         toast(activity, if (remaining == 0L) "歌词缓存已清理" else "部分缓存未能清理，请稍后重试")
                     }
                 }
             }
         }
-        body.addView(clear, fullMargin(activity, 16))
+        body.addView(clear, fullMargin(activity, 10))
         worker.execute { val bytes = storage.bytes(activity); handler.post { if (!activity.isFinishing) updateUsage(bytes) } }
-        bubbleDialog(activity, body, compact = true).apply { setOnDismissListener { worker.shutdown() } }.show()
+        bubbleDialog(activity, body, compact = true).apply { setOnDismissListener { worker.shutdown(); onChanged() } }.show()
     }
 
     private fun maybeShowFirstRunGuide(activity: Activity, parent: View) {
@@ -1780,14 +3100,13 @@ internal object TcrrryLyricsSettingsUi {
                 12f, SettingsUiTheme.colors(activity).secondary), fullMargin(activity, 5))
             val value = label(activity, "辉光灵敏度：${current.lyricGlowSensitivity}%", 14f, SettingsUiTheme.colors(activity).text)
             addView(value, fullMargin(activity, 12))
-            val sensitivity = SeekBar(activity).apply {
+            val sensitivity = settingsSlider(activity).apply {
                 max = ModuleSettings.MAX_LYRIC_GLOW_SENSITIVITY - ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY
                 progress = current.lyricGlowSensitivity.coerceIn(ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY, ModuleSettings.MAX_LYRIC_GLOW_SENSITIVITY) - ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY
                 contentDescription = "辉光灵敏度"
-                progressTintList = ColorStateList.valueOf(SettingsUiTheme.colors(activity).primary)
-                progressBackgroundTintList = ColorStateList.valueOf(SettingsUiTheme.colors(activity).outline)
-                thumbTintList = ColorStateList.valueOf(SettingsUiTheme.colors(activity).text)
-                splitTrack = false
+
+
+
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
                         value.text = "辉光灵敏度：${progress + ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY}%"
@@ -1837,7 +3156,7 @@ internal object TcrrryLyricsSettingsUi {
     internal fun offsetSlider(activity: Activity, id: Long, source: String?, value: TextView,
         tracking: (Boolean) -> Unit = {}): SeekBar {
         val offset = source?.let { CurrentLyricsSourceStatus.offsetMs(activity, id, it) } ?: 0
-        val bar = SeekBar(activity)
+        val bar = settingsSlider(activity)
         val applyOffset = Runnable {
             if (source == null || id <= 0L) return@Runnable
             CurrentLyricsSourceStatus.refreshSilently(id)
@@ -1845,11 +3164,10 @@ internal object TcrrryLyricsSettingsUi {
         return bar.apply {
             max = 100
             progress = offset / 100 + 50
-            progressTintList = ColorStateList.valueOf(SettingsUiTheme.colors(activity).primary)
-            progressBackgroundTintList = ColorStateList.valueOf(SettingsUiTheme.colors(activity).outline)
-            thumbTintList = ColorStateList.valueOf(SettingsUiTheme.colors(activity).text)
+
+
+
             isEnabled = id > 0L && source in LyricsSourceMenuPolicy.thirdPartySources
-            splitTrack = false
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     val next = (progress - 50) * 100
@@ -2359,10 +3677,10 @@ internal object TcrrryLyricsSettingsUi {
             addView(body)
         }
         val glass = runCatching {
-            check(com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1609L,1613L,1614L,1622L,1626L))
-            check(Build.VERSION.SDK_INT >= 33)
+            check(supportsSettingsGlass())
             val plate = SettingsFrostedView(activity)
-            val backdrop: SettingsPanelBackdrop = hostSurface?.let(::SettingsHostBackdrop) ?: SettingsGlassBackdrop(activity, plate)
+            val backdrop: SettingsPanelBackdrop = hostSurface?.let { SettingsHostBackdrop(it, activity, plate) }
+                ?: SettingsGlassBackdrop(activity, plate)
             plate.backdrop = backdrop
             plate to backdrop
         }.getOrNull()
@@ -2461,7 +3779,7 @@ internal object TcrrryLyricsSettingsUi {
                     val host = if (hasSelection(body)) runCatching {
                         Class.forName("com.kyant.backdrop.catalog.components.LiquidBottomTabsKt", false,
                             SettingsGlassHostView::class.java.classLoader)
-                        SettingsGlassHostView(settingsGlassContext(activity))
+                        SettingsGlassHostView(settingsGlassContext(activity, dark = palette.dark))
                     }.getOrElse {
                         android.util.Log.w("TcrrrySettings", "Liquid selection unavailable; retaining native controls", it)
                         null
@@ -2524,7 +3842,7 @@ internal object TcrrryLyricsSettingsUi {
         isEnabled = enabled
         minimumHeight = dp(activity, 52)
         setPadding(dp(activity, 4), 0, dp(activity, 4), 0)
-        thumbTintList = ColorStateList.valueOf(SettingsUiTheme.colors(activity).text)
+
         trackTintList = ColorStateList.valueOf(if (checked) SettingsUiTheme.colors(activity).primary
             else SettingsUiTheme.colors(activity).outline)
         SettingsGlassMaterial.mark(this, SettingsGlassKind.Button)
@@ -2673,6 +3991,442 @@ internal object TcrrryLyricsSettingsUi {
         val dialog = bubbleDialog(activity, body, compact = true)
         body.addView(action(activity, "关闭") { dialog.dismiss() }, fullMargin(activity, 12))
         dialog.show()
+    }
+
+    private fun checkLyricsSourcesAction(activity: Activity): TextView =
+        action(activity, "检测歌词源") {
+            showLyricsSourceDiagnostics(activity)
+        }
+
+    private fun showLyricsSourceDiagnostics(activity: Activity) {
+        val colors = SettingsUiTheme.colors(activity)
+        val handler = com.tcrrry.lyrics.plugin.PluginHandler()
+        val worker = com.tcrrry.lyrics.plugin.PluginExecutors.newSingleThreadExecutor()
+        val body = card(activity)
+        body.addView(title(activity, "歌词源健康检测", 20f))
+        body.addView(
+            label(activity, "测试曲目：Lemon - 米津玄师（检测 QQ音乐 与 网易云音乐）", 12.5f, colors.secondary),
+            fullMargin(activity, 6),
+        )
+        val statusSummary = label(activity, "正在检测网络连通性与逐字解析能力…", 13f, colors.secondary)
+        body.addView(statusSummary, fullMargin(activity, 10))
+        val resultsBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutTransition = android.animation.LayoutTransition()
+        }
+        body.addView(resultsBox, fullMargin(activity, 10))
+
+        lateinit var runCheck: () -> Unit
+        val retryBtn = action(activity, "重新检测") { runCheck() }
+        val closeBtn = action(activity, "关闭", emphasized = true) {}
+        val footer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 18), dp(activity, 10), dp(activity, 18), dp(activity, 16))
+            addView(pairedActions(activity, retryBtn, closeBtn))
+        }
+        val dialog = bubbleDialog(activity, body, footer = footer, compact = true).apply {
+            setOnDismissListener { worker.shutdownNow() }
+        }
+        closeBtn.setOnClickListener { dialog.dismiss() }
+
+        runCheck = {
+            retryBtn.isEnabled = false
+            retryBtn.alpha = .45f
+            statusSummary.text = "正在并行检测搜索与逐字接口…"
+            statusSummary.setTextColor(colors.secondary)
+            resultsBox.removeAllViews()
+            worker.execute {
+                val report = com.tcrrry.lyrics.sources.DirectLyricsRepository().probeLyricsSources()
+                handler.post {
+                    if (activity.isFinishing || activity.isDestroyed || !dialog.isShowing) return@post
+                    retryBtn.isEnabled = true
+                    retryBtn.alpha = 1f
+                    val okCount = report.items.count { it.status == com.tcrrry.lyrics.sources.DirectLyricsRepository.SourceProbeStatus.OK }
+                    val failCount = report.items.count { it.status == com.tcrrry.lyrics.sources.DirectLyricsRepository.SourceProbeStatus.FAILED }
+                    statusSummary.text = "检测完成：${okCount}/${report.items.size} 项正常" +
+                        if (failCount > 0) "（$failCount 项异常）" else ""
+                    statusSummary.setTextColor(colors.text)
+                    resultsBox.removeAllViews()
+                    val glassFill = if (colors.dark) 0x22FFFFFF else 0xB8FFFFFF.toInt()
+                    val glassStroke = if (colors.dark) 0x36FFFFFF else 0x1F000000
+                    report.items.forEachIndexed { index, item ->
+                        val (badgeText, badgeColor, badgeBg) = when (item.status) {
+                            com.tcrrry.lyrics.sources.DirectLyricsRepository.SourceProbeStatus.OK ->
+                                Triple("正常", 0xFF30D158.toInt(), 0x2630D158)
+                            com.tcrrry.lyrics.sources.DirectLyricsRepository.SourceProbeStatus.DEGRADED ->
+                                Triple("降级", 0xFFFF9F0A.toInt(), 0x26FF9F0A)
+                            com.tcrrry.lyrics.sources.DirectLyricsRepository.SourceProbeStatus.FAILED ->
+                                Triple("异常", 0xFFFF453A.toInt(), 0x26FF453A)
+                        }
+                        val cardView = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                            background = shape(activity, glassFill, 14, glassStroke)
+                            SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+                            alpha = 0f
+                            translationY = dp(activity, 10).toFloat()
+                            val header = LinearLayout(activity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                addView(title(activity, item.name, 14.5f),
+                                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                                addView(label(activity, "${item.latencyMs} ms", 11.5f, colors.secondary).apply {
+                                    setPadding(0, 0, dp(activity, 8), 0)
+                                })
+                                addView(TextView(activity).apply {
+                                    text = badgeText
+                                    textSize = 11.5f
+                                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                                    setTextColor(badgeColor)
+                                    setPadding(dp(activity, 8), dp(activity, 3), dp(activity, 8), dp(activity, 3))
+                                    background = shape(activity, badgeBg, 10, badgeColor and 0x00FFFFFF or (0x44 shl 24))
+                                })
+                            }
+                            addView(header)
+                            addView(label(activity, item.detail, 12.5f, colors.secondary), fullMargin(activity, 5))
+                        }
+                        resultsBox.addView(cardView, fullMargin(activity, if (index == 0) 0 else 8))
+                        cardView.animate()
+                            .alpha(1f)
+                            .translationY(0f)
+                            .setDuration(220L)
+                            .setStartDelay(index * 45L)
+                            .setInterpolator(android.view.animation.DecelerateInterpolator())
+                            .start()
+                    }
+                }
+            }
+        }
+        dialog.show()
+        runCheck()
+    }
+
+    private fun showCacheDetailDialog(activity: Activity, onUsageChanged: (Long) -> Unit) {
+        val colors = SettingsUiTheme.colors(activity)
+        val handler = com.tcrrry.lyrics.plugin.PluginHandler()
+        val worker = com.tcrrry.lyrics.plugin.PluginExecutors.newSingleThreadExecutor()
+        val dateFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+        val body = card(activity)
+        body.addView(title(activity, "歌词缓存管理", 20f))
+        val summaryView = label(activity, "正在扫描已缓存歌词…", 13f, colors.secondary)
+        body.addView(summaryView, fullMargin(activity, 6))
+
+        val searchInput = field(activity, "搜索歌名、歌手、来源、逐字/译文/注音或 ID").apply {
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+        }
+        val clearQueryBtn = TextView(activity).apply {
+            text = "清除"
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(colors.primary)
+            setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 10), dp(activity, 6))
+            background = shape(activity, colors.raised, 10, colors.outline)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { searchInput.setText("") }
+        }
+        val searchRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(searchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(clearQueryBtn, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 8) })
+        }
+        body.addView(searchRow, fullMargin(activity, 12))
+
+        val listBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        body.addView(listBox, fullMargin(activity, 12))
+
+        val pageSize = 40
+        var visibleLimit = pageSize
+        var isLoading = true
+        var scannedCount = 0
+        var totalCount = 0
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        var allEntries = emptyList<com.tcrrry.lyrics.engine.hook.CachedLyricEntry>()
+        val clearAllBtn = action(activity, "清空全部", emphasized = true) {}
+        val closeBtn = action(activity, "关闭") {}
+        val footer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 18), dp(activity, 10), dp(activity, 18), dp(activity, 16))
+            addView(pairedActions(activity, clearAllBtn, closeBtn))
+        }
+        val dialog = bubbleDialog(activity, body, footer = footer, fixedHeight = true).apply {
+            setOnDismissListener {
+                cancelled.set(true)
+                handler.removeCallbacksAndMessages(null)
+                worker.shutdownNow()
+            }
+        }
+        closeBtn.setOnClickListener { dialog.dismiss() }
+
+        fun makeBadge(text: String, accent: Boolean = false): TextView = TextView(activity).apply {
+            this.text = text
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (accent) colors.primary else colors.secondary)
+            setPadding(dp(activity, 7), dp(activity, 2), dp(activity, 7), dp(activity, 2))
+            val bg = if (accent) (colors.primary and 0x00FFFFFF) or (0x20 shl 24)
+            else if (colors.dark) 0x20FFFFFF else 0x12000000
+            val stroke = if (accent) (colors.primary and 0x00FFFFFF) or (0x44 shl 24)
+            else colors.outline
+            background = shape(activity, bg, 8, stroke)
+        }
+
+        fun updateSummary(filteredCount: Int) {
+            val totalBytes = allEntries.sumOf { it.sizeBytes }
+            val query = searchInput.text?.toString()?.trim().orEmpty()
+            summaryView.text = when {
+                isLoading && allEntries.isEmpty() -> "正在扫描已缓存歌词…"
+                isLoading && totalCount > 0 -> {
+                    val progress = "正在加载缓存（$scannedCount / $totalCount）"
+                    if (query.isNotEmpty()) "$progress · 当前匹配 $filteredCount 首"
+                    else "$progress · 已加载 ${allEntries.size} 首（点击可预览）"
+                }
+                allEntries.isEmpty() -> "暂无已保存的歌词缓存"
+                query.isNotEmpty() -> "匹配 $filteredCount / ${allEntries.size} 首 · 总计 ${com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.formatSize(totalBytes)}"
+                else -> "共 ${allEntries.size} 首缓存 · 占用 ${com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.formatSize(totalBytes)}（点击可预览）"
+            }
+            clearAllBtn.isEnabled = allEntries.isNotEmpty()
+            clearAllBtn.alpha = if (allEntries.isNotEmpty()) 1f else .45f
+        }
+
+        fun renderList(animateRows: Boolean) {
+            val query = searchInput.text?.toString().orEmpty()
+            val matches = com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.filterEntries(allEntries, query)
+            updateSummary(matches.size)
+            listBox.removeAllViews()
+            if (matches.isEmpty()) {
+                listBox.addView(label(
+                    activity,
+                    when {
+                        isLoading -> "正在扫描缓存目录…"
+                        allEntries.isEmpty() -> "当前没有缓存条目，播放歌曲并匹配歌词后会显示在这里"
+                        else -> "没有找到与 \"$query\" 匹配的歌词缓存"
+                    },
+                    13.5f,
+                    colors.secondary,
+                ).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(dp(activity, 12), dp(activity, 28), dp(activity, 12), dp(activity, 28))
+                })
+                return
+            }
+            val shown = matches.take(visibleLimit)
+            val rowFill = if (colors.dark) 0x20FFFFFF else 0xC4FFFFFF.toInt()
+            val rowStroke = if (colors.dark) 0x36FFFFFF else 0x1F000000
+            shown.forEachIndexed { index, entry ->
+                lateinit var rowCard: LinearLayout
+                val deleteBtn = TextView(activity).apply {
+                    text = "删除"
+                    textSize = 12f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextColor(0xFFFF453A.toInt())
+                    setPadding(dp(activity, 11), dp(activity, 5), dp(activity, 11), dp(activity, 5))
+                    background = shape(activity, 0x20FF453A, 10, 0x55FF453A)
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        isEnabled = false
+                        rowCard.animate()
+                            .alpha(0f)
+                            .translationX(-dp(activity, 24).toFloat())
+                            .setDuration(180L)
+                            .setInterpolator(android.view.animation.AccelerateInterpolator())
+                            .withEndAction {
+                                worker.execute {
+                                    val remaining = com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.deleteEntry(activity, entry.appleMusicId)
+                                    handler.post {
+                                        if (activity.isFinishing || activity.isDestroyed) return@post
+                                        allEntries = allEntries.filterNot { it.appleMusicId == entry.appleMusicId }
+                                        onUsageChanged(remaining)
+                                        renderList(animateRows = false)
+                                        toast(activity, "已删除「${entry.title}」的缓存")
+                                    }
+                                }
+                            }
+                            .start()
+                    }
+                }
+                rowCard = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                    background = shape(activity, rowFill, 14, rowStroke)
+                    SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+                    isClickable = true
+                    isFocusable = true
+                    if (animateRows && index < 14) {
+                        alpha = 0f
+                        translationY = dp(activity, 8).toFloat()
+                    }
+                    val topRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        val nameBox = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            addView(title(activity, entry.title, 15f).apply {
+                                maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                            })
+                            val metaParts = listOfNotNull(
+                                entry.artist.takeIf(String::isNotBlank),
+                                entry.source,
+                                com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.formatSize(entry.sizeBytes),
+                                dateFormat.format(Date(entry.lastModifiedMs)),
+                            ).joinToString(" · ")
+                            addView(label(activity, metaParts, 12f, colors.secondary).apply {
+                                maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                            }, fullMargin(activity, 2))
+                        }
+                        addView(nameBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(activity, 10)
+                        })
+                        addView(deleteBtn)
+                    }
+                    addView(topRow)
+
+                    val badges = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        addView(makeBadge(if (entry.isWordTimed) "逐字 ${entry.lineCount}行" else "逐行 ${entry.lineCount}行", accent = entry.isWordTimed))
+                        if (entry.hasTranslation) {
+                            addView(makeBadge("译文", accent = true), LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 6) })
+                        }
+                        if (entry.hasPronunciation) {
+                            addView(makeBadge("注音", accent = true), LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 6) })
+                        }
+                        addView(makeBadge("ID ${entry.appleMusicId}"), LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 6) })
+                    }
+                    addView(badges, fullMargin(activity, 7))
+                    if (entry.previewLine.isNotBlank()) {
+                        addView(label(activity, entry.previewLine, 12f, colors.muted).apply {
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        }, fullMargin(activity, 5))
+                    }
+                    setOnClickListener {
+                        worker.execute {
+                            val preview = com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.readPreview(activity, entry.appleMusicId)
+                            handler.post {
+                                if (activity.isFinishing || activity.isDestroyed) return@post
+                                val detailBody = card(activity).apply {
+                                    addView(title(activity, entry.title, 19f))
+                                    val sub = listOfNotNull(
+                                        entry.artist.takeIf(String::isNotBlank),
+                                        entry.source,
+                                        "ID ${entry.appleMusicId}",
+                                        com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.formatSize(entry.sizeBytes),
+                                    ).joinToString(" · ")
+                                    addView(label(activity, sub, 12.5f, colors.secondary), fullMargin(activity, 4))
+                                    addView(label(activity, preview, 13f, colors.text).apply {
+                                        setTextIsSelectable(true)
+                                    }, fullMargin(activity, 12))
+                                }
+                                val previewDialog = bubbleDialog(activity, detailBody, compact = true)
+                                val previewDel = action(activity, "删除此缓存") {
+                                    previewDialog.dismiss()
+                                    worker.execute {
+                                        val remaining = com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.deleteEntry(activity, entry.appleMusicId)
+                                        handler.post {
+                                            if (activity.isFinishing || activity.isDestroyed) return@post
+                                            allEntries = allEntries.filterNot { it.appleMusicId == entry.appleMusicId }
+                                            onUsageChanged(remaining)
+                                            renderList(animateRows = false)
+                                            toast(activity, "已删除「${entry.title}」的缓存")
+                                        }
+                                    }
+                                }
+                                val previewClose = action(activity, "关闭", emphasized = true) { previewDialog.dismiss() }
+                                detailBody.addView(pairedActions(activity, previewDel, previewClose), fullMargin(activity, 14))
+                                previewDialog.show()
+                            }
+                        }
+                    }
+                }
+                listBox.addView(rowCard, fullMargin(activity, if (index == 0) 0 else 9))
+                if (animateRows && index < 14) {
+                    rowCard.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(200L)
+                        .setStartDelay(index * 24L)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator())
+                        .start()
+                }
+            }
+            val remainingCount = matches.size - shown.size
+            if (remainingCount > 0) {
+                listBox.addView(action(activity, "显示更多（还有 $remainingCount 首）") {
+                    visibleLimit += pageSize
+                    renderList(animateRows = false)
+                }, fullMargin(activity, 12))
+            }
+        }
+
+        val searchRunnable = Runnable {
+            visibleLimit = pageSize
+            renderList(animateRows = false)
+        }
+        searchInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                val hasText = !s.isNullOrEmpty()
+                clearQueryBtn.visibility = if (hasText) View.VISIBLE else View.GONE
+                handler.removeCallbacks(searchRunnable)
+                handler.postDelayed(searchRunnable, 120L)
+            }
+        })
+
+        clearAllBtn.setOnClickListener {
+            if (allEntries.isEmpty()) return@setOnClickListener
+            showConfirmation(
+                activity,
+                "清空全部歌词缓存",
+                "将删除全部 ${allEntries.size} 首歌曲的磁盘歌词与历史匹配记录，确定继续吗？",
+            ) {
+                clearAllBtn.isEnabled = false
+                worker.execute {
+                    val remaining = com.tcrrry.lyrics.engine.hook.LyricsCacheStorage.clear(activity)
+                    com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.clearIndexCache()
+                    handler.post {
+                        if (activity.isFinishing || activity.isDestroyed) return@post
+                        onUsageChanged(remaining)
+                        allEntries = emptyList()
+                        isLoading = false
+                        renderList(animateRows = false)
+                        toast(activity, if (remaining == 0L) "歌词缓存已全部清理" else "部分缓存未能清理，请稍后重试")
+                    }
+                }
+            }
+        }
+
+        dialog.show()
+        worker.execute {
+            com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.listEntriesProgressive(
+                activity,
+                isCancelled = { cancelled.get() },
+            ) { batch, scanned, total, done ->
+                handler.post {
+                    if (cancelled.get() || activity.isFinishing || activity.isDestroyed || !dialog.isShowing) return@post
+                    val firstBatch = allEntries.isEmpty() && batch.isNotEmpty()
+                    val previousSize = allEntries.size
+                    allEntries = batch
+                    scannedCount = scanned
+                    totalCount = total
+                    isLoading = !done
+                    val query = searchInput.text?.toString().orEmpty()
+                    if (firstBatch || done || previousSize < visibleLimit) {
+                        renderList(animateRows = firstBatch)
+                    } else {
+                        val matchCount = com.tcrrry.lyrics.engine.hook.LyricsCacheInspector.filterEntries(batch, query).size
+                        updateSummary(matchCount)
+                    }
+                }
+            }
+        }
     }
 
     private fun reloadAuxiliariesAction(activity: Activity, id: Long, refreshPage: () -> Unit): TextView =
@@ -2845,7 +4599,7 @@ internal object TcrrryLyricsSettingsUi {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(activity, 18), dp(activity, 18), dp(activity, 18), dp(activity, 18))
         val colors = SettingsUiTheme.colors(activity)
-        val glass = com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1609L,1613L,1614L,1622L,1626L)
+        val glass = supportsSettingsGlass()
         val surface = if (glass) colors.surface and 0x00FFFFFF or (0xA6 shl 24) else colors.surface
         background = shape(activity, surface, 18, colors.outline)
         SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)

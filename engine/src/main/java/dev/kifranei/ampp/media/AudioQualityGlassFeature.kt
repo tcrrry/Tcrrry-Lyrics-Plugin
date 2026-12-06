@@ -1,5 +1,6 @@
 package dev.kifranei.ampp.media
 
+import android.app.Dialog
 import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.content.res.Resources
@@ -12,9 +13,30 @@ import android.view.ViewOutlineProvider
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
 internal class AudioQualityGlassFeature {
+
+    internal class DismissHandle(
+        val isDismissing: () -> Boolean,
+        val animate: (() -> Unit) -> Unit,
+    )
+
+    companion object {
+        private val dismissHandlers = WeakHashMap<Dialog, DismissHandle>()
+
+        internal fun registerDismissHandler(dialog: Dialog, handle: DismissHandle) {
+            synchronized(dismissHandlers) { dismissHandlers[dialog] = handle }
+        }
+
+        internal fun unregisterDismissHandler(dialog: Dialog) {
+            synchronized(dismissHandlers) { dismissHandlers.remove(dialog) }
+        }
+
+        internal fun dismissHandler(dialog: Dialog): DismissHandle? =
+            synchronized(dismissHandlers) { dismissHandlers[dialog] }
+    }
 
     fun install(target: AudioQualityDialogTarget): TargetCapabilityInstall {
         if (Build.VERSION.SDK_INT < 33) return TargetCapabilityInstall.Unsupported("完整玻璃折射需要 Android 13+")
@@ -32,7 +54,11 @@ internal class AudioQualityGlassFeature {
         val width = minOf(dp(360), activity.window.decorView.width - dp(32))
         val height = minOf(dp(if (surface.source.isBlank()) 285 else 355), activity.window.decorView.height - dp(96))
         if (width <= 0 || height <= 0) return false
-        val frame = FrameLayout(moduleContext).apply { setPadding(dp(10), dp(10), dp(10), dp(10)) }
+        val frame = FrameLayout(moduleContext).apply {
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            clipChildren = false
+            clipToPadding = false
+        }
         val glass = PluginGlassHostView(moduleContext, bleedDp = 0).apply {
             // Match the Compose RoundedCornerShape(32.dp) so host highlight/shadow cannot square the corners.
             outlineProvider = object : ViewOutlineProvider() {
@@ -44,11 +70,20 @@ internal class AudioQualityGlassFeature {
             clipToOutline = true
         }
         frame.addView(glass, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val motion = GlassPopupMotion.Controller(
+            GlassPopupMotion.Style.CENTER_CARD,
+            glass,
+            scrim = null,
+            scrimMaxAlpha = 0,
+        )
         // Same live PixelCopy path as the more menu so animated player chrome keeps sampling.
         val backdrop = DialogWindowBackdrop(activity, glass, live = true)
         var tree: ViewTreeObserver? = null
         val preDraw = ViewTreeObserver.OnPreDrawListener {
             backdrop.refreshPosition()
+            if (!motion.isDismissing && glass.width > 0 && glass.height > 0) {
+                motion.revealIfNeeded(glass.width, glass.height)
+            }
             true
         }
         glass.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
@@ -56,6 +91,8 @@ internal class AudioQualityGlassFeature {
                 tree = view.viewTreeObserver.also { it.addOnPreDrawListener(preDraw) }
             }
             override fun onViewDetachedFromWindow(view: View) {
+                motion.cancel()
+                unregisterDismissHandler(dialog)
                 tree?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
                 tree = null
                 backdrop.close()
@@ -69,6 +106,8 @@ internal class AudioQualityGlassFeature {
         glass.content { GlassAudioQualityCard(backdrop, surface.badge, surface.title.toString(), surface.encoding.toString(),
             surface.source.toString(), settingsLabel, surface.doneLabel.toString(), surface.openSettings, surface.done) }
         fun restore() {
+            motion.cancel()
+            unregisterDismissHandler(dialog)
             nativeContent.removeAllViews()
             nativeChildren.forEach { child -> (child.parent as? ViewGroup)?.removeView(child); nativeContent.addView(child) }
             window.setBackgroundDrawable(background)
@@ -81,6 +120,14 @@ internal class AudioQualityGlassFeature {
                 if (activity.isFinishing || activity.isDestroyed) { backdrop.close(); return@capture }
                 if (!ready) { restore(); return@capture }
                 runCatching {
+                    motion.prepareHidden()
+                    registerDismissHandler(
+                        dialog,
+                        DismissHandle(
+                            isDismissing = { motion.isDismissing },
+                            animate = { onEnd -> motion.conceal(onEnd) },
+                        ),
+                    )
                     window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                     window.setContentView(frame)
                     window.setLayout(width, height)

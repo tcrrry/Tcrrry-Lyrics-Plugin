@@ -109,4 +109,20 @@ class SettingsHostSurfaceAndroidTest {
         page.close()
         activity.finish()
     }
+
+    @Test fun hostBackdropDisablesStaticWindowCopyAndServesOpaqueBaseDirectly() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+        val consumer = View(activity)
+        val backdrop = SettingsHostBackdrop(Color.BLACK, activity, consumer)
+        try {
+            assertFalse(backdrop.isCoordinatesDependent)
+            assertSame(backdrop, backdrop.glassBackdrop)
+            var ready = false
+            backdrop.capture { ready = it }
+            assertTrue(ready)
+        } finally {
+            backdrop.close()
+            activity.finish()
+        }
+    }
 }

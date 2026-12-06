@@ -1,0 +1,15 @@
+services:
+  listen-together:
+    build: .
+    container_name: tcrrry-listen-together
+    restart: unless-stopped
+    environment:
+      LISTEN_TOGETHER_HOST: "0.0.0.0"
+      LISTEN_TOGETHER_PORT: "8768"
+    ports:
+      - "8768:8768"
+
+# 若本机已有域名并希望一条命令自动签发 HTTPS / wss:// 证书，可使用 Caddy 反向代理：
+# your-domain.example {
+#   reverse_proxy /group/* 127.0.0.1:8768
+# }

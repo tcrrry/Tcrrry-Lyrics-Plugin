@@ -8,10 +8,11 @@ internal class AutoLyricsCachePolicy(qualityFirst: Boolean, smoothShortUnits: Bo
         .digest("$qualityFirst|$smoothShortUnits|$options".toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
     private val marker = "<!--tcrrry-cache-policy-v1:$hash-->"
-    fun matches(ttml: String): Boolean = marker in ttml.take(2048)
+    fun matches(ttml: String): Boolean = marker in ttml.take(HEADER_SCAN_CHARS)
     fun stamp(ttml: String): String = insertHeaderComment(strip(ttml), marker)
 
     companion object {
+        private const val HEADER_SCAN_CHARS = 8192
         private val markerPattern = Regex("<!--tcrrry-cache-policy-v1:[0-9a-f]{64}-->")
         private val sourcePattern = Regex("<!--tcrrry-cache-source:(.*?)-->")
         private val enrichmentPattern = Regex("<!--tcrrry-enrichment-complete=(true|false)-->")
@@ -30,7 +31,7 @@ internal class AutoLyricsCachePolicy(qualityFirst: Boolean, smoothShortUnits: Bo
         }
 
         fun readSource(ttml: String): String? =
-            sourcePattern.find(ttml.take(2048))?.groupValues?.get(1)?.takeIf(String::isNotBlank)
+            sourcePattern.find(ttml.take(HEADER_SCAN_CHARS))?.groupValues?.get(1)?.takeIf(String::isNotBlank)
 
         fun stampEnrichmentComplete(ttml: String, complete: Boolean): String {
             val clean = enrichmentPattern.replace(ttml, "")
@@ -52,6 +53,6 @@ internal class AutoLyricsCachePolicy(qualityFirst: Boolean, smoothShortUnits: Bo
         }
 
         fun isEnrichmentIncomplete(ttml: String): Boolean =
-            enrichmentPattern.find(ttml.take(2048))?.groupValues?.get(1) == "false"
+            enrichmentPattern.find(ttml.take(HEADER_SCAN_CHARS))?.groupValues?.get(1) == "false"
     }
 }

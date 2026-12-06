@@ -1,5 +1,6 @@
 package com.tcrrry.lyrics.engine.hook
 
+import android.app.Activity
 import android.content.ContextWrapper
 import android.content.res.Resources
 import android.view.View
@@ -13,6 +14,7 @@ import dev.amenhancer.plugin.api.PluginCall
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -104,20 +106,21 @@ class NativeLyricsAuxiliaryControlsTest {
         assertEquals(0, page.o1.translation.events)
     }
     @Test fun firstPopupGetsAllFourRowsWithoutEarlierAnchorRegistrationAndAllOverloadsAreCovered() {
-        val app = RuntimeEnvironment.getApplication()
-        val resources = object : Resources(app.assets, app.resources.displayMetrics, app.resources.configuration) {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val resources = object : Resources(activity.assets, activity.resources.displayMetrics, activity.resources.configuration) {
             override fun getIdentifier(name: String?, type: String?, pkg: String?): Int = when (name) {
                 "translations_button" -> 100
                 "translations_popup_menu" -> 101
                 else -> 0
             }
         }
-        val context = object : ContextWrapper(app) { override fun getResources() = resources }
+        val context = object : ContextWrapper(activity) { override fun getResources() = resources }
         val menu = LinearLayout(context).apply { id = 101; orientation = LinearLayout.VERTICAL }
         repeat(2) { menu.addView(TextView(context).apply { text = if (it == 0) "显示发音" else "显示翻译" }) }
         val popup = PopupWindow(menu)
         val button = View(context).apply { id = 100 }
-        NativeLyricsSourceMenu.installPopupHooks({ 123L }, {})
+        var openedSettingsCount = 0
+        NativeLyricsSourceMenu.installPopupHooks({ 123L }, { openedSettingsCount++ })
         val methods = TestPluginContext.current.callbacks.keys.filter { it.name == "showAsDropDown" }
         assertEquals(setOf(1, 3, 4), methods.map { it.parameterCount }.toSet())
         for (method in methods) {
@@ -128,9 +131,39 @@ class NativeLyricsAuxiliaryControlsTest {
             }
             val hook = requireNotNull(TestPluginContext.current.callbacks[method])
             val call = PluginCall(method, popup, args, null, null)
-            hook.before(call); hook.after(call)
-            assertEquals(4, menu.childCount)
+            hook.before(call)
+            val lateHostRow = TextView(context).apply {
+                text = "歌词菜单"
+                tag = Any()
+            }
+            menu.addView(lateHostRow)
+            hook.after(call)
+            assertEquals(6, menu.childCount)
+            assertEquals(View.VISIBLE, menu.getChildAt(0).visibility)
+            assertEquals(View.VISIBLE, menu.getChildAt(1).visibility)
+            for (hiddenIndex in 2..5) {
+                assertEquals(View.GONE, menu.getChildAt(hiddenIndex).visibility)
+            }
+            val splitRow = menu.getChildAt(1) as LinearLayout
+            val moreButton = splitRow.getChildAt(0) as TextView
+            val settingsButton = splitRow.getChildAt(1) as TextView
+            assertEquals("更多", moreButton.text.toString())
+            assertEquals("插件设置", settingsButton.text.toString())
+            moreButton.performClick()
+            assertEquals("收起", moreButton.text.toString())
+            for (shownIndex in 2..5) {
+                assertEquals(View.VISIBLE, menu.getChildAt(shownIndex).visibility)
+            }
+            assertSame(lateHostRow, menu.getChildAt(5))
+            moreButton.performClick()
+            assertEquals("更多", moreButton.text.toString())
+            for (hiddenIndex in 2..5) {
+                assertEquals(View.GONE, menu.getChildAt(hiddenIndex).visibility)
+            }
+            settingsButton.performClick()
+            menu.removeView(lateHostRow)
         }
+        assertEquals(methods.size, openedSettingsCount)
     }
     @Test fun ownedControlsToggleNativePersistedSelectionAndKeepPopupWidthAndCleanup() {
         val app = RuntimeEnvironment.getApplication(); val page = PlayerLyricsViewFragment()
@@ -202,6 +235,138 @@ class NativeLyricsAuxiliaryControlsTest {
         } finally {
             NativeLyricsAuxiliaryControls.documentFallback = null
         }
+    }
+
+    @Test fun host1629ResolvesUpdatedAuxiliaryPredicatesSetterAndAdapterField() {
+        assertEquals("h7c", NativeLyricsAuxiliaryControls.setterClassName(host1629 = true))
+        assertEquals("j0", NativeLyricsAuxiliaryControls.adapterFieldName(host1629 = true))
+        assertEquals(listOf("r2" to true, "s2" to false), NativeLyricsAuxiliaryControls.predicateMethodNames(host1629 = true))
+        assertEquals("G2", NativeLyricsAuxiliaryControls.availabilityEvaluatorName(host1629 = true))
+
+        assertEquals("ja.i0", NativeLyricsAuxiliaryControls.setterClassName(host1629 = false))
+        assertEquals("p0", NativeLyricsAuxiliaryControls.adapterFieldName(host1629 = false))
+        assertEquals(listOf("t2" to true, "u2" to false), NativeLyricsAuxiliaryControls.predicateMethodNames(host1629 = false))
+        assertEquals("F2", NativeLyricsAuxiliaryControls.availabilityEvaluatorName(host1629 = false))
+    }
+
+    @Test fun maxMenuHeightCapsStrictlyToBelowSpaceWhenSufficientBelowRoomExists() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val metrics = activity.resources.displayMetrics
+        val density = metrics.density
+        val root = android.widget.FrameLayout(activity)
+        val anchor = object : View(activity) {
+            override fun getLocationOnScreen(outLocation: IntArray) {
+                outLocation[0] = (16 * density).toInt()
+                outLocation[1] = (metrics.heightPixels * 0.65f).toInt()
+            }
+        }
+        anchor.layout(0, 0, (40 * density).toInt(), (40 * density).toInt())
+        root.addView(anchor)
+        activity.setContentView(root)
+
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val expectedMax = (metrics.heightPixels - loc[1] - anchor.height - (12 * density).toInt()).coerceAtLeast(0)
+        val computed = NativeLyricsSourceMenu.computeMaxMenuHeightPx(activity, anchor, preferBelow = true)
+        assertTrue("Expected downward cap <= $expectedMax, got $computed", computed <= expectedMax)
+        assertEquals(expectedMax, computed)
+    }
+
+    @Test fun popupPlacesListenChatDirectlyAsRowTwoBeforeSplitMoreSettingsRow() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val resources = object : Resources(activity.assets, activity.resources.displayMetrics, activity.resources.configuration) {
+            override fun getIdentifier(name: String?, type: String?, pkg: String?): Int = when (name) {
+                "translations_button" -> 100
+                "translations_popup_menu" -> 101
+                else -> 0
+            }
+        }
+        val context = object : ContextWrapper(activity) { override fun getResources() = resources }
+        com.tcrrry.lyrics.listentogether.ListenTogetherManager.attach(TestPluginContext.current, playbackSupported = false)
+        try {
+            com.tcrrry.lyrics.listentogether.ListenTogetherManager.processServerMessageForTest(
+                org.json.JSONObject()
+                    .put("type", "welcome")
+                    .put("role", "guest")
+                    .put("selfId", "m2")
+                    .put("code", "123456")
+                    .put("token", "t1234567890123456789012345678901234567890123")
+                    .put("epoch", 0)
+                    .put("shared", false)
+                    .put("online", 2)
+                    .put("hostOnline", true),
+            )
+            val menu = LinearLayout(context).apply { id = 101; orientation = LinearLayout.VERTICAL }
+            repeat(2) { menu.addView(TextView(context).apply { text = if (it == 0) "显示发音" else "显示翻译" }) }
+            val popup = PopupWindow(menu)
+            val button = View(context).apply { id = 100 }
+            NativeLyricsSourceMenu.installPopupHooks({ 123L }, {})
+            val method = TestPluginContext.current.callbacks.keys.first { it.name == "showAsDropDown" && it.parameterCount == 1 }
+            val hook = requireNotNull(TestPluginContext.current.callbacks[method])
+            val call = PluginCall(method, popup, arrayOf(button), null, null)
+            hook.before(call); hook.after(call)
+
+            assertEquals(6, menu.childCount)
+            assertEquals("tcrrry_native_lyrics_source_row", menu.getChildAt(0).tag)
+            assertEquals("tcrrry_listen_chat_row", menu.getChildAt(1).tag)
+            assertEquals("tcrrry_lyrics_split_actions_row", menu.getChildAt(2).tag)
+            assertEquals(View.VISIBLE, menu.getChildAt(0).visibility)
+            assertEquals(View.VISIBLE, menu.getChildAt(1).visibility)
+            assertEquals(View.VISIBLE, menu.getChildAt(2).visibility)
+            for (hiddenIndex in 3..5) {
+                assertEquals(View.GONE, menu.getChildAt(hiddenIndex).visibility)
+            }
+            val splitRow = menu.getChildAt(2) as LinearLayout
+            val moreBtn = splitRow.getChildAt(0) as TextView
+            moreBtn.performClick()
+            assertEquals("收起", moreBtn.text.toString())
+            assertEquals(View.VISIBLE, menu.getChildAt(1).visibility)
+            for (shownIndex in 3..5) {
+                assertEquals(View.VISIBLE, menu.getChildAt(shownIndex).visibility)
+            }
+        } finally {
+            com.tcrrry.lyrics.listentogether.ListenTogetherManager.close()
+        }
+    }
+
+    @Test fun popupWrapsMenuInRoundedGlassContainerAndRestoresOnDismiss() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val resources = object : Resources(activity.assets, activity.resources.displayMetrics, activity.resources.configuration) {
+            override fun getIdentifier(name: String?, type: String?, pkg: String?): Int = when (name) {
+                "translations_button" -> 100
+                "translations_popup_menu" -> 101
+                else -> 0
+            }
+        }
+        val context = object : ContextWrapper(activity) { override fun getResources() = resources }
+        val menu = LinearLayout(context).apply { id = 101; orientation = LinearLayout.VERTICAL }
+        repeat(2) { menu.addView(TextView(context).apply { text = if (it == 0) "显示发音" else "显示翻译" }) }
+        val originalPopupBg = android.graphics.drawable.ColorDrawable(android.graphics.Color.DKGRAY)
+        val popup = PopupWindow(menu).apply {
+            setBackgroundDrawable(originalPopupBg)
+            animationStyle = 42
+        }
+        val button = View(context).apply { id = 100 }
+        NativeLyricsSourceMenu.installPopupHooks({ 123L }, {})
+        val method = TestPluginContext.current.callbacks.keys.first { it.name == "showAsDropDown" && it.parameterCount == 1 }
+        val showHook = requireNotNull(TestPluginContext.current.callbacks[method])
+        val showCall = PluginCall(method, popup, arrayOf(button), null, null)
+        showHook.before(showCall); showHook.after(showCall)
+
+        val container = popup.contentView as? NativeLyricsSourceMenu.GlassMenuPopupContainer
+        assertNotNull("Expected GlassMenuPopupContainer wrapping menu", container)
+        assertTrue(container!!.card.clipToOutline)
+        assertEquals(0, popup.animationStyle)
+        assertEquals(android.graphics.Color.TRANSPARENT, (popup.background as? android.graphics.drawable.ColorDrawable)?.color)
+
+        val dismissMethod = PopupWindow::class.java.getDeclaredMethod("dismiss")
+        val dismissHook = requireNotNull(TestPluginContext.current.callbacks[dismissMethod])
+        val dismissCall = PluginCall(dismissMethod, popup, emptyArray(), null, null)
+        dismissHook.before(dismissCall); dismissHook.after(dismissCall)
+
+        assertSame(menu, popup.contentView)
+        assertSame(originalPopupBg, popup.background)
+        assertEquals(42, popup.animationStyle)
     }
 }
 private var pageFallbackToken: Any? = null

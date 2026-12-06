@@ -78,4 +78,42 @@ class QqLyricsCompletenessTest {
         for (input in listOf(partial.copy(source="网易云音乐"),partial.copy(recordId="")))
             assertSame(input,QqLyricsCompleteness.repair(input) { fail("Wrong source");"" })
     }
+
+    @Test fun parseQqMusicuRichLyricsDecodesWordTimedQrcTranslationAndRomanization() {
+        val qrcPayload = """
+            [0,0]Lemon - 米津玄師
+            [1000,2000]夢(1000,500,0)なら(1500,500,0)ば(2000,500,0)
+            [3500,2500]どれほど(3500,1200,0)よかった(4700,1300,0)でしょう(6000,500,0)
+        """.trimIndent()
+        val transPayload = """
+            [00:01.000]如果是梦境的话
+            [00:03.500]那该有多好啊
+        """.trimIndent()
+        val romaPayload = """
+            [1000,2000]yu(1000,500,0)me(1500,500,0) na(2000,500,0)
+            [3500,2500]do re ho do(3500,1200,0) yo katta(4700,1300,0)
+        """.trimIndent()
+        val json = org.json.JSONObject()
+            .put("code", 0)
+            .put("request", org.json.JSONObject()
+                .put("code", 0)
+                .put("data", org.json.JSONObject()
+                    .put("lyric", qrcPayload)
+                    .put("trans", transPayload)
+                    .put("roma", romaPayload)))
+            .toString()
+
+        val repository = DirectLyricsRepository()
+        val parsed = repository.parseQqMusicuRichLyrics(json, "Lemon")
+        assertNotNull(parsed)
+        assertTrue(parsed!!.wordLyrics.contains("(1000,500)夢"))
+        assertTrue(parsed.lineLyrics.contains("夢ならば"))
+        assertTrue(parsed.translatedLyrics.contains("如果是梦境的话"))
+        assertTrue(parsed.romanizedLyrics.contains("yume na"))
+
+        val errorJson = """{"code":0,"request":{"code":-1,"data":{}}}"""
+        assertNull(repository.parseQqMusicuRichLyrics(errorJson, "Lemon"))
+        val emptyJson = """{"code":0,"request":{"code":0,"data":{"lyric":""}}}"""
+        assertNull(repository.parseQqMusicuRichLyrics(emptyJson, "Lemon"))
+    }
 }

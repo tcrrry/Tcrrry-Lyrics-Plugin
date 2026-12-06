@@ -1,4 +1,4 @@
-"""Verify exact 1606/1609 native lyric contracts against an original host APK."""
+"""Verify native lyric contracts against an original host APK."""
 import argparse
 import importlib.util
 from pathlib import Path
@@ -16,10 +16,10 @@ def main():
     p.add_argument('--aapt2', type=Path, required=True)
     args = p.parse_args()
     badging = subprocess.check_output([str(args.aapt2), 'dump', 'badging', str(args.apk)], text=True)
-    version = re.search(r"versionCode='(1606|1609|1613|1614|1622|1626)' versionName='(7\.0\.(?:0(?:-beta)?|1|3))'", badging)
-    expected_name = {'1606': '7.0.0-beta', '1609': '7.0.0-beta', '1613': '7.0.0-beta', '1614': '7.0.0', '1622': '7.0.1', '1626': '7.0.3'}
+    version = re.search(r"versionCode='(1606|1609|1613|1614|1622|1626|1629)' versionName='(7\.0\.(?:0(?:-beta)?|1|3)|7\.1\.0-beta)'", badging)
+    expected_name = {'1606': '7.0.0-beta', '1609': '7.0.0-beta', '1613': '7.0.0-beta', '1614': '7.0.0', '1622': '7.0.1', '1626': '7.0.3', '1629': '7.1.0-beta'}
     if "name='com.apple.android.music'" not in badging or not version or expected_name.get(version[1]) != version[2]:
-        p.error('Requires original Apple Music 7.0.0-beta / 1606, 1609, 1613, 7.0.0 / 1614, 7.0.1 / 1622, or 7.0.3 / 1626')
+        p.error('Requires original Apple Music 7.0.0-beta / 1606, 1609, 1613, 7.0.0 / 1614, 7.0.1 / 1622, 7.0.3 / 1626, or 7.1.0-beta / 1629')
     classes = {}
     with zipfile.ZipFile(args.apk) as apk:
         for name in apk.namelist():
@@ -77,12 +77,30 @@ def main():
         assert {'fragmentViewModel','lyricsResult'} <= result['fields'].keys()
         def result_type(name):
             return {'void':'V','boolean':'Z','int':'I','float':'F','long':'J'}.get(name,
-                name if name.startswith('[') else 'L'+name.replace('.', '/')+';')
+                name.replace('.', '/') if name.startswith('[') else 'L'+name.replace('.', '/')+';')
         for entry in result['methods'].values():
             signature = entry['name']+'('+''.join(result_type(t) for t in entry['parameters'])+')'+result_type(entry['returns'])
             method(entry['owner'].replace('.', '/'), signature, entry['static'])
         for entry in result['fields'].values():
             field(entry['owner'].replace('.', '/'), entry['name'], result_type(entry['type']))
+    if version[1] == '1629':
+        assert result, '1629 requires the result submission contract'
+        print(f'PASS: {checks} lyrics result submission descriptors for 1629')
+        appearance_path = Path(__file__).resolve().parents[1] / 'assets/applemusic-1629.json'
+        appearance = json.loads(appearance_path.read_text(encoding='utf8'))
+        appearance_contracts = appearance['indexed']
+        for entry in appearance_contracts['methodContracts'].values():
+            signature = entry['name']+'('+''.join(result_type(t) for t in entry['parameters'])+')'+result_type(entry['returns'])
+            method(entry['owner'].replace('.', '/'), signature, entry['static'])
+        for entry in appearance_contracts['fieldContracts'].values():
+            field(entry['owner'].replace('.', '/'), entry['name'], result_type(entry['type']))
+        method(appearance['playerMoreMenu']['dialogClass'], '<init>(Landroid/content/Context;I)V')
+        binding = appearance['audioQualityDialog']
+        method(binding['bindingClass'].replace('.', '/'), binding['bindingLookupMethod'] +
+            '(Landroid/view/View;)Landroidx/databinding/ViewDataBinding;', True)
+        method(binding['bindingClass'].replace('.', '/'), binding['bindingExecuteMethod'] + '()V')
+        print(f'PASS: {checks - len(result["methods"]) - len(result["fields"])} appearance descriptors for 1629')
+        return
     # Plugin 1.0.4/1.0.5 recovery and geometry seams, beyond the original extension.
     field('q8/p9', 'a0', 'Lcom/apple/android/music/common/views/FullWidthAlphaGradientFlexboxLayout;')
     field('q8/p9', 'Z', 'Lcom/apple/android/music/common/views/FullWidthAlphaGradientFlexboxLayout;')

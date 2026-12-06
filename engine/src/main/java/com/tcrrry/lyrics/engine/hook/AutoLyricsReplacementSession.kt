@@ -68,7 +68,12 @@ internal fun createAutoLyricsRuntime(
         sourceOrder = { com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty() },
     )
     val diskCache = FileAutoLyricsCache(root)
-    fun cachePolicy(id: Long, legacyLanguage: String? = null): AutoLyricsCachePolicy {
+    fun cachePolicy(
+        id: Long,
+        legacyLanguage: String? = null,
+        includeEstimatedTimelineTag: Boolean = true,
+        includeHanComparisonTag: Boolean = true,
+    ): AutoLyricsCachePolicy {
         val selected = CurrentLyricsSourceStatus.selectedSource(application, id)
         val sourcePrefs = application.pluginPreferences("ampp-current-lyrics-source", Context.MODE_PRIVATE)
         val options = org.json.JSONArray().put(selected)
@@ -94,9 +99,10 @@ internal fun createAutoLyricsRuntime(
         })
         options.put(com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty().joinToString(">"))
         options.put(com.tcrrry.lyrics.engine.lyrics.LyricsPreference.hideOpeningCredits(application))
-            options.put("opening-credits-raw-text-2")
+        options.put("opening-credits-raw-text-2")
         options.put("qq-completeness-1")
-        options.put("han-auxiliary-comparison-3")
+        if (includeHanComparisonTag) options.put("han-auxiliary-comparison-3")
+        if (includeEstimatedTimelineTag) options.put("estimated-desktop-timeline-1")
         return AutoLyricsCachePolicy(
             com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(application),
             com.tcrrry.lyrics.engine.lyrics.LyricsPreference.smoothShortUnits(application), options.toString())
@@ -119,9 +125,24 @@ internal fun createAutoLyricsRuntime(
 
         private fun matchesCachePolicy(id: Long, document: String, policy: AutoLyricsCachePolicy): Boolean {
             if (policy.matches(document)) return true
+            // Accept cached documents stamped just before internal algorithm tags were
+            // appended (e.g. estimated-desktop-timeline-1 / han-auxiliary-comparison-3) so
+            // updates preserve user translations/pronunciations; read() re-stamps cleanly.
+            val legacyTagCombos = listOf(
+                false to true,
+                false to false,
+            )
+            if (legacyTagCombos.any { (est, han) ->
+                    cachePolicy(id, includeEstimatedTimelineTag = est, includeHanComparisonTag = han).matches(document)
+                }) return true
             // Legacy builds hashed the last detected language. Only tolerate changes
             // to that field, keeping source and all rendering preferences checked.
-            return listOf("ja", "ko", "ru", "ar", "zh", "en").any { cachePolicy(id, it).matches(document) }
+            return listOf("ja", "ko", "ru", "ar", "zh", "en").any { lang ->
+                cachePolicy(id, lang).matches(document) ||
+                    legacyTagCombos.any { (est, han) ->
+                        cachePolicy(id, lang, includeEstimatedTimelineTag = est, includeHanComparisonTag = han).matches(document)
+                    }
+            }
         }
 
         override fun read(appleMusicId: Long): String? {
@@ -129,15 +150,15 @@ internal fun createAutoLyricsRuntime(
             requests.set(request)
             if (LyricsCacheStorage.limitMb(application) == 0) return null
             return diskCache.read(appleMusicId)?.let { cached ->
+                val source = AutoLyricsCachePolicy.readSource(cached)
                 // A failed or pending optional subtitle must not hide already matched lyrics.
                 if (!matchesCachePolicy(appleMusicId, cached, request.third)) {
-                    ModernXposedRuntime.log("automatic lyrics cache policy mismatch id=$appleMusicId")
+                    ModernXposedRuntime.log("automatic lyrics cache policy mismatch id=$appleMusicId source=${source ?: "unknown"}")
                     return null
                 }
                 // Native/author TTML can get a presentation marker when asynchronous
                 // subtitles are added, but only the desktop pipeline stamps these
                 // two dictionary markers. The full cache policy still checks both.
-                val source = AutoLyricsCachePolicy.readSource(cached)
                 val desktop = source?.startsWith("${CustomLyricsSources.DESKTOP_LYRICS}:") == true ||
                     (source == null && com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation.fromTtml(cached)
                         ?.source in LyricsSourceMenuPolicy.thirdPartySources)
@@ -146,19 +167,31 @@ internal fun createAutoLyricsRuntime(
                     if (!com.tcrrry.lyrics.engine.lyrics.JapanesePronunciationSupplement.cacheMatches(
                             cached, prefs.getBoolean("enabled", true),
                             prefs.getBoolean("primary", false) && NativeLyricsEmphasisVisibility.visible(application)) ||
-                        !cached.take(2048).contains(
+                        !cached.take(8192).contains(
                             com.tcrrry.lyrics.engine.lyrics.LanguagePronunciationSupplement.marker(application, appleMusicId))) {
-                        ModernXposedRuntime.log("automatic lyrics desktop pronunciation stamp mismatch id=$appleMusicId")
+                        ModernXposedRuntime.log("automatic lyrics desktop pronunciation stamp mismatch id=$appleMusicId source=${source ?: "unknown"}")
                         return null
                     }
                 }
                 TtmlSubtitleTrack.cleanRedundantPronunciation(TtmlSubtitleTrack.cleanChineseSubtitles(cached)).let { cleaned ->
-                    val normalized = if (request.third.matches(cleaned)) cleaned else request.third.stamp(cleaned)
+                    val restored = diskCache.enrichFromHistory(appleMusicId, cleaned)
+                    val normalized = if (request.third.matches(restored)) restored else request.third.stamp(restored)
                     if (normalized != cached) LyricsCacheStorage.store(application, request.second) {
                         // A refresh may have published newer translations while we were reading.
                         if (diskCache.peek(appleMusicId) != cached) false else diskCache.write(appleMusicId, normalized)
                     }
-                    normalized
+                    if (source in setOf("APPLE_NATIVE", CustomLyricsSources.AM_LYRICS) &&
+                        TtmlSubtitleTrack.subtitleValues(normalized).isEmpty()) {
+                        val enriched = fallbackTranslation.enrich(appleMusicId, AutoLyricsCandidate(source!!, normalized)).ttml
+                        if (enriched != normalized) {
+                            val stamped = request.third.stamp(enriched)
+                            LyricsCacheStorage.store(application, request.second) {
+                                val current = diskCache.peek(appleMusicId)
+                                if (current != normalized && current != cached) false else diskCache.write(appleMusicId, stamped)
+                            }
+                            stamped
+                        } else normalized
+                    } else normalized
                 }
             }
         }
@@ -180,7 +213,10 @@ internal fun createAutoLyricsRuntime(
         executor = executor,
         publisher = null,
         suppressedIds = suppressedIds,
-        invalidateSearch = desktopLyrics::invalidate,
+        invalidateSearch = { id ->
+            desktopLyrics.invalidate(id)
+            resolver.invalidate(id)
+        },
         invalidateAuxiliaries = { id ->
             desktopLyrics.invalidateAuxiliaries(id)
             fallbackTranslation.invalidate(id)
@@ -205,6 +241,7 @@ interface AutoLyricsCache {
     fun write(appleMusicId: Long, ttml: String): Boolean
     fun delete(appleMusicId: Long): Boolean = false
     fun cachedIds(): List<Long> = emptyList()
+    fun enrichFromHistory(id: Long, document: String): String = document
 }
 
 enum class AutoLyricsPublishResult {
@@ -277,6 +314,7 @@ class FileAutoLyricsCache(
         val file = lyricFile(appleMusicId) ?: return false
         return runCatching {
             val deleted = file.isFile && file.delete()
+            directory.listFiles()?.filter { it.name.startsWith("history_${appleMusicId}_") && it.extension == "ttml" }?.forEach(File::delete)
             if (deleted) writeIndex(readIds().filterNot { it == appleMusicId })
             deleted
         }.getOrDefault(false)
@@ -294,6 +332,8 @@ class FileAutoLyricsCache(
         if (bytes.size > MAX_TTML_BYTES || bytes.size > maxBytes) return false
         return runCatching {
             if (!directory.exists() && !directory.mkdirs()) return@runCatching false
+            val previous = peek(appleMusicId)
+            if (previous != null && previous != ttml) archivePrevious(appleMusicId, previous)
             atomicWrite(file, bytes)
             val ids = readIds().toMutableList().apply {
                 remove(appleMusicId)
@@ -305,10 +345,35 @@ class FileAutoLyricsCache(
                 val oldFile = lyricFile(oldest)
                 totalBytes -= oldFile?.takeIf(File::isFile)?.length() ?: 0L
                 oldFile?.delete()
+                directory.listFiles()?.filter { it.name.startsWith("history_${oldest}_") && it.extension == "ttml" }?.forEach(File::delete)
             }
             writeIndex(ids)
             true
         }.getOrDefault(false)
+    }
+
+    @Synchronized override fun enrichFromHistory(id: Long, document: String): String {
+        var result = document
+        val files = directory.listFiles()?.filter { it.name.startsWith("history_${id}_") && it.extension == "ttml" }.orEmpty()
+        for (file in files.sortedByDescending(File::lastModified)) {
+            val old = runCatching {
+                if (file.length() !in 1L..MAX_TTML_BYTES) null else file.readText(Charsets.UTF_8)
+            }.getOrNull() ?: continue
+            result = CrossSourceAuxiliary.enrichFromTtml(result, old)
+        }
+        peek(id)?.let { result = CrossSourceAuxiliary.enrichFromTtml(result, it) }
+        return result
+    }
+
+    private fun archivePrevious(id: Long, previous: String) {
+        val source = AutoLyricsCachePolicy.readSource(previous) ?: "unknown"
+        val tag = java.security.MessageDigest.getInstance("SHA-256").digest(source.toByteArray())
+            .take(8).joinToString("") { "%02x".format(it) }
+        val archive = File(directory, "history_${id}_$tag.ttml")
+        val retained = if (archive.isFile && archive.length() in 1L..MAX_TTML_BYTES)
+            CrossSourceAuxiliary.enrichFromTtml(previous, archive.readText(Charsets.UTF_8)) else previous
+        atomicWrite(archive, retained.toByteArray(Charsets.UTF_8))
+        atomicWrite(File(directory, "history_${id}_previous.ttml"), previous.toByteArray(Charsets.UTF_8))
     }
 
     private fun readIds(): List<Long> = runCatching {

@@ -2,7 +2,8 @@
 
 当前正式版 **1.4.4**，适配 AM++ 1.7.2／Apple Music 7.1.0 beta（1629）与 AM++ 1.7.1／Apple Music 7.0.3（1626）。两版均支持 LyricKt 歌词界面。较早宿主继续使用原有歌词路径，部分功能依赖宿主版本。
 
-[下载歌词插件 1.4.4](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.4/Tcrrry-Lyrics-Plugin-1.4.4.zip) · [下载离线翻译扩展 1.0.1](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
+[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.4.4.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.4/Tcrrry-Lyrics-Plugin-1.4.4.zip)
+[![下载翻译插件 ZIP](docs/images/downloads/translation-zip.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
 
 [1.4.4 发布说明](docs/RELEASE-1.4.4.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
 
@@ -99,7 +100,7 @@
 
 ## 安装与升级
 
-1. 在 AM++ 插件管理器导入 `Tcrrry-Lyrics-Plugin-1.4.3.zip`。
+1. 在 AM++ 插件管理器导入 `Tcrrry-Lyrics-Plugin-1.4.4.zip`。
 2. 需要离线机翻时，再导入 `Tcrrry-Translation-Plugin-1.0.1.zip` 并启用。
 3. 自行完全退出并重新打开宿主，在「翻译与注音」下载所需原语言模型。
 

@@ -224,9 +224,6 @@ internal object TcrrryLyricsSettingsUi {
                 body.addView(menuRow(activity, "歌词亮度", "调整正文、发音与译文") {
                     showLyricBrightness(activity)
                 }, fullMargin(activity, 14))
-                addPercentSlider(activity, body, "歌词大小", policy.lyricSize(activity), 70, 150) {
-                    policy.updateLyricSize(activity, it)
-                }
             }
             body.addView(segmentedChoice(activity, "匹配优先级", listOf("质量优先", "逐字优先"),
                 if (policy.qualityFirst(activity)) 0 else 1, inlineGlass = true) { which ->

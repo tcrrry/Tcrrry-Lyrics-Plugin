@@ -4,9 +4,9 @@
   "id": "com.tcrrry.lyrics",
   "name": "Tcrrry 歌词增强",
   "author": "Tcrrry",
-  "versionName": "1.4.4",
-  "versionCode": 156,
+  "versionName": "1.4.5",
+  "versionCode": 158,
   "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
   "minAndroidApi": 31,
-  "description": "适配 Apple Music 1626 和 1629，延续 LyricKt 歌词排版并恢复 1629 插件玻璃面板和播放页外观。"
+  "description": "适配 Apple Music 1626 和 1629，LyricKt 歌词沿用 AM++ 字体设置，保留独立歌词亮度。"
 }

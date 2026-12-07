@@ -12,6 +12,7 @@ import com.tcrrry.lyrics.engine.config.TargetConfigClient
 import com.tcrrry.lyrics.lyrickt.NativeLyricsView
 import com.tcrrry.lyrics.lyrickt.TtmlLyricsParser
 import com.tcrrry.lyrics.plugin.PluginLifetime
+import dev.amenhancer.plugin.api.AmppPlugin
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.lang.ref.WeakReference
@@ -19,7 +20,7 @@ import java.util.Collections
 import java.util.Locale
 import java.util.WeakHashMap
 
-/** Plugin-owned renderer; all Apple hooks remain SDK registrations. No host-module APIs. */
+/** Plugin-owned renderer; all Apple hooks remain SDK registrations. */
 internal class PluginLyricKtBridge(
     private val currentSong: CurrentSongIdentityCache,
     private val config: TargetConfigClient,
@@ -40,6 +41,11 @@ internal class PluginLyricKtBridge(
     private val sessionsByParent = WeakHashMap<FrameLayout, Session>()
     private lateinit var lifecycle: FragmentProfileMembers
     private lateinit var playback: FragmentProfileMembers
+    private lateinit var hostTypography: HostLyricTypography
+    private val typefaceTheme = HostLyricTypefaceTheme()
+    private var hostStyle = HostLyricStyle()
+    private var nextHostStyleRead = 0L
+    private var hostStyleJob: Job? = null
     private var closed = false
     @Volatile internal var shouldHoldNativeWhileLoading: ((Long) -> Boolean)? = null
     private var latestReadyDocument: Document? = null
@@ -64,6 +70,7 @@ internal class PluginLyricKtBridge(
             section, FragmentMemberRequirements())
         lifecycle = members("fragmentLyricsRuntime")
         playback = members("lyricsComponent")
+        hostTypography = HostLyricTypography(AmppPlugin::class.java.classLoader)
         // Same public seek contracts used by 1.4.3 recovery, independent of lyric line callbacks.
         val seekNames = setOf("seekTo", playback.method("seek").name)
         val seekMethods = playback.method("mediaBrowser").returnType.methods.filter {
@@ -363,10 +370,27 @@ internal class PluginLyricKtBridge(
         }.onFailure { ModernXposedRuntime.log("LyricKt mount unavailable; retained native list", it) }
     }
 
+    private fun refreshHostStyle() {
+        if (!hostTypography.available) return
+        val now = SystemClock.uptimeMillis()
+        if (now < nextHostStyleRead || hostStyleJob?.isActive == true) return
+        nextHostStyleRead = now + 750L
+        hostStyleJob = worker.launch {
+            val next = hostTypography.read()
+            withContext(Dispatchers.Main) {
+                if (closed || next == hostStyle) return@withContext
+                val fontChanged = next.typeface !== hostStyle.typeface
+                typefaceTheme.base = next.typeface
+                hostStyle = next
+                sessions.values.toList().forEach { it.applyHostStyle(fontChanged) }
+            }
+        }
+    }
+
     private inner class Session(fragment: Any, private val root: View, private val native: View,
                                 val parent: FrameLayout) : AutoCloseable {
         private val fragmentRef = WeakReference(fragment)
-        val view = NativeLyricsView(root.context, applyViewportFade = false)
+        val view = NativeLyricsView(root.context, theme = typefaceTheme, applyViewportFade = false)
         private val contentTransition = LyricsContentTransition()
         var document: Document? = null
             private set
@@ -400,9 +424,12 @@ internal class PluginLyricKtBridge(
         private val tick = object : Runnable {
             override fun run() {
                 if (disposed || closed || !root.isAttachedToWindow) return
-                if (root.isShown) runCatching { draw() }.onFailure {
-                    ModernXposedRuntime.log("LyricKt display failed; restored native list", it)
-                    reset()
+                if (root.isShown) {
+                    refreshHostStyle()
+                    runCatching { draw() }.onFailure {
+                        ModernXposedRuntime.log("LyricKt display failed; restored native list", it)
+                        reset()
+                    }
                 }
                 main.postDelayed(this, 100L)
             }
@@ -438,6 +465,7 @@ internal class PluginLyricKtBridge(
         fun start() {
             if (!disposed) {
                 suppressAllCompeting(includeNative = owns || isWaitingForSong(currentSong.current()?.details?.appleMusicId))
+                applyHostStyle()
                 applyPreferences()
                 main.removeCallbacks(tick)
                 main.post(tick)
@@ -520,7 +548,6 @@ internal class PluginLyricKtBridge(
             if (disposed) return
             val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
             view.setTextBrightness(policy.highlightBrightness(root.context), policy.baseBrightness(root.context), policy.auxiliaryBrightness(root.context))
-            view.setLyricSize(policy.lyricSize(root.context))
             val spatial = policy.rubyPronunciation(root.context)
             val belowMain = policy.kanjiKanaBelowMain(root.context)
             lastSpatialPronunciation = spatial
@@ -528,6 +555,13 @@ internal class PluginLyricKtBridge(
             if (animate) contentTransition.cancel(view)
             view.setSpatialPronunciation(spatial)
             view.setKanjiKanaBelowMain(belowMain)
+        }
+
+        fun applyHostStyle(fontChanged: Boolean = false) {
+            if (disposed) return
+            view.setTypography(hostStyle.typography)
+            view.setFontWeight(hostStyle.weight)
+            if (fontChanged) view.refreshTypeface()
         }
 
         fun observeExternalSeek(player: Any?, target: Long) {

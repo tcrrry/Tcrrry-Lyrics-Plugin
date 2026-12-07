@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -13,6 +14,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.time.Duration
 import kotlin.math.ceil
 import kotlin.math.exp
@@ -22,6 +24,36 @@ import kotlin.math.sqrt
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class NativeLyricsViewTest {
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun hostTypographyReflowsTheCurrentRowWithoutResettingItsPlaybackPosition() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val view = NativeLyricsView(host.get())
+            host.get().setContentView(view)
+            val position = 4_100L
+            view.setSong(longSong(), position, playing = false)
+            view.layoutForTest()
+            fun activeRow() = checkNotNull(view.findViewHolderForAdapterPosition(2)).itemView as LyricInkView
+            fun gap() = (activeRow().layoutParams as ViewGroup.MarginLayoutParams).bottomMargin
+            val previousGap = gap()
+            val previousHeight = activeRow().height
+
+            view.setTypography(LyricTypography(textSizeOffsetSp = 12f, lineSpacingOffsetDp = 10f))
+            view.forceLayout()
+            view.layoutForTest()
+            assertEquals(position, activeRow().position)
+            assertTrue(activeRow().height > previousHeight)
+            assertTrue(gap() > previousGap)
+
+            view.setTypography(LyricTypography())
+            view.forceLayout()
+            view.layoutForTest()
+            assertEquals(position, activeRow().position)
+            assertEquals(previousGap, gap())
+            assertEquals(previousHeight, activeRow().height)
+        }
+    }
+
     @Test fun recoversAVisibleRowThatHasDriftedAwayFromItsFocusZone() {
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             val view = object : NativeLyricsView(host.get()) { override fun hasWindowFocus() = true }

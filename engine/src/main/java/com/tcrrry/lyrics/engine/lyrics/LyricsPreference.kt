@@ -72,10 +72,6 @@ internal object LyricsPreference {
             prefs(context).edit().putInt(key, absolute).putInt(key + "_slider", level).apply()
         }
     }
-    fun lyricSize(context: Context) = prefs(context).getInt("lyric_size_percent", 100).coerceIn(70, 150)
-    fun updateLyricSize(context: Context, size: Int) {
-        prefs(context).edit().putInt("lyric_size_percent", size.coerceIn(70, 150)).apply()
-    }
     fun resetTextBrightness(context: Context) {
         prefs(context).edit().putInt("body_highlight_brightness", DEFAULT_HIGHLIGHT_BRIGHTNESS)
             .putInt("body_base_brightness", DEFAULT_BASE_BRIGHTNESS)
@@ -93,7 +89,7 @@ internal object LyricsPreference {
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key in setOf("lyric_contrast", "pronunciation_brightness", "translation_brightness",
                 "body_highlight_brightness", "body_base_brightness", "auxiliary_text_brightness",
-                "kanji_kana_below_main", "ruby_pronunciation", "lyric_size_percent")) changed()
+                "kanji_kana_below_main", "ruby_pronunciation")) changed()
         }
         values.registerOnSharedPreferenceChangeListener(listener)
         return AutoCloseable { values.unregisterOnSharedPreferenceChangeListener(listener) }

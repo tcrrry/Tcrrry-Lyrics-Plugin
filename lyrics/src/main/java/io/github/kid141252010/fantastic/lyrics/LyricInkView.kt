@@ -273,7 +273,7 @@ internal class LyricInkView(
     private fun dp(value: Float) = value * density
     private fun sp(value: Float) = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_SP, value.coerceAtLeast(1f), resources.displayMetrics,
-    ) * typography.textScale
+    ) * typography.scaleFor(resolvedMainTextSize(backing = false).coerceAtLeast(1f))
     private val texturePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { color = Color.WHITE }
     private val glowPaint = Paint(texturePaint)
     private val mask = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
@@ -495,6 +495,7 @@ internal class LyricInkView(
     fun setTypography(value: LyricTypography) {
         if (typography == value) return
         val layoutChanged = typography.textScale != value.textScale ||
+            typography.textSizeOffsetSp != value.textSizeOffsetSp ||
             typography.mainTextSizeSp != value.mainTextSizeSp ||
             typography.backgroundTextSizeSp != value.backgroundTextSizeSp ||
             typography.translationTextSizeSp != value.translationTextSizeSp ||

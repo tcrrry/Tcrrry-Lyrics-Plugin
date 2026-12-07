@@ -3,13 +3,13 @@ import com.tcrrry.lyrics.plugin.PluginStorage.pluginPreferences
 
 import android.content.Context
 import com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy
+import com.tcrrry.lyrics.lyrickt.LyricLineSlot
 import org.json.JSONArray
 
 /** Independent Tcrrry settings; deliberately outside upstream ModuleSettings. */
 internal object LyricsPreference {
     val defaultSourceOrder: List<String> = listOf(
-        LyricsSourceMenuPolicy.NATIVE,
-        LyricsSourceMenuPolicy.AUTHOR,
+        LyricsSourceMenuPolicy.AMPP,
         "网易云音乐",
         "QQ音乐",
         "LRCLIB",
@@ -41,6 +41,9 @@ internal object LyricsPreference {
     }
     fun auxiliaryBrightness(context: Context): Int {
         val saved = prefs(context)
+        if (saved.contains("auxiliary_text_brightness")) {
+            return saved.getInt("auxiliary_text_brightness", DEFAULT_AUXILIARY_BRIGHTNESS).coerceIn(0, 100)
+        }
         val old = listOf("pronunciation_brightness", "translation_brightness").filter(saved::contains)
         val inherited = if (old.isEmpty()) DEFAULT_AUXILIARY_BRIGHTNESS else
             old.map { saved.getInt(it, DEFAULT_AUXILIARY_BRIGHTNESS).coerceIn(0, 100) }.average().toInt()
@@ -89,7 +92,7 @@ internal object LyricsPreference {
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key in setOf("lyric_contrast", "pronunciation_brightness", "translation_brightness",
                 "body_highlight_brightness", "body_base_brightness", "auxiliary_text_brightness",
-                "kanji_kana_below_main", "ruby_pronunciation")) changed()
+                "kanji_kana_below_main", "lyric_layout_order", "ruby_pronunciation")) changed()
         }
         values.registerOnSharedPreferenceChangeListener(listener)
         return AutoCloseable { values.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -99,17 +102,21 @@ internal object LyricsPreference {
     fun normalizeSourceOrder(raw: List<String>): List<String> {
         val valid = LyricsSourceMenuPolicy.sources.toSet()
         val seen = LinkedHashSet<String>()
-        raw.forEach { if (it in valid) seen += it }
+        raw.forEach { value -> LyricsSourceMenuPolicy.normalize(value)?.let { if (it in valid) seen += it } }
         defaultSourceOrder.forEach { seen += it }
         return seen.toList()
     }
+    @Volatile private var cachedSourceOrder: Pair<String, List<String>>? = null
+    @Volatile private var cachedLyricLayoutOrder: Pair<String, List<LyricLineSlot>>? = null
+
     fun customSourceOrder(context: Context): List<String>? {
         val raw = prefs(context).getString("source_order", null)?.takeIf(String::isNotBlank) ?: return null
+        cachedSourceOrder?.takeIf { it.first == raw }?.let { return it.second }
         val parsed = runCatching {
             val array = JSONArray(raw)
             buildList { for (i in 0 until array.length()) add(array.optString(i)) }
         }.getOrNull() ?: return null
-        return normalizeSourceOrder(parsed)
+        return normalizeSourceOrder(parsed).also { cachedSourceOrder = raw to it }
     }
     fun sourceOrder(context: Context): List<String> = customSourceOrder(context) ?: defaultSourceOrder
     fun updateSourceOrder(context: Context, order: List<String>) {
@@ -138,6 +145,36 @@ internal object LyricsPreference {
     fun kanjiKanaBelowMain(context: Context) = prefs(context).getBoolean("kanji_kana_below_main", false)
     fun updateKanjiKanaBelowMain(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean("kanji_kana_below_main", enabled).apply()
+    }
+    val defaultLyricLayoutOrder: List<LyricLineSlot> = LyricLineSlot.DEFAULT_ORDER
+    fun normalizeLyricLayoutOrder(raw: List<LyricLineSlot>): List<LyricLineSlot> = LyricLineSlot.normalize(raw)
+    fun lyricLayoutSlotLabel(slot: LyricLineSlot): String = when (slot) {
+        LyricLineSlot.PRONUNCIATION -> "发音"
+        LyricLineSlot.MAIN -> "正文"
+        LyricLineSlot.KANA -> "平假名"
+        LyricLineSlot.TRANSLATION -> "翻译"
+    }
+    fun lyricLayoutOrder(context: Context): List<LyricLineSlot> {
+        val raw = prefs(context).getString("lyric_layout_order", null)?.takeIf(String::isNotBlank)
+            ?: return defaultLyricLayoutOrder
+        cachedLyricLayoutOrder?.takeIf { it.first == raw }?.let { return it.second }
+        val parsed = runCatching {
+            val array = JSONArray(raw)
+            buildList {
+                for (i in 0 until array.length()) {
+                    LyricLineSlot.fromKey(array.optString(i))?.let(::add)
+                }
+            }
+        }.getOrNull() ?: return defaultLyricLayoutOrder
+        return normalizeLyricLayoutOrder(parsed).also { cachedLyricLayoutOrder = raw to it }
+    }
+    fun updateLyricLayoutOrder(context: Context, order: List<LyricLineSlot>) {
+        val normalized = normalizeLyricLayoutOrder(order)
+        val json = JSONArray().apply { normalized.forEach { put(it.key) } }.toString()
+        prefs(context).edit().putString("lyric_layout_order", json).apply()
+    }
+    fun resetLyricLayoutOrder(context: Context) {
+        prefs(context).edit().remove("lyric_layout_order").apply()
     }
     fun revision(context: Context) = prefs(context).getInt("revision", 0)
     fun update(context: Context, quality: Boolean = qualityFirst(context), smooth: Boolean = smoothShortUnits(context)) {

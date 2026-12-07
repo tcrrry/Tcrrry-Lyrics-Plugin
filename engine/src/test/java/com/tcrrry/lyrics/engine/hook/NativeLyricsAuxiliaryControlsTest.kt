@@ -26,6 +26,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class NativeLyricsAuxiliaryControlsTest {
+    @Test fun finalHostDocumentSuppliesAuxiliaryTracksWhenNativePointerHasNoLyrics() {
+        val page = PlayerLyricsViewFragment()
+        NativeLyricsAuxiliaryControls.pageDocument = { if (it === page) ttml() else null }
+        try {
+            val state = requireNotNull(NativeLyricsAuxiliaryControls.state(page, nativeMenu = true))
+            assertTrue(state.available(true))
+            assertTrue(state.available(false))
+            page.o1.choose(true, false)
+            assertFalse(state.selected(true))
+        } finally { NativeLyricsAuxiliaryControls.pageDocument = null }
+    }
     @org.junit.Before fun attach() {
         TestPluginContext.attach(); ja.i0.pronunciationWrites = 0; ja.i0.translationWrites = 0
     }
@@ -351,6 +362,7 @@ class NativeLyricsAuxiliaryControlsTest {
             animationStyle = 42
             height = ViewGroup.LayoutParams.WRAP_CONTENT
         }
+        val originalPopupWidth = popup.width
         val button = View(context).apply { id = 100 }
         NativeLyricsSourceMenu.installPopupHooks({ 123L }, {})
         val method = TestPluginContext.current.callbacks.keys.first { it.name == "showAsDropDown" && it.parameterCount == 1 }
@@ -360,6 +372,7 @@ class NativeLyricsAuxiliaryControlsTest {
 
         val container = popup.contentView as? NativeLyricsSourceMenu.GlassMenuPopupContainer
         assertNotNull("Expected GlassMenuPopupContainer wrapping menu", container)
+        assertEquals(NativeLyricsSourceMenu.fixedMenuWidthPx(context), popup.width)
         assertTrue(container!!.card.clipToOutline)
         assertTrue("Expected explicit measured pixel popup height, got ${popup.height}", popup.height > 0)
         assertEquals(0, popup.animationStyle)
@@ -373,6 +386,7 @@ class NativeLyricsAuxiliaryControlsTest {
         assertSame(menu, popup.contentView)
         assertSame(originalPopupBg, popup.background)
         assertEquals(42, popup.animationStyle)
+        assertEquals(originalPopupWidth, popup.width)
         assertEquals(ViewGroup.LayoutParams.WRAP_CONTENT, popup.height)
     }
 
@@ -433,6 +447,24 @@ class NativeLyricsAuxiliaryControlsTest {
         )
         assertFalse("Expected portrait anchor with comfortable below room to stay below", placement.openAbove)
         assertEquals(158, placement.maxHeightPx)
+    }
+
+    @Test fun stateReusesCachedLookupForIdenticalPageDocumentAndInvalidatesOnChange() {
+        val page = PlayerLyricsViewFragment()
+        var activeDoc = ttml(pron = "yozora", trans = "夜空")
+        NativeLyricsAuxiliaryControls.pageDocument = { if (it === page) activeDoc else null }
+        try {
+            val first = requireNotNull(NativeLyricsAuxiliaryControls.state(page, nativeMenu = true))
+            val second = requireNotNull(NativeLyricsAuxiliaryControls.state(page, nativeMenu = true))
+            assertSame(first.lookup, second.lookup)
+
+            activeDoc = ttml(pron = "hoshizora", trans = "星空")
+            val updated = requireNotNull(NativeLyricsAuxiliaryControls.state(page, nativeMenu = true))
+            assertNotSame(first.lookup, updated.lookup)
+            assertEquals("星空", updated.lookup.forOriginal("僕")?.translation)
+        } finally {
+            NativeLyricsAuxiliaryControls.pageDocument = null
+        }
     }
 }
 private var pageFallbackToken: Any? = null

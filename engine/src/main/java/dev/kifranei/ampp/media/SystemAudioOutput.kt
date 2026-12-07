@@ -46,7 +46,11 @@ internal class SystemAudioOutput(private val context: Context, private val audio
         val bluetooth = route?.takeIf(AudioOutputRoute::isBluetooth)?.let {
             BluetoothOutputName.forOutput(context, it.name, it.address, it.kind == AudioOutputKind.BLUETOOTH_SPEAKER)
         }
-        return AudioOutputRouting.presentation(route, bluetooth)
+        val state = AudioOutputRouting.presentation(route, bluetooth)
+        val key = route?.takeUnless { it.kind == AudioOutputKind.PHONE_SPEAKER || it.kind == AudioOutputKind.UNKNOWN }
+            ?.let { OutputDevicePreferences.key(it) }
+        val override = key?.let { OutputDevicePreferences.selected(context, it) }
+        return state.copy(icon = override ?: state.icon, deviceKey = key)
     }
 
     private fun legacyRoute(): AudioOutputRoute? = runCatching {
@@ -78,7 +82,8 @@ internal class SystemAudioOutput(private val context: Context, private val audio
             AudioDeviceInfo.TYPE_HEARING_AID -> AudioOutputKind.BLUETOOTH
             AudioDeviceInfo.TYPE_BLE_SPEAKER -> AudioOutputKind.BLUETOOTH_SPEAKER
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            AudioDeviceInfo.TYPE_USB_HEADSET -> AudioOutputKind.HEADPHONES
+            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_USB_ACCESSORY -> AudioOutputKind.HEADPHONES
             AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC, AudioDeviceInfo.TYPE_HDMI_EARC,
             AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL,
             AudioDeviceInfo.TYPE_DOCK -> AudioOutputKind.EXTERNAL_SPEAKER
@@ -121,7 +126,8 @@ internal class SystemAudioOutput(private val context: Context, private val audio
                     MediaRoute2Info.TYPE_BUILTIN_SPEAKER -> AudioOutputKind.PHONE_SPEAKER
                     MediaRoute2Info.TYPE_BLUETOOTH_A2DP, MediaRoute2Info.TYPE_HEARING_AID -> AudioOutputKind.BLUETOOTH
                     MediaRoute2Info.TYPE_WIRED_HEADPHONES, MediaRoute2Info.TYPE_WIRED_HEADSET,
-                    MediaRoute2Info.TYPE_USB_HEADSET -> AudioOutputKind.HEADPHONES
+                    MediaRoute2Info.TYPE_USB_HEADSET, MediaRoute2Info.TYPE_USB_DEVICE,
+                    MediaRoute2Info.TYPE_USB_ACCESSORY -> AudioOutputKind.HEADPHONES
                     MediaRoute2Info.TYPE_REMOTE_SPEAKER, MediaRoute2Info.TYPE_REMOTE_TV,
                     MediaRoute2Info.TYPE_HDMI, MediaRoute2Info.TYPE_HDMI_ARC,
                     MediaRoute2Info.TYPE_LINE_ANALOG, MediaRoute2Info.TYPE_LINE_DIGITAL,

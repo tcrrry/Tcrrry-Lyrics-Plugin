@@ -102,6 +102,28 @@ class NativeLyricsMenuLayoutTest {
         assertEquals(dp(16), text.horizontalFadingEdgeLength)
     }
 
+    @Test fun fixedGlassWidthKeepsCompleteTitleAndDetailsWithFadedMarquees() {
+        val title = "AM++ · 自定义 TTML"
+        val detail = "逐字 · 自带译文 · 自带发音 · 发音逐段高亮".repeat(5)
+        val row = NativeLyricsMenuRowLayout(context, title, detail, autoSizeLabel = false)
+        val width = NativeLyricsSourceMenu.fixedMenuWidthPx(context)
+        row.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(120), View.MeasureSpec.AT_MOST))
+        row.layout(0, 0, width, row.measuredHeight)
+        assertEquals(dp(188), width)
+        assertEquals(width, row.measuredWidth)
+        listOf(title, detail).forEachIndexed { index, expected ->
+            val text = row.getChildAt(index) as TextView
+            assertEquals(expected, text.text.toString())
+            assertEquals(android.text.TextUtils.TruncateAt.MARQUEE, text.ellipsize)
+            assertTrue(text.isHorizontalFadingEdgeEnabled)
+            assertEquals(dp(16), text.horizontalFadingEdgeLength)
+            assertEquals(-1, text.marqueeRepeatLimit)
+            assertTrue(text.isSelected)
+            assertEquals(width - row.paddingLeft - row.paddingRight, text.width)
+        }
+    }
+
     @Test fun legacyPlainDividerReproducesExpandedPopup() {
         val menu = nativeMenu()
         appendSource(menu, "QQ音乐")

@@ -656,7 +656,7 @@ class TcrrrySettingsLayoutAndroidTest {
 
         toggle.performClick()
         assertFalse(policy.lyricsReplacementEnabled(activity))
-        assertTrue(CurrentLyricsSourceStatus.description(activity, 321).contains("插件歌词源修改已关闭"))
+        assertTrue(CurrentLyricsSourceStatus.description(activity, 321).contains("AM++"))
         assertTrue(dialog.isShowing)
         assertFalse(texts(dialog.window!!.decorView).single { it.text == "下一个来源" }.isEnabled)
         assertFalse(texts(dialog.window!!.decorView).single { it.text == "自动选择源" }.isEnabled)
@@ -801,6 +801,48 @@ class TcrrrySettingsLayoutAndroidTest {
         assertTrue("清理歌词缓存" in cacheTexts)
         cacheDialog.dismiss()
         toolsDialog.dismiss()
+        activity.finish()
+    }
+
+    @Test fun lyricLayoutOrderEditorOpensFromLyricsPreferencesAndPersistsOrder() {
+        val baseContext = com.tcrrry.lyrics.plugin.TestPluginContext.current
+        com.tcrrry.lyrics.plugin.PluginLifetime::class.java.getDeclaredField("context").apply { isAccessible = true }
+            .set(null, null)
+        com.tcrrry.lyrics.plugin.PluginLifetime.attach(object : dev.amenhancer.plugin.api.PluginContext by baseContext {
+            override fun getHostVersionCode(): Long = 1626L
+            override fun getHostVersionName(): String = "7.0.3"
+        })
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+        val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
+        assertEquals(com.tcrrry.lyrics.lyrickt.LyricLineSlot.DEFAULT_ORDER, policy.lyricLayoutOrder(activity))
+
+        openMenu(page(activity), "歌词偏好")
+        val prefsDialog = ShadowAlertDialog.getLatestAlertDialog()
+        openMenu(prefsDialog.window!!.decorView, "歌词排版顺序")
+
+        val editorDialog = ShadowAlertDialog.getLatestAlertDialog()
+        val editor = editorDialog.window!!.decorView
+        val labels = texts(editor).map { it.text.toString() }
+        for (item in listOf("发音", "正文", "平假名", "翻译", "保存顺序", "恢复默认")) {
+            assertTrue("Expected $item in layout editor", item in labels)
+        }
+
+        // Move "平假名" (index 2) above "正文" (index 1) via the up-arrow button, then save.
+        val upKana = views(editor).single { it.isClickable && it.contentDescription?.toString() == "上移平假名" }
+        assertTrue(upKana.performClick())
+        val save = views(editor).single { it.isClickable && (it as? TextView)?.text == "保存顺序" }
+        assertTrue(save.performClick())
+
+        assertEquals(
+            listOf(
+                com.tcrrry.lyrics.lyrickt.LyricLineSlot.PRONUNCIATION,
+                com.tcrrry.lyrics.lyrickt.LyricLineSlot.KANA,
+                com.tcrrry.lyrics.lyrickt.LyricLineSlot.MAIN,
+                com.tcrrry.lyrics.lyrickt.LyricLineSlot.TRANSLATION,
+            ),
+            policy.lyricLayoutOrder(activity),
+        )
+        prefsDialog.dismiss()
         activity.finish()
     }
 }

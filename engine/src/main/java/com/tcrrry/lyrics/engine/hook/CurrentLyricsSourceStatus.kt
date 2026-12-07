@@ -99,6 +99,8 @@ internal object CurrentLyricsSourceStatus {
         val prefs = context.pluginPreferences(PREFS, Context.MODE_PRIVATE)
         val matched = if (source?.startsWith("desktop-lyrics:") == true)
             prefs.getString("applied_match_result", null) ?: "当前已显示来源的匹配详情尚未记录，请重新匹配。"
+        else if (source?.startsWith("ampp:") == true)
+            "由 AM++ 宿主选定并交付，按当前歌曲 ID 关联。"
         else if (source == "APPLE_NATIVE" || source == "Apple Music 原生" || source == "am-lyrics")
             "按 Apple Music 歌曲 ID 获取，无第三方平台匹配记录。"
         else "当前显示来源的匹配信息尚未确认。"
@@ -114,7 +116,7 @@ internal object CurrentLyricsSourceStatus {
 
     fun selectedSource(context: Context, id: Long): String? =
         context.pluginPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString("selected_$id", null)?.takeIf { it in SOURCES }
+            .getString("selected_$id", null)?.let(LyricsSourceMenuPolicy::normalize)?.takeIf { it in SOURCES }
 
     fun resetMatching(context: Context, id: Long) {
         cancelSourceCycle(id)
@@ -195,7 +197,7 @@ internal object CurrentLyricsSourceStatus {
     fun rememberCandidate(context: Context, id: Long, source: String, ttml: String) {
         if (id <= 0L || source.isBlank()) return
         val presentation = DesktopLyricsPresentation.fromTtml(ttml)
-        val effectiveSource = presentation?.source?.takeIf { it in LyricsSourceMenuPolicy.thirdPartySources }
+        val effectiveSource = if (source.startsWith("ampp:")) source else presentation?.source?.takeIf { it in LyricsSourceMenuPolicy.thirdPartySources }
             ?.let { "desktop-lyrics:$it" } ?: source
         val metadata = TtmlTimingPolicy.metadataOf(ttml)
         val untimed = TtmlTimingPolicy.isExplicitlyUntimed(ttml)
@@ -226,6 +228,11 @@ internal object CurrentLyricsSourceStatus {
         if (!shouldReportAppliedLyrics(id, displayedId, installed, native)) return false
         recordNativeApplied(context, id, ttml)
         return true
+    }
+
+    fun recordHostApplied(context: Context, document: HostLyricsDocument) {
+        rememberCandidate(context, document.id, document.provenance, document.ttml)
+        recordApplied(context, document.id, false)
     }
 
     fun recordNativeApplied(context: Context, id: Long, ttml: String? = null) {
@@ -271,9 +278,7 @@ internal object CurrentLyricsSourceStatus {
     }
 
     fun description(context: Context, currentId: Long?): String {
-        if (!com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lyricsReplacementEnabled(context)) {
-            return "插件歌词源修改已关闭 · 使用 Apple Music 原生歌词"
-        }
+        val followsHost = !com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lyricsReplacementEnabled(context)
         if (currentId == null || currentId <= 0L) return "暂无正在播放的歌曲"
         val prefs = context.pluginPreferences(PREFS, Context.MODE_PRIVATE)
         if (prefs.getLong("applied_id", 0L) != currentId ||
@@ -282,6 +287,8 @@ internal object CurrentLyricsSourceStatus {
             prefs.getString("match_status_$currentId", null) ?: "当前歌曲尚未装入替换歌词"
         else "当前歌曲尚未装入替换歌词"
         val source = prefs.getString("applied_source", null).orEmpty()
+        if (followsHost && LyricsSourceMenuPolicy.provider(source) != LyricsSourceMenuPolicy.AMPP)
+            return "AM++ · 等待宿主歌词"
         val name = when {
             source.startsWith("desktop-lyrics:") -> "我的歌词源 · ${source.substringAfter(':')}"
             source == "manual" -> "手动指定的歌词"
@@ -290,6 +297,6 @@ internal object CurrentLyricsSourceStatus {
             else -> LyricsSourceMenuPolicy.caption(source)
         }
         val detail = prefs.getString("applied_detail", "").orEmpty()
-        return name + if (detail.isBlank()) "" else " · $detail"
+        return name + (if (detail.isBlank()) "" else " · $detail") + if (followsHost) " · 跟随宿主" else ""
     }
 }

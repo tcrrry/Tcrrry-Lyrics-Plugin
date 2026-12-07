@@ -7,7 +7,7 @@ internal object NativeLyricsPreferencePolicy {
         preferNative || (selectedSource == null && !preparing && preparedTiming != TtmlTimingMode.WORD)
     fun preferNative(qualityFirst: Boolean, selectedSource: String?, nativeTtml: String? = null,
         hasCustomLyrics: Boolean = false): Boolean {
-        if (selectedSource == LyricsSourceMenuPolicy.NATIVE) return true
+        if (LyricsSourceMenuPolicy.normalize(selectedSource) == LyricsSourceMenuPolicy.AMPP) return true
         if (selectedSource != null || hasCustomLyrics) return false
         if (nativeTtml != null && TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml)) return false
         return qualityFirst || nativeTtml?.let(TtmlTimingPolicy::hasTimedWords) == true
@@ -27,14 +27,14 @@ internal object NativeLyricsPreferencePolicy {
 
     fun sourceRank(source: String?, sourceOrder: List<String>): Int {
         if (sourceOrder.isEmpty()) {
-            return if (source == "APPLE_NATIVE" || source == LyricsSourceMenuPolicy.NATIVE) 0 else 1
+            return if (source == "APPLE_NATIVE" || LyricsSourceMenuPolicy.provider(source) == LyricsSourceMenuPolicy.AMPP) 0 else 1
         }
         val mapped = when (source) {
-            "APPLE_NATIVE", LyricsSourceMenuPolicy.NATIVE -> LyricsSourceMenuPolicy.NATIVE
-            CustomLyricsSources.AM_LYRICS, LyricsSourceMenuPolicy.AUTHOR -> LyricsSourceMenuPolicy.AUTHOR
+            "APPLE_NATIVE", LyricsSourceMenuPolicy.NATIVE -> LyricsSourceMenuPolicy.AMPP
+            CustomLyricsSources.AM_LYRICS, LyricsSourceMenuPolicy.AUTHOR -> LyricsSourceMenuPolicy.AMPP
             else -> LyricsSourceMenuPolicy.provider(source)
         } ?: return Int.MAX_VALUE
-        val index = sourceOrder.indexOf(mapped)
+        val index = sourceOrder.map(LyricsSourceMenuPolicy::normalize).indexOf(mapped)
         return if (index >= 0) index else Int.MAX_VALUE
     }
 
@@ -46,7 +46,7 @@ internal object NativeLyricsPreferencePolicy {
         sourceOrder: List<String>,
     ): Boolean {
         if (sourceOrder.isEmpty()) return preferNative(qualityFirst, selectedSource, nativeTtml, hasCustomLyrics)
-        if (selectedSource == LyricsSourceMenuPolicy.NATIVE) return true
+        if (LyricsSourceMenuPolicy.normalize(selectedSource) == LyricsSourceMenuPolicy.AMPP) return true
         if (selectedSource != null || hasCustomLyrics) return false
         if (nativeTtml != null && TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml)) return false
         if (sourceRank("APPLE_NATIVE", sourceOrder) != 0) return false
@@ -85,10 +85,10 @@ internal object NativeLyricsPreferencePolicy {
         preparing: Boolean,
         sourceOrder: List<String>,
     ): Boolean {
-        if (selectedSource != null && selectedSource != LyricsSourceMenuPolicy.NATIVE) return false
-        if (hasCustomLyrics && selectedSource != LyricsSourceMenuPolicy.NATIVE) return false
+        if (selectedSource != null && LyricsSourceMenuPolicy.normalize(selectedSource) != LyricsSourceMenuPolicy.AMPP) return false
+        if (hasCustomLyrics && LyricsSourceMenuPolicy.normalize(selectedSource) != LyricsSourceMenuPolicy.AMPP) return false
         if (preparedTiming != null && preparedSource == "APPLE_NATIVE") return false
-        if (selectedSource == LyricsSourceMenuPolicy.NATIVE) return true
+        if (LyricsSourceMenuPolicy.normalize(selectedSource) == LyricsSourceMenuPolicy.AMPP) return true
         if (nativeTtml == null || !hasContent(nativeTtml)) return false
         if (TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml)) return false
         if (preparedTiming != null) {

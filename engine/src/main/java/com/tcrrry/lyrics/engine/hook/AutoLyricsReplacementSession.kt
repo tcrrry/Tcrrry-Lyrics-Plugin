@@ -61,6 +61,7 @@ internal fun createAutoLyricsRuntime(
     val resolver = AutoLyricsSourceResolver.fixed(
         amll = AmllTtmlClient(lyricTransport),
         amLyrics = AmLyricsClient(lyricTransport),
+        includeAuthorSource = false,
         lunabeat = lunabeat,
         desktopLyrics = desktopLyrics::fetch,
         fallbackTranslation = fallbackTranslation::enrich,
@@ -101,6 +102,7 @@ internal fun createAutoLyricsRuntime(
         options.put(com.tcrrry.lyrics.engine.lyrics.LyricsPreference.hideOpeningCredits(application))
         options.put("opening-credits-raw-text-2")
         options.put("qq-completeness-1")
+        options.put("ampp-final-delivery-1")
         if (includeHanComparisonTag) options.put("han-auxiliary-comparison-3")
         if (includeEstimatedTimelineTag) options.put("estimated-desktop-timeline-1")
         return AutoLyricsCachePolicy(

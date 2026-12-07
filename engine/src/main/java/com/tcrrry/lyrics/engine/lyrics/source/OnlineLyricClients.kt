@@ -102,7 +102,7 @@ class AutoLyricsSourceResolver(
         val author = sources.firstOrNull { it.name == CustomLyricsSources.AM_LYRICS }
         val customOrder = sourceOrder()
         if (track != null && customOrder.isNotEmpty()) {
-            val authorIndex = customOrder.indexOf(com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy.AUTHOR)
+            val authorIndex = customOrder.map(com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy::normalize).indexOf(com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy.AMPP)
                 .let { if (it < 0) Int.MAX_VALUE else it }
             val minDesktopIndex = com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy.thirdPartySources
                 .minOfOrNull { customOrder.indexOf(it).let { idx -> if (idx < 0) Int.MAX_VALUE else idx } } ?: Int.MAX_VALUE
@@ -213,13 +213,14 @@ class AutoLyricsSourceResolver(
             fallbackTranslation: ((Long, AutoLyricsCandidate) -> AutoLyricsCandidate)? = null,
             qualityFirst: () -> Boolean = { false },
             sourceOrder: () -> List<String> = { emptyList() },
+            includeAuthorSource: Boolean = true,
         ): AutoLyricsSourceResolver = AutoLyricsSourceResolver(
             listOf(
                 AutoLyricsSource(CustomLyricsSources.AMLL) { raw ->
                     amll.fetch(raw)?.let { AmllTtmlFormatConverter.toAppleFormat(it).ttml }
                 },
                 AutoLyricsSource(CustomLyricsSources.LUNABEAT, lunabeat::fetch),
-                AutoLyricsSource(CustomLyricsSources.AM_LYRICS, amLyrics::fetch),
+                *if (includeAuthorSource) arrayOf(AutoLyricsSource(CustomLyricsSources.AM_LYRICS, amLyrics::fetch)) else emptyArray(),
             ),
             desktopLyrics,
             fallbackTranslation,

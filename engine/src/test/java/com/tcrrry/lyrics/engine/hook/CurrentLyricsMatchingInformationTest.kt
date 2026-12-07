@@ -115,13 +115,13 @@ class CurrentLyricsMatchingInformationTest {
         CurrentLyricsSourceStatus.recordApplied(context, id, false)
         assertEquals("网易云音乐", CurrentLyricsSourceStatus.beginSourceCycle(context, id))
         val attempted = mutableListOf<String>()
-        repeat(5) {
+        repeat(4) {
             attempted += CurrentLyricsSourceStatus.selectedSource(context, id)!!
             val ticket = CurrentLyricsSourceStatus.sourceCycleTicket(id)
             CurrentLyricsSourceStatus.continueSourceCycle(context, id, ticket, success = false)
             assertEquals("desktop-lyrics:QQ音乐", CurrentLyricsSourceStatus.appliedSource(context, id))
         }
-        assertEquals(listOf("网易云音乐", "LRCLIB", LyricsSourceMenuPolicy.NATIVE, LyricsSourceMenuPolicy.AUTHOR, "QQ音乐"), attempted)
+        assertEquals(listOf("网易云音乐", "LRCLIB", LyricsSourceMenuPolicy.AMPP, "QQ音乐"), attempted)
         assertNull(CurrentLyricsSourceStatus.sourceCycleTicket(id))
         assertNull(CurrentLyricsSourceStatus.continueSourceCycle(context, id, null, false))
     }

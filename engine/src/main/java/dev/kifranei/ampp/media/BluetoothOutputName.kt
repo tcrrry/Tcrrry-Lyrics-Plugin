@@ -28,7 +28,7 @@ internal object BluetoothOutputName {
                 BluetoothClass.Device.AUDIO_VIDEO_HIFI_AUDIO, BluetoothClass.Device.AUDIO_VIDEO_SET_TOP_BOX,
                 BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO)) return OutputDeviceIcon.SPEAKER
         val values = names.mapNotNull(::clean).map { it.lowercase(java.util.Locale.ROOT) }
-        if (values.any { "airpods" in it }) return OutputDeviceIcon.AIRPODS
+        OutputDeviceModels.icon(values)?.let { return it }
         if (deviceClass in setOf(BluetoothClass.Device.AUDIO_VIDEO_HEADPHONES, BluetoothClass.Device.AUDIO_VIDEO_WEARABLE_HEADSET))
             return OutputDeviceIcon.HEADPHONES
         val keywords = listOf("音箱", "音响", "音響", "喇叭", "speaker", "soundbox", "soundbar", "subwoofer", "loudspeaker", "homepod")
@@ -60,7 +60,7 @@ internal object BluetoothOutputName {
                 if (Build.VERSION.SDK_INT >= 30) clean(match?.alias) ?: originalName else originalName
             }.getOrNull()
         } else null
-        val kind = icon(listOf(raw, paired, originalName), speaker, deviceClass)
+        val kind = icon(listOf(originalName, raw, paired), speaker, deviceClass)
         return BluetoothOutputState(resolve(raw, paired, listOf(Build.MODEL, Build.DEVICE, Build.PRODUCT, Build.BOARD, Build.HARDWARE),
             if (kind == OutputDeviceIcon.SPEAKER) "蓝牙音响" else "蓝牙耳机"), kind)
     }

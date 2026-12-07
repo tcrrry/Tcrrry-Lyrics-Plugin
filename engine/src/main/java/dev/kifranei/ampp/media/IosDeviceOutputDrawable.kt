@@ -14,7 +14,7 @@ import android.graphics.drawable.Drawable
 import dev.amenhancer.plugin.api.PluginContext
 import kotlin.math.roundToInt
 
-internal enum class OutputDeviceIcon { SYSTEM, HEADPHONES, AIRPODS, SPEAKER }
+internal enum class OutputDeviceIcon { SYSTEM, HEADPHONES, AIRPODS, SPEAKER, EARCLIP, IN_EAR, EARBUDS, OVER_EAR, EARHOOK, WIRED, AIRPODS_PRO, XIAOMI_CLIP }
 internal data class BluetoothOutputState(val name: String, val icon: OutputDeviceIcon)
 
 /** Keep one native indicator instance; change its contents when the connected device changes. */
@@ -59,14 +59,27 @@ internal class IosDeviceOutputDrawable(private val children: Map<OutputDeviceIco
             checkNotNull(BitmapFactory.decodeStream(it)).apply { density = Bitmap.DENSITY_NONE }
         }
         private val speaker = bitmap(context, "ios-output-speaker.png")
-        private val airpods = bitmap(context, "ios-output-airpods.png")
+        private val artwork = mapOf(
+            OutputDeviceIcon.EARCLIP to "earclip.png",
+            OutputDeviceIcon.XIAOMI_CLIP to "earclip.png",
+            OutputDeviceIcon.IN_EAR to "in-ear.png",
+            OutputDeviceIcon.AIRPODS to "airpods.png",
+            OutputDeviceIcon.AIRPODS_PRO to "in-ear.png",
+            OutputDeviceIcon.EARBUDS to "airpods.png",
+            OutputDeviceIcon.EARHOOK to "earhook.png",
+            OutputDeviceIcon.OVER_EAR to "over-ear.png",
+            OutputDeviceIcon.WIRED to "wired.png",
+        ).mapValues { (_, name) -> bitmap(context, "output-devices/$name") }
         fun create(): IosDeviceOutputDrawable {
             val density = resources.displayMetrics.density
             fun image(bitmap: Bitmap) = BitmapDrawable(resources, bitmap).apply { isFilterBitmap = true }
-            return IosDeviceOutputDrawable(mapOf(
-                OutputDeviceIcon.SYSTEM to IosOutputDrawable(outputPath, density),
-                OutputDeviceIcon.HEADPHONES to IosOutputDrawable(headphonesPath, density, 32f, 32f),
-                OutputDeviceIcon.SPEAKER to image(speaker), OutputDeviceIcon.AIRPODS to image(airpods)), density)
+            val children = artwork.mapValues { (_, bitmap) ->
+                OutputAssetDrawable(bitmap, density)
+            }.toMutableMap<OutputDeviceIcon, Drawable>()
+            children[OutputDeviceIcon.SYSTEM] = IosOutputDrawable(outputPath, density)
+            children[OutputDeviceIcon.HEADPHONES] = IosOutputDrawable(headphonesPath, density, 32f, 32f)
+            children[OutputDeviceIcon.SPEAKER] = image(speaker)
+            return IosDeviceOutputDrawable(children, density)
         }
     }
 }

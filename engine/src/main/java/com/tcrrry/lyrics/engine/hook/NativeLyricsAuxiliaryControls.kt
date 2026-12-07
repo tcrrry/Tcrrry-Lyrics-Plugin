@@ -13,7 +13,16 @@ internal object NativeLyricsAuxiliaryControls {
     private val nativeRows = WeakHashMap<LinearLayout, List<View>>()
     private val PRONUNCIATION = "tcrrry_auxiliary_pronunciation"
     private val TRANSLATION = "tcrrry_auxiliary_translation"
+    private val emptyLookup = NativeSubtitleLookup("<tt/>")
+    private data class CachedLookup(val ttml: String, val lookup: NativeSubtitleLookup)
+    @Volatile private var cachedPageLookup: CachedLookup? = null
+    @Volatile internal var pageDocument: ((Any) -> String?)? = null
     @Volatile internal var documentFallback: ((Any) -> String?)? = null
+
+    internal fun pageLookupFor(ttml: String): NativeSubtitleLookup {
+        cachedPageLookup?.takeIf { it.ttml === ttml || it.ttml == ttml }?.let { return it.lookup }
+        return NativeSubtitleLookup(ttml).also { cachedPageLookup = CachedLookup(ttml, it) }
+    }
 
     private fun isHost1629(): Boolean =
         PluginLifetime.alive &&
@@ -79,14 +88,15 @@ internal object NativeLyricsAuxiliaryControls {
         val type = page.javaClass
         val pointer = pointerOverride ?: type.declaredFields.single { it.type.name == "com.apple.android.music.ttml.javanative.model.SongInfo\$SongInfoPtr" }
             .apply { isAccessible = true }.get(page)
-        var lookup = NativeLyricsPronunciationSubtitle.subtitleLookup(pointer)
+        var lookup = pageDocument?.invoke(page)?.let(::pageLookupFor)
+            ?: NativeLyricsPronunciationSubtitle.subtitleLookup(pointer)
         if (lookup == null && pointer != null) {
             documentFallback?.invoke(pointer)?.let { doc ->
                 NativeLyricsPronunciationSubtitle.remember(pointer, doc)
                 lookup = NativeLyricsPronunciationSubtitle.subtitleLookup(pointer)
             }
         }
-        val resolvedLookup = lookup ?: if (nativeMenu) NativeSubtitleLookup("<tt/>") else return null
+        val resolvedLookup = lookup ?: if (nativeMenu) emptyLookup else return null
         val model = type.declaredFields.single { it.type.name == "com.apple.android.music.player.viewmodel.PlayerLyricsViewModel" }
             .apply { isAccessible = true }.get(page) ?: return null
         State(model, resolvedLookup, if (PluginLifetime.alive) PluginLifetime.context.application else null)

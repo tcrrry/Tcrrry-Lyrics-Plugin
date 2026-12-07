@@ -8,6 +8,7 @@ import android.text.style.ScaleXSpan
 /** Applies AMLL's render-only CJK/Latin autospace rules without changing lyric source text. */
 internal object LyricTextAutospace {
     internal const val GAP_CHAR = '\u3000'
+    private val charBreakIterator = ThreadLocal.withInitial { BreakIterator.getCharacterInstance() }
 
     private enum class Kind { CJK, LATIN, NUMBER, WAVE, OTHER }
 
@@ -33,9 +34,9 @@ internal object LyricTextAutospace {
     }
 
     fun apply(source: String): Result {
-        if (source.isEmpty()) return Result(source, null, null)
+        if (!mayNeedGap(source)) return Result(source, null, null)
 
-        val iterator = BreakIterator.getCharacterInstance().apply { setText(source) }
+        val iterator = checkNotNull(charBreakIterator.get()).apply { setText(source) }
         var output: StringBuilder? = null
         var offsets: IntArray? = null
         var gaps: ArrayList<Int>? = null
@@ -89,6 +90,31 @@ internal object LyricTextAutospace {
         if (base in '0'.code..'9'.code) return Kind.NUMBER
         if (base == '~'.code || base == 0x301C || base == 0xFF5E) return Kind.WAVE
         return Kind.OTHER
+    }
+
+    private fun mayNeedGap(source: String): Boolean {
+        if (source.length <= 1) return false
+        var hasCjk = false
+        var hasLatin = false
+        var hasNumber = false
+        var hasWave = false
+        var index = 0
+        while (index < source.length) {
+            val cp = source.codePointAt(index)
+            val script = Character.UnicodeScript.of(cp)
+            when {
+                Character.isLetterOrDigit(cp) &&
+                    (script == Character.UnicodeScript.HAN || script == Character.UnicodeScript.HIRAGANA ||
+                        script == Character.UnicodeScript.KATAKANA || cp == 0x30FC || cp == 0xFF70) -> hasCjk = true
+                Character.isLetter(cp) && script == Character.UnicodeScript.LATIN &&
+                    cp !in 0xFF21..0xFF3A && cp !in 0xFF41..0xFF5A -> hasLatin = true
+                cp in '0'.code..'9'.code -> hasNumber = true
+                cp == '~'.code || cp == 0x301C || cp == 0xFF5E -> hasWave = true
+            }
+            if ((hasCjk && (hasLatin || hasNumber)) || (hasNumber && hasWave)) return true
+            index += Character.charCount(cp)
+        }
+        return false
     }
 
     private fun needsGap(previous: Kind, next: Kind): Boolean =

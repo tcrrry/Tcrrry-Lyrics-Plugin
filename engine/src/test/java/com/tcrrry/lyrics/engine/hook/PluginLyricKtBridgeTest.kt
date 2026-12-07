@@ -25,6 +25,24 @@ import java.lang.reflect.Method
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class PluginLyricKtBridgeTest {
+    @Test fun finalHostTtmlMountsWithoutNativePointerAndSurvivesPluginPublication() = fixture { bridge, song, fragment ->
+        val custom = xml.replace("hello", "host custom")
+        fragment.pointer = null
+        bridge.documentOverride = { id, incoming -> if (id == 1L) custom else incoming }
+        bridge.onDocumentReady(1, custom)
+        await { bridge.ownsDisplay(fragment) }
+        bridge.onInstalled(fragment, 1, null, null)
+        bridge.onDocumentReady(1, xml)
+        shadowOf(Looper.getMainLooper()).idle()
+        val latest = bridge.javaClass.getDeclaredField("latestReadyDocument").apply { isAccessible = true }.get(bridge)
+        val saved = latest.javaClass.getDeclaredField("xml").apply { isAccessible = true }.get(latest)
+        assertEquals(custom, saved)
+        assertTrue(bridge.ownsDisplay(fragment))
+        song.publish(Any(), CurrentSongDetails(2))
+        bridge.onDocumentReady(1, custom)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(bridge.ownsDisplay(fragment))
+    }
     class Player { var position = 500L; fun positionMs() = position; fun playing() = false
         fun ready() = false; fun seek(target: Long) { position = target }; fun play() {}
         fun seekTo(index: Int, target: Long) { position = target } }

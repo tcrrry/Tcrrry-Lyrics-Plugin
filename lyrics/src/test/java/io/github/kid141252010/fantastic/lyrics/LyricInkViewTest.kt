@@ -357,6 +357,150 @@ class LyricInkViewTest {
         assertEquals(166, Bitmap.createBitmap(high, 0, kanaTop, high.width, high.height - kanaTop).peakOpacity())
     }
 
+    @Test fun customLayoutOrderPlacesHiraganaAboveMainAndRomajiBelow() {
+        val model = LyricLine(1000, 4000, LyricVoice(
+            translation = "仰望夜空",
+            tokens = listOf(
+                LyricToken(1000, 2000, "夜空", pronunciation = "yozora", kanaRuby = listOf(LyricKanaRuby(0, 2, "よぞら"))),
+                LyricToken(2000, 4000, "見上げる", pronunciation = "miageru", kanaRuby = listOf(LyricKanaRuby(0, 2, "みあ"))),
+            ),
+        ))
+        val view = LyricInkView(RuntimeEnvironment.getApplication()).apply {
+            kanjiKanaBelowMain = true
+            lineLayoutOrder = listOf(
+                LyricLineSlot.KANA,
+                LyricLineSlot.MAIN,
+                LyricLineSlot.PRONUNCIATION,
+                LyricLineSlot.TRANSLATION,
+            )
+            bind(model, timing = "Word", credits = "", attribution = "", interlude = false,
+                translation = true, pronunciation = true, fontWeight = 0)
+            reduceMotion = true
+            measure(MeasureSpec.makeMeasureSpec(800, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            layout(0, 0, measuredWidth, measuredHeight)
+            setLinePresentation(emphasized = true, snap = true, SystemClock.uptimeMillis())
+        }
+        fun field(block: Any, name: String) = block.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(block)
+        val blocks = (LyricInkView::class.java.getDeclaredField("blocks").apply { isAccessible = true }.get(view) as List<*>).filterNotNull()
+        val bodyTop = blocks.filter { field(it, "pronunciation") == false && field(it, "translation") == false }
+            .minOf { field(it, "y") as Float }
+        val bodyBottom = blocks.filter { field(it, "pronunciation") == false && field(it, "translation") == false }
+            .maxOf { (field(it, "y") as Float) + (field(it, "layout") as android.text.StaticLayout).height }
+        val annotations = blocks.filter { field(it, "pronunciation") == true }
+        val kana = annotations.filter { field(it, "text").toString() in setOf("よぞら", "みあ") }
+        val romaji = annotations.filter { field(it, "text").toString() in setOf("yozora", "miageru") }
+        val translationY = blocks.single { field(it, "translation") == true }.let { field(it, "y") as Float }
+        assertTrue(kana.isNotEmpty() && romaji.isNotEmpty())
+        assertTrue("hiragana should sit above main text", kana.all { (field(it, "y") as Float) < bodyTop })
+        assertTrue("romaji should sit below main text", romaji.all { (field(it, "y") as Float) >= bodyBottom })
+        assertTrue("translation should sit below romaji", romaji.all { (field(it, "y") as Float) < translationY })
+    }
+
+    @Test fun customLayoutOrderPlacesTranslationAndKanaAboveMain() {
+        val model = LyricLine(1000, 4000, LyricVoice(
+            translation = "仰望夜空",
+            tokens = listOf(
+                LyricToken(1000, 4000, "夜空", pronunciation = "yozora", kanaRuby = listOf(LyricKanaRuby(0, 2, "よぞら"))),
+            ),
+        ))
+        val view = LyricInkView(RuntimeEnvironment.getApplication()).apply {
+            kanjiKanaBelowMain = true
+            lineLayoutOrder = listOf(
+                LyricLineSlot.TRANSLATION,
+                LyricLineSlot.PRONUNCIATION,
+                LyricLineSlot.KANA,
+                LyricLineSlot.MAIN,
+            )
+            bind(model, timing = "Word", credits = "", attribution = "", interlude = false,
+                translation = true, pronunciation = true, fontWeight = 0)
+            reduceMotion = true
+            measure(MeasureSpec.makeMeasureSpec(800, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            layout(0, 0, measuredWidth, measuredHeight)
+            setLinePresentation(emphasized = true, snap = true, SystemClock.uptimeMillis())
+        }
+        fun field(block: Any, name: String) = block.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(block)
+        val blocks = (LyricInkView::class.java.getDeclaredField("blocks").apply { isAccessible = true }.get(view) as List<*>).filterNotNull()
+        val transY = blocks.single { field(it, "translation") == true }.let { field(it, "y") as Float }
+        val romajiY = blocks.single { field(it, "pronunciation") == true && field(it, "text").toString() == "yozora" }
+            .let { field(it, "y") as Float }
+        val kanaY = blocks.single { field(it, "pronunciation") == true && field(it, "text").toString() == "よぞら" }
+            .let { field(it, "y") as Float }
+        val bodyY = blocks.single { field(it, "pronunciation") == false && field(it, "translation") == false }
+            .let { field(it, "y") as Float }
+        assertTrue(transY < romajiY && romajiY < kanaY && kanaY < bodyY)
+    }
+
+    @Test fun customLayoutOrderAllowsTranslationBetweenMainAndPronunciation() {
+        val model = LyricLine(1000, 4000, LyricVoice(
+            translation = "仰望夜空",
+            tokens = listOf(
+                LyricToken(1000, 4000, "夜空", pronunciation = "yozora", kanaRuby = listOf(LyricKanaRuby(0, 2, "よぞら"))),
+            ),
+        ))
+        val view = LyricInkView(RuntimeEnvironment.getApplication()).apply {
+            kanjiKanaBelowMain = true
+            lineLayoutOrder = listOf(
+                LyricLineSlot.MAIN,
+                LyricLineSlot.TRANSLATION,
+                LyricLineSlot.PRONUNCIATION,
+                LyricLineSlot.KANA,
+            )
+            bind(model, timing = "Word", credits = "", attribution = "", interlude = false,
+                translation = true, pronunciation = true, fontWeight = 0)
+            reduceMotion = true
+            measure(MeasureSpec.makeMeasureSpec(800, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            layout(0, 0, measuredWidth, measuredHeight)
+            setLinePresentation(emphasized = true, snap = true, SystemClock.uptimeMillis())
+        }
+        fun field(block: Any, name: String) = block.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(block)
+        val blocks = (LyricInkView::class.java.getDeclaredField("blocks").apply { isAccessible = true }.get(view) as List<*>).filterNotNull()
+        val bodyBottom = blocks.single { field(it, "pronunciation") == false && field(it, "translation") == false }
+            .let { (field(it, "y") as Float) + (field(it, "layout") as android.text.StaticLayout).height }
+        val transY = blocks.single { field(it, "translation") == true }.let { field(it, "y") as Float }
+        val pronY = blocks.single { field(it, "pronunciation") == true && field(it, "text").toString() == "yozora" }
+            .let { field(it, "y") as Float }
+        assertTrue(bodyBottom <= transY && transY < pronY)
+    }
+
+    @Test fun allTwentyFourLayoutPermutationsMeasureAndDrawCleanly() {
+        fun <T> permutations(items: List<T>): List<List<T>> = if (items.size <= 1) listOf(items) else {
+            items.flatMapIndexed { index, item ->
+                val rest = items.filterIndexed { i, _ -> i != index }
+                permutations(rest).map { listOf(item) + it }
+            }
+        }
+        val model = LyricLine(1000, 4000, LyricVoice(
+            translation = "仰望夜空",
+            tokens = listOf(
+                LyricToken(1000, 2000, "夜空", pronunciation = "yozora", kanaRuby = listOf(LyricKanaRuby(0, 2, "よぞら"))),
+                LyricToken(2000, 4000, "見上げる", pronunciation = "miageru", kanaRuby = listOf(LyricKanaRuby(0, 2, "みあ"))),
+            ),
+        ))
+        val allOrders = permutations(LyricLineSlot.entries)
+        assertEquals(24, allOrders.size)
+        for (order in allOrders) {
+            val view = LyricInkView(RuntimeEnvironment.getApplication()).apply {
+                kanjiKanaBelowMain = true
+                lineLayoutOrder = order
+                bind(model, timing = "Word", credits = "", attribution = "", interlude = false,
+                    translation = true, pronunciation = true, fontWeight = 0)
+                reduceMotion = true
+                measure(MeasureSpec.makeMeasureSpec(640, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                layout(0, 0, measuredWidth, measuredHeight)
+                setLinePresentation(emphasized = true, snap = true, SystemClock.uptimeMillis())
+            }
+            assertTrue("Expected positive height for order $order", view.measuredHeight > 0)
+            val blocks = (LyricInkView::class.java.getDeclaredField("blocks").apply { isAccessible = true }.get(view) as List<*>).filterNotNull()
+            assertTrue(blocks.isNotEmpty())
+            blocks.forEach { block ->
+                val y = block.javaClass.getDeclaredField("y").apply { isAccessible = true }.getFloat(block)
+                assertTrue("Expected finite non-negative y for $order, got $y", y.isFinite() && y >= 0f)
+            }
+            val bmp = view.frame(2000)
+            assertTrue(bmp.height > 0)
+        }
+    }
+
     @Test fun changingTextScaleRemeasuresAnAlreadyBoundRow() {
         val view = row()
         val original = view.measuredHeight
@@ -624,5 +768,110 @@ class LyricInkViewTest {
         check(totalAlpha > 0)
         val center = sum / totalAlpha
         return sqrt(squares / totalAlpha - center * center)
+    }
+
+    @Test
+    fun autospacePreservesExactGapBehaviorAcrossPureMixedWaveAndEmoji() {
+        val empty = LyricTextAutospace.apply("")
+        assertEquals("", empty.text)
+        assertEquals("", empty.layoutText())
+
+        val single = LyricTextAutospace.apply("愛")
+        assertEquals("愛", single.text)
+
+        val pureJa = LyricTextAutospace.apply("夜空を見上げる")
+        assertEquals("夜空を見上げる", pureJa.text)
+        assertFalse(pureJa.hasGapBefore(2))
+
+        val pureLatin = LyricTextAutospace.apply("Hello world 123")
+        assertEquals("Hello world 123", pureLatin.text)
+
+        val fullwidthLatin = LyricTextAutospace.apply("ＡＢあ")
+        assertEquals("ＡＢあ", fullwidthLatin.text)
+
+        val mixed = LyricTextAutospace.apply("愛してるLove")
+        assertEquals("愛してる\u3000Love", mixed.text)
+        assertTrue(mixed.hasGapBefore(4))
+        assertEquals(5, mixed.displayOffset(4))
+        assertEquals(4, mixed.displayEndOffset(4))
+
+        val wave = LyricTextAutospace.apply("100~200〜")
+        assertEquals("100\u3000~\u3000200\u3000〜", wave.text)
+
+        val emoji = LyricTextAutospace.apply("\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67あ")
+        assertEquals("\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67あ", emoji.text)
+    }
+
+    @Test
+    fun wordTimedRubyAndKanaCellsSweepWithoutBuildingUnusedPronunciationBands() {
+        val rubyModel = LyricLine(
+            1_000L,
+            4_000L,
+            LyricVoice(
+                translation = "抬头仰望夜空",
+                tokens = listOf(
+                    LyricToken(
+                        1_000L,
+                        2_500L,
+                        "夜空",
+                        pronunciation = "yozora",
+                        ruby = listOf(
+                            LyricRuby("よ", 1_000L, 1_750L),
+                            LyricRuby("ぞら", 1_750L, 2_500L),
+                        ),
+                        kanaRuby = listOf(LyricKanaRuby(0, 2, "よぞら")),
+                    ),
+                    LyricToken(
+                        2_500L,
+                        4_000L,
+                        "を見上げる",
+                        pronunciation = "wo miageru",
+                        kanaRuby = listOf(LyricKanaRuby(1, 3, "みあ")),
+                    ),
+                ),
+            ),
+        )
+        val view = LyricInkView(RuntimeEnvironment.getApplication()).apply {
+            kanjiKanaBelowMain = true
+            lineLayoutOrder = listOf(
+                LyricLineSlot.KANA,
+                LyricLineSlot.PRONUNCIATION,
+                LyricLineSlot.MAIN,
+                LyricLineSlot.TRANSLATION,
+            )
+            bind(
+                rubyModel,
+                timing = "Word",
+                credits = "",
+                attribution = "",
+                interlude = false,
+                translation = true,
+                pronunciation = true,
+                fontWeight = 0,
+            )
+            reduceMotion = true
+            measure(
+                MeasureSpec.makeMeasureSpec(720, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+            )
+            layout(0, 0, measuredWidth, measuredHeight)
+            setLinePresentation(emphasized = true, snap = true, SystemClock.uptimeMillis())
+        }
+        val bmp = view.frame(2_000L)
+        assertTrue(bmp.peakOpacity() > 150)
+
+        @Suppress("UNCHECKED_CAST")
+        val blocks = LyricInkView::class.java.getDeclaredField("blocks").apply { isAccessible = true }
+            .get(view) as List<Any>
+        val pronField = blocks.first().javaClass.getDeclaredField("pronunciation").apply { isAccessible = true }
+        val bandsField = blocks.first().javaClass.getDeclaredField("bands").apply { isAccessible = true }
+        val pronBlocks = blocks.filter { pronField.getBoolean(it) }
+        val mainBlocks = blocks.filter { !pronField.getBoolean(it) && (bandsField.get(it) as List<*>).isNotEmpty() }
+        assertTrue("Expected non-empty pronunciation/kana/ruby blocks", pronBlocks.isNotEmpty())
+        assertTrue("Expected timed main blocks to keep glyph bands", mainBlocks.isNotEmpty())
+        assertTrue(
+            "Pronunciation/kana/ruby blocks should skip unused buildTimedCell bands",
+            pronBlocks.all { (bandsField.get(it) as List<*>).isEmpty() },
+        )
     }
 }

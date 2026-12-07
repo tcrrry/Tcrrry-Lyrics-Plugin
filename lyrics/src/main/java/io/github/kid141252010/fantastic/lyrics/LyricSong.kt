@@ -80,3 +80,23 @@ public data class LyricAgent(
     val type: String = "",
     val name: String = "",
 )
+
+public enum class LyricLineSlot(public val key: String) {
+    PRONUNCIATION("pronunciation"),
+    MAIN("main"),
+    KANA("kana"),
+    TRANSLATION("translation");
+
+    public companion object {
+        public val DEFAULT_ORDER: List<LyricLineSlot> = listOf(PRONUNCIATION, MAIN, KANA, TRANSLATION)
+
+        public fun normalize(raw: List<LyricLineSlot>): List<LyricLineSlot> {
+            val seen = LinkedHashSet<LyricLineSlot>(entries.size)
+            raw.forEach { seen += it }
+            DEFAULT_ORDER.forEach { seen += it }
+            return seen.toList()
+        }
+
+        public fun fromKey(key: String): LyricLineSlot? = entries.firstOrNull { it.key == key }
+    }
+}

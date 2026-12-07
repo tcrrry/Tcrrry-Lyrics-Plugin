@@ -1,0 +1,58 @@
+{
+  "assets": [
+    {
+      "file": "output-devices/earclip.png",
+      "source": "https://consumer.huawei.com/cn/support/content/zh-cn15986210/",
+      "owner": "Huawei",
+      "license": "Original owner retains copyright; not relicensed under the plugin GPL.",
+      "tintable": true,
+      "processing": "Existing silhouette, uniform white tint and transparent-margin trimming.",
+      "sha256": "f0fbf04afc598ec445667292a4ee45bcd4d4f3b25113ccf58559f59fcf5607ed"
+    },
+    {
+      "file": "output-devices/airpods.png",
+      "source": "https://github.com/brendanballon/sfsymbols-svg/blob/master/symbols/airpods.svg",
+      "owner": "Apple SF Symbols",
+      "license": "Original owner retains copyright; not relicensed under the plugin GPL.",
+      "tintable": true,
+      "processing": "Existing silhouette, uniform white tint and transparent-margin trimming.",
+      "sha256": "53a98e0e59f165bcf7949be3e22128287e2904a3cc30b6eeec2f9ca4f295366c"
+    },
+    {
+      "file": "output-devices/in-ear.png",
+      "source": "https://github.com/brendanballon/sfsymbols-svg/blob/master/symbols/airpods.pro.svg",
+      "owner": "Apple SF Symbols",
+      "license": "Original owner retains copyright; not relicensed under the plugin GPL.",
+      "tintable": true,
+      "processing": "Existing silhouette, uniform white tint and transparent-margin trimming.",
+      "sha256": "8025738ef8ec7cf2bf7e2928b71f7dad69422a07d7fc2d5cd169f9b0fc7505b1"
+    },
+    {
+      "file": "output-devices/over-ear.png",
+      "source": "https://github.com/brendanballon/sfsymbols-svg/blob/master/symbols/headphones.svg",
+      "owner": "Apple SF Symbols",
+      "license": "Original owner retains copyright; not relicensed under the plugin GPL.",
+      "tintable": true,
+      "processing": "Existing silhouette, uniform white tint and transparent-margin trimming.",
+      "sha256": "024e1c8c7373d7fcec2121ea7d240c202e6962e4efef12252362020f42368dad"
+    },
+    {
+      "file": "output-devices/earhook.png",
+      "source": "https://github.com/brendanballon/sfsymbols-svg/blob/master/symbols/beats.powerbeats.pro.svg",
+      "owner": "Apple SF Symbols",
+      "license": "Original owner retains copyright; not relicensed under the plugin GPL.",
+      "tintable": true,
+      "processing": "Existing silhouette, uniform white tint and transparent-margin trimming.",
+      "sha256": "9349d9849e10d4af38c99759325b45643df42fd1857f9fde326f02f5e91f5f83"
+    },
+    {
+      "file": "output-devices/wired.png",
+      "source": "https://github.com/brendanballon/sfsymbols-svg/blob/master/symbols/earpods.svg",
+      "owner": "Apple SF Symbols",
+      "license": "Original owner retains copyright; not relicensed under the plugin GPL.",
+      "tintable": true,
+      "processing": "Existing silhouette, uniform white tint and transparent-margin trimming.",
+      "sha256": "325c6c40ad752e7780457d4c91fb4e674f3703fa2bc5b4eb08f59ce6665bd262"
+    }
+  ]
+}

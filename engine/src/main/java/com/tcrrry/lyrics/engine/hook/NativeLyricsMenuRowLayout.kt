@@ -27,7 +27,14 @@ internal class NativeLyricsMenuRowLayout(context: Context, label: String, detail
             text = label
             setTextColor(Color.WHITE)
             setSingleLine(true)
-            setHorizontallyScrolling(false)
+            setHorizontallyScrolling(!autoSizeLabel)
+            if (!autoSizeLabel) {
+                ellipsize = android.text.TextUtils.TruncateAt.MARQUEE
+                marqueeRepeatLimit = -1
+                isHorizontalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(16))
+                isSelected = true
+            }
             textSize = 14f
             labelSizePx?.let { setTextSize(TypedValue.COMPLEX_UNIT_PX, it) }
             if (autoSizeLabel) setAutoSizeTextTypeUniformWithConfiguration(

@@ -4,7 +4,7 @@ internal enum class AudioOutputKind { PHONE_SPEAKER, BLUETOOTH, BLUETOOTH_SPEAKE
 internal data class AudioOutputRoute(val kind: AudioOutputKind, val name: String? = null, val address: String? = null) {
     val isBluetooth get() = kind == AudioOutputKind.BLUETOOTH || kind == AudioOutputKind.BLUETOOTH_SPEAKER
 }
-internal data class AudioOutputState(val name: String?, val icon: OutputDeviceIcon)
+internal data class AudioOutputState(val name: String?, val icon: OutputDeviceIcon, val deviceKey: String? = null)
 
 /** Connected outputs are not evidence of which device carries music. */
 internal object AudioOutputRouting {
@@ -26,7 +26,7 @@ internal object AudioOutputRouting {
 
     fun presentation(route: AudioOutputRoute?, bluetooth: BluetoothOutputState? = null): AudioOutputState = when (route?.kind) {
         AudioOutputKind.PHONE_SPEAKER -> AudioOutputState(null, OutputDeviceIcon.SYSTEM)
-        AudioOutputKind.HEADPHONES -> AudioOutputState(null, OutputDeviceIcon.HEADPHONES)
+        AudioOutputKind.HEADPHONES -> AudioOutputState(BluetoothOutputName.clean(route.name), OutputDeviceIcon.WIRED)
         AudioOutputKind.EXTERNAL_SPEAKER -> AudioOutputState(BluetoothOutputName.clean(route.name), OutputDeviceIcon.SPEAKER)
         AudioOutputKind.BLUETOOTH, AudioOutputKind.BLUETOOTH_SPEAKER -> AudioOutputState(
             bluetooth?.name ?: BluetoothOutputName.clean(route.name),

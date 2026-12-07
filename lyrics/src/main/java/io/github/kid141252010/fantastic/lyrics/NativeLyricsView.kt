@@ -300,6 +300,7 @@ open class NativeLyricsView @JvmOverloads constructor(
     private var pronunciationOpacity = .6f
     private var translationOpacity = .7f
     private var kanjiKanaBelowMain = false
+    private var lineLayoutOrder: List<LyricLineSlot> = LyricLineSlot.DEFAULT_ORDER
 
     private var spatialPronunciation = false
     fun setSpatialPronunciation(enabled: Boolean) {
@@ -318,6 +319,30 @@ open class NativeLyricsView @JvmOverloads constructor(
         if (document != null) {
             val applyReflow = {
                 if (kanjiKanaBelowMain == enabled && document != null) {
+                    val anchor = browsingAnchorForReflow()
+                    recycledViewPool.clear()
+                    ink.notifyDataSetChanged()
+                    alignAfterReflow(anchor)
+                    requestLayout()
+                    invalidate()
+                    scheduleFrame()
+                }
+            }
+            if (isComputingLayout) post(applyReflow) else applyReflow()
+        }
+    }
+
+    fun setLineLayoutOrder(order: List<LyricLineSlot>) {
+        if (lineLayoutOrder === order) return
+        val normalized = LyricLineSlot.normalize(order)
+        if (lineLayoutOrder == normalized) return
+        lineLayoutOrder = normalized
+        for (index in 0 until childCount) {
+            (getChildAt(index) as? LyricInkView)?.lineLayoutOrder = normalized
+        }
+        if (document != null) {
+            val applyReflow = {
+                if (lineLayoutOrder == normalized && document != null) {
                     val anchor = browsingAnchorForReflow()
                     recycledViewPool.clear()
                     ink.notifyDataSetChanged()
@@ -1725,6 +1750,9 @@ open class NativeLyricsView @JvmOverloads constructor(
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): InkHolder {
             val view = if (viewType == 1) LyricInterludeView(parent.context) else LyricInkView(parent.context, theme, glyphInk).apply {
+                spatialPronunciation = this@NativeLyricsView.spatialPronunciation
+                kanjiKanaBelowMain = this@NativeLyricsView.kanjiKanaBelowMain
+                lineLayoutOrder = this@NativeLyricsView.lineLayoutOrder
                 onContentLayoutChanged = ::prepareInkResize
             }
             view.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
@@ -1738,6 +1766,7 @@ open class NativeLyricsView @JvmOverloads constructor(
                     (holder.itemView as? LyricInkView)?.let { view ->
                         view.spatialPronunciation = spatialPronunciation
                 view.kanjiKanaBelowMain = kanjiKanaBelowMain
+                view.lineLayoutOrder = lineLayoutOrder
                         view.forceLayout()
                     }
                     applyRowTypography(holder.itemView, position)
@@ -1761,6 +1790,7 @@ open class NativeLyricsView @JvmOverloads constructor(
                 view.translationOpacity = translationOpacity
                 view.spatialPronunciation = spatialPronunciation
                 view.kanjiKanaBelowMain = kanjiKanaBelowMain
+                view.lineLayoutOrder = lineLayoutOrder
                 if (view.refreshTypeface(typographyRevision)) {
                     view.requestLayout()
                     view.invalidate()
@@ -1848,6 +1878,7 @@ open class NativeLyricsView @JvmOverloads constructor(
                 view.translationOpacity = translationOpacity
                 view.spatialPronunciation = spatialPronunciation
                 view.kanjiKanaBelowMain = kanjiKanaBelowMain
+                view.lineLayoutOrder = lineLayoutOrder
                 view.bind(line, timed, if (isCredit) credits else "", if (isCredit) attribution else "", false,
                     translation, pronunciation, lyricFontWeight,
                     backgroundAbove = index?.let { timeline?.lines?.getOrNull(it)?.backgroundAbove } == true,

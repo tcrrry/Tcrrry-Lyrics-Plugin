@@ -196,13 +196,13 @@ internal object TcrrryLyricsSettingsUi {
                 addView(binaryChoice(activity, "插件歌词源修改", replacementEnabled) { enabled ->
                     policy.updateLyricsReplacementEnabled(activity, enabled)
                     if (id > 0L) CurrentLyricsSourceStatus.refresh(id)
-                    toast(activity, if (enabled) "已开启插件歌词源修改" else "已关闭插件歌词源修改，将保留 Apple Music 原生歌词")
+                    toast(activity, if (enabled) "已开启插件歌词源修改" else "已关闭插件歌词源修改，将跟随 AM++ 宿主选择的歌词")
                     changed()
                 })
                 addView(label(
                     activity,
-                    if (replacementEnabled) "开启后可自动匹配与切换第三方歌词源；关闭后将保留 Apple Music 原生歌词，其余增强功能不受影响"
-                    else "当前已关闭，插件不再拦截或替换歌词，仅保留 Apple Music 原生歌词，其余增强功能正常使用",
+                    if (replacementEnabled) "开启后可自动匹配与切换第三方歌词源；关闭后将跟随 AM++ 宿主选择的歌词，其余增强功能不受影响"
+                    else "当前已关闭，插件不再自动匹配或替换歌词，跟随 AM++ 宿主选择的歌词，其余增强功能正常使用",
                     12f,
                     if (replacementEnabled) colors.text else colors.secondary,
                 ), fullMargin(activity, 8))
@@ -223,6 +223,13 @@ internal object TcrrryLyricsSettingsUi {
             if (supportsLyricKtControls()) {
                 body.addView(menuRow(activity, "歌词亮度", "调整正文、发音与译文") {
                     showLyricBrightness(activity)
+                }, fullMargin(activity, 14))
+                body.addView(menuRow(activity, "歌词排版顺序",
+                    policy.lyricLayoutOrder(activity).joinToString(" › ", transform = policy::lyricLayoutSlotLabel)) {
+                    showLyricLayoutOrderEditor(activity) {
+                        refreshPage()
+                        redraw()
+                    }
                 }, fullMargin(activity, 14))
             }
             body.addView(segmentedChoice(activity, "匹配优先级", listOf("质量优先", "逐字优先"),
@@ -366,7 +373,7 @@ internal object TcrrryLyricsSettingsUi {
                 CurrentLyricsSourceStatus.refreshSilently(id); refreshPage()
             }, fullMargin(activity, 8))
             if (supportsLyricKtControls()) {
-                body.addView(binaryChoice(activity, "日语汉字下方假名", policy.kanjiKanaBelowMain(activity)) { enabled ->
+                body.addView(binaryChoice(activity, "日语汉字假名注音", policy.kanjiKanaBelowMain(activity)) { enabled ->
                     policy.updateKanjiKanaBelowMain(activity, enabled)
                 }, fullMargin(activity, 8))
             }
@@ -382,6 +389,52 @@ internal object TcrrryLyricsSettingsUi {
             body.addView(reloadAuxiliariesAction(activity, id, refreshPage), fullMargin(activity, 10))
         }
         redraw()
+        dialog.show()
+    }
+
+    private fun showOutputDeviceIcons(activity: Activity) {
+        val routing = dev.kifranei.ampp.media.SystemAudioOutput(activity,
+            activity.getSystemService(android.media.AudioManager::class.java)) {}
+        val state = try { routing.current() } finally { routing.close() }
+        val preferences = dev.kifranei.ampp.media.OutputDevicePreferences
+        val body = card(activity)
+        val colors = SettingsUiTheme.colors(activity)
+        body.addView(title(activity, "听歌设备图标", 20f))
+        body.addView(label(activity, state.name ?: "当前使用设备扬声器", 14f, colors.text), fullMargin(activity, 10))
+        body.addView(label(activity, "用于播放页的 iOS 媒体控制按钮。选择后记住当前设备，下次连接自动使用。系统无法提供型号的有线耳机可手动选择。", 13f, colors.secondary), fullMargin(activity, 8))
+        val dialog = bubbleDialog(activity, body)
+        val key = state.deviceKey
+        if (key != null) {
+            val selected = preferences.selected(activity, key)
+            body.addView(action(activity, if (selected == null) "✓ 自动识别" else "自动识别") {
+                preferences.save(activity, key, null)
+                dialog.dismiss()
+            }, fullMargin(activity, 12))
+            val factory = dev.kifranei.ampp.media.IosDeviceOutputDrawable.Factory(
+                com.tcrrry.lyrics.plugin.PluginLifetime.context, activity.resources)
+            val icons = listOf(dev.kifranei.ampp.media.OutputDeviceIcon.EARCLIP,
+                dev.kifranei.ampp.media.OutputDeviceIcon.IN_EAR,
+                dev.kifranei.ampp.media.OutputDeviceIcon.EARBUDS,
+                dev.kifranei.ampp.media.OutputDeviceIcon.OVER_EAR,
+                dev.kifranei.ampp.media.OutputDeviceIcon.EARHOOK,
+                dev.kifranei.ampp.media.OutputDeviceIcon.WIRED,
+                dev.kifranei.ampp.media.OutputDeviceIcon.SPEAKER)
+            icons.forEach { icon ->
+                val drawable = factory.create().apply { kind = icon; setTint(colors.text) }
+                val row = LinearLayout(activity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(android.widget.ImageView(activity).apply { setImageDrawable(drawable) },
+                        LinearLayout.LayoutParams(dp(activity, 28), dp(activity, 28)))
+                    addView(action(activity, (if (selected == icon) "✓ " else "") + preferences.label(icon)) {
+                        preferences.save(activity, key, icon)
+                        dialog.dismiss()
+                    }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                }
+                body.addView(row, fullMargin(activity, 6))
+            }
+        } else {
+            body.addView(label(activity, "连接耳机或音箱后，可为该设备选择图标。", 14f, colors.secondary), fullMargin(activity, 14))
+        }
         dialog.show()
     }
 
@@ -431,6 +484,10 @@ internal object TcrrryLyricsSettingsUi {
             }
         }
         body.addView(listenRow, fullMargin(activity, 14))
+        body.addView(menuRow(activity, "听歌设备图标", "自动识别耳夹、入耳、耳塞和大耳，也可按设备指定") {
+            showOutputDeviceIcons(activity)
+        }, fullMargin(activity, 14))
+
 
         val kifRow = menuRow(activity, "Kifranei 媒体插件（移植）", com.tcrrry.lyrics.plugin.MoreToolsCoordinator.kifraneiMenuSummary(activity)) {}
         var kifSummaryView: TextView? = null
@@ -4552,6 +4609,154 @@ internal object TcrrryLyricsSettingsUi {
             dialog.dismiss()
             toast(activity, "已更新歌词源顺序")
             refreshPage()
+        }
+        body.addView(pairedActions(activity, reset, save), fullMargin(activity, 12))
+        dialog.show()
+    }
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun showLyricLayoutOrderEditor(activity: Activity, onChanged: () -> Unit) {
+        val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
+        val items = policy.lyricLayoutOrder(activity).toMutableList()
+        val colors = SettingsUiTheme.colors(activity)
+        val body = card(activity)
+        body.addView(title(activity, "歌词排版顺序", 20f))
+        body.addView(label(activity, "长按拖动或点击右侧箭头调整上下位置；其中「平假名」需开启「翻译与注音 → 日语汉字假名注音」后显示",
+            12f, colors.secondary), fullMargin(activity, 6))
+        val dialog = bubbleDialog(activity, body, compact = true)
+
+        val preview = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 14), dp(activity, 10))
+            background = shape(activity, colors.raised, 12, colors.outline)
+        }
+        val rows = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+
+        fun drawPreview() {
+            preview.removeAllViews()
+            preview.addView(label(activity, "效果预览", 11f, colors.secondary))
+            items.forEach { slot ->
+                val (sample, sizeSp, color, weight) = when (slot) {
+                    com.tcrrry.lyrics.lyrickt.LyricLineSlot.PRONUNCIATION -> listOf("yozora  ·  发音", 12f, colors.secondary, 500)
+                    com.tcrrry.lyrics.lyrickt.LyricLineSlot.MAIN -> listOf("夜空  ·  正文", 17f, colors.text, 700)
+                    com.tcrrry.lyrics.lyrickt.LyricLineSlot.KANA -> listOf("よぞら  ·  平假名", 11f, colors.secondary, 600)
+                    com.tcrrry.lyrics.lyrickt.LyricLineSlot.TRANSLATION -> listOf("仰望夜空  ·  翻译", 12f, colors.secondary, 500)
+                }
+                val text = label(activity, sample as String, sizeSp as Float, color as Int).apply {
+                    typeface = if ((weight as Int) >= 600) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                }
+                preview.addView(text, fullMargin(activity, 3))
+            }
+        }
+
+        lateinit var drawRows: () -> Unit
+        fun moveSlot(from: Int, to: Int) {
+            if (from !in items.indices || to !in items.indices || from == to) return
+            items.add(to, items.removeAt(from))
+            drawPreview()
+            drawRows()
+        }
+
+        drawRows = {
+            rows.removeAllViews()
+            items.forEachIndexed { index, slot ->
+                val rank = label(activity, "${index + 1}.", 14f, colors.primary).apply {
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    minimumWidth = dp(activity, 24)
+                }
+                val name = title(activity, policy.lyricLayoutSlotLabel(slot), 15f)
+                fun arrowButton(symbol: String, desc: String, enabled: Boolean, step: Int) = label(
+                    activity, symbol, 14f, colors.primary,
+                ).apply {
+                    contentDescription = desc
+                    gravity = Gravity.CENTER
+                    minimumWidth = dp(activity, 34)
+                    minimumHeight = dp(activity, 34)
+                    alpha = if (enabled) 1f else 0.28f
+                    isClickable = enabled
+                    isEnabled = enabled
+                    setOnClickListener { if (enabled) moveSlot(index, index + step) }
+                }
+                val up = arrowButton("↑", "上移${policy.lyricLayoutSlotLabel(slot)}", index > 0, -1)
+                val down = arrowButton("↓", "下移${policy.lyricLayoutSlotLabel(slot)}", index < items.lastIndex, 1)
+                val handle = label(activity, "☰", 18f, colors.secondary).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 4), dp(activity, 6))
+                }
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(activity, 48)
+                    setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                    background = shape(activity, colors.raised, 12, colors.outline)
+                    SettingsGlassMaterial.mark(this, SettingsGlassKind.Button)
+                    addView(rank)
+                    addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = dp(activity, 6)
+                    })
+                    addView(up)
+                    addView(down)
+                    addView(handle)
+                }
+                fun startDrag() = row.startDragAndDrop(null, View.DragShadowBuilder(row), row, 0)
+                row.setOnLongClickListener { startDrag() }
+                handle.setOnTouchListener { _, event ->
+                    event.actionMasked == android.view.MotionEvent.ACTION_DOWN && startDrag()
+                }
+                rows.addView(row, fullMargin(activity, 8))
+            }
+        }
+
+        rows.setOnDragListener { _, event ->
+            val dragged = event.localState as? View
+            val from = rows.indexOfChild(dragged)
+            when (event.action) {
+                android.view.DragEvent.ACTION_DRAG_STARTED -> from >= 0
+                android.view.DragEvent.ACTION_DRAG_ENTERED,
+                android.view.DragEvent.ACTION_DRAG_LOCATION,
+                android.view.DragEvent.ACTION_DROP -> {
+                    if (from !in items.indices) return@setOnDragListener false
+                    var to = items.lastIndex
+                    for (index in items.indices) {
+                        if (event.y < rows.getChildAt(index).bottom) {
+                            to = index
+                            break
+                        }
+                    }
+                    if (event.action == android.view.DragEvent.ACTION_DROP) {
+                        if (from != to) items.add(to, items.removeAt(from))
+                        rows.post { drawPreview(); drawRows() }
+                    } else {
+                        for (index in items.indices) {
+                            rows.getChildAt(index).alpha = if (index == to) 0.7f else 1f
+                        }
+                    }
+                    true
+                }
+                android.view.DragEvent.ACTION_DRAG_EXITED,
+                android.view.DragEvent.ACTION_DRAG_ENDED -> {
+                    for (index in 0 until rows.childCount) rows.getChildAt(index).alpha = 1f
+                    true
+                }
+                else -> false
+            }
+        }
+
+        drawPreview()
+        drawRows()
+        body.addView(preview, fullMargin(activity, 10))
+        body.addView(rows, fullMargin(activity, 8))
+        val reset = action(activity, "恢复默认") {
+            policy.resetLyricLayoutOrder(activity)
+            dialog.dismiss()
+            toast(activity, "已恢复默认排版顺序")
+            onChanged()
+        }
+        val save = action(activity, "保存顺序", emphasized = true) {
+            policy.updateLyricLayoutOrder(activity, items)
+            dialog.dismiss()
+            toast(activity, "已更新歌词排版顺序")
+            onChanged()
         }
         body.addView(pairedActions(activity, reset, save), fullMargin(activity, 12))
         dialog.show()

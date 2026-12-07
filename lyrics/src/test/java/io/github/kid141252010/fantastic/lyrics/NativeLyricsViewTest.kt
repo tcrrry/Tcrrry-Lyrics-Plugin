@@ -171,6 +171,41 @@ class NativeLyricsViewTest {
         }
     }
 
+    @Test fun changingLineLayoutOrderReflowsAttachedRowsSafely() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val view = NativeLyricsView(host.get())
+            host.get().setContentView(view)
+            val song = LyricSong(
+                timing = "Word",
+                duration = 4_000L,
+                lines = listOf(
+                    LyricLine(
+                        1000L, 3000L,
+                        LyricVoice(
+                            translation = "仰望夜空",
+                            tokens = listOf(
+                                LyricToken(1000L, 3000L, "夜空", pronunciation = "yozora",
+                                    kanaRuby = listOf(LyricKanaRuby(0, 2, "よぞら"))),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            view.setSong(song, 1_500L, playing = false)
+            view.setKanjiKanaBelowMain(true)
+            val customOrder = listOf(
+                LyricLineSlot.KANA,
+                LyricLineSlot.MAIN,
+                LyricLineSlot.PRONUNCIATION,
+                LyricLineSlot.TRANSLATION,
+            )
+            view.setLineLayoutOrder(customOrder)
+            view.layoutForTest()
+            assertEquals(customOrder, view.row().lineLayoutOrder)
+            assertTrue(view.row().height > 0)
+        }
+    }
+
     @Test fun followRecoveryYieldsToManualBrowseThenResumesAfterIdleTimeout() {
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             val view = object : NativeLyricsView(host.get()) { override fun hasWindowFocus() = true }

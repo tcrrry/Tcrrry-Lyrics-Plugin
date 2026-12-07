@@ -48,6 +48,7 @@ internal class PluginLyricKtBridge(
     private var hostStyleJob: Job? = null
     private var closed = false
     @Volatile internal var shouldHoldNativeWhileLoading: ((Long) -> Boolean)? = null
+    @Volatile internal var documentOverride: ((Long, String) -> String)? = null
     private var latestReadyDocument: Document? = null
     private var waitingSongId: Long? = null
     private val releaseWaitingTimeout = Runnable {
@@ -270,7 +271,8 @@ internal class PluginLyricKtBridge(
         if (currentSong.current()?.details?.appleMusicId != id) return@onMain
         if (!com.tcrrry.lyrics.engine.lyrics.TtmlInputPolicy.isAcceptable(xml)) return@onMain
         if (waitingSongId == id) clearWaitingGate()
-        val doc = Document(id, xml)
+        val resolved = documentOverride?.invoke(id, xml) ?: xml
+        val doc = Document(id, resolved)
         if (latestReadyDocument == doc && sessions.isNotEmpty() &&
             sessions.entries.all { (fragment, session) -> documents[fragment] == doc && session.document == doc }
         ) {
@@ -309,7 +311,7 @@ internal class PluginLyricKtBridge(
             }
             return@onMain
         }
-        val offer = Offer(Document(id, xml), WeakReference(pointer), SystemClock.uptimeMillis())
+        val offer = Offer(Document(id, documentOverride?.invoke(id, xml) ?: xml), WeakReference(pointer), SystemClock.uptimeMillis())
         offers[fragment] = offer
         acceptOffer(fragment, offer)
     }
@@ -407,6 +409,7 @@ internal class PluginLyricKtBridge(
         private var lastPronunciation: Boolean? = null
         private var lastSpatialPronunciation: Boolean? = null
         private var lastKanjiKanaBelowMain: Boolean? = null
+        private var lastLineLayoutOrder: List<com.tcrrry.lyrics.lyrickt.LyricLineSlot>? = null
         private var lastFutureBlurEnabled: Boolean? = null
         private var previous = -1L
         private var sampledAt = 0L
@@ -550,11 +553,14 @@ internal class PluginLyricKtBridge(
             view.setTextBrightness(policy.highlightBrightness(root.context), policy.baseBrightness(root.context), policy.auxiliaryBrightness(root.context))
             val spatial = policy.rubyPronunciation(root.context)
             val belowMain = policy.kanjiKanaBelowMain(root.context)
+            val layoutOrder = policy.lyricLayoutOrder(root.context)
             lastSpatialPronunciation = spatial
             lastKanjiKanaBelowMain = belowMain
+            lastLineLayoutOrder = layoutOrder
             if (animate) contentTransition.cancel(view)
             view.setSpatialPronunciation(spatial)
             view.setKanjiKanaBelowMain(belowMain)
+            view.setLineLayoutOrder(layoutOrder)
         }
 
         fun applyHostStyle(fontChanged: Boolean = false) {

@@ -91,7 +91,7 @@ internal class LyricInkView(
     ) {
         val mainBounds = main.bands.map { it.inkBounds }
         val sharesColumn = columnWidth > 0f && main.bands.size == 1 &&
-            (reading?.bands?.size ?: 0) <= 1 && (ruby?.bands?.size ?: 0) <= 1
+            (reading?.layout?.lineCount ?: 0) <= 1 && (ruby?.layout?.lineCount ?: 0) <= 1
         val width = if (sharesColumn) columnWidth else mainBounds.sumOf { it.width.toDouble() }.toFloat() * main.scaleX
         var distance = 0f
     }
@@ -280,6 +280,7 @@ internal class LyricInkView(
     private val glyphPath = Path()
     private val glyphLineClip = Path()
     private val glyphBounds = RectF()
+    private val charBreaks: BreakIterator by lazy(LazyThreadSafetyMode.NONE) { BreakIterator.getCharacterInstance() }
     private val blocks = ArrayList<Block>(6)
     private var keepGlyphTextures = false
     private var mainSweep: LyricSweepTrack? = null
@@ -357,6 +358,16 @@ internal class LyricInkView(
         set(value) {
             if (field != value) {
                 field = value
+                invalidateLayout()
+                forceLayout()
+            }
+        }
+    var lineLayoutOrder: List<LyricLineSlot> = LyricLineSlot.DEFAULT_ORDER
+        set(value) {
+            if (field === value) return
+            val normalized = LyricLineSlot.normalize(value)
+            if (field != normalized) {
+                field = normalized
                 invalidateLayout()
                 forceLayout()
             }
@@ -1044,7 +1055,7 @@ internal class LyricInkView(
 
     private fun wordGroups(tokens: List<LyricToken>, groupIndices: IntArray): Array<Emphasis?> {
         val result = arrayOfNulls<Emphasis>(tokens.size)
-        val iterator = BreakIterator.getCharacterInstance()
+        val iterator = charBreaks
         val lastWord = tokens.lastOrNull { it.text.isNotBlank() }?.text.orEmpty()
         var index = 0
         while (index < tokens.size) {
@@ -1222,6 +1233,13 @@ internal class LyricInkView(
             val weights = LyricWordBreaks(rawSource).weightsAfter(offsets)
             DoubleArray(columns.size) { minOf(weights[it * 2], weights[it * 2 + 1]) }
         }
+        val rowSlots = lineLayoutOrder.filter {
+            it == LyricLineSlot.PRONUNCIATION || it == LyricLineSlot.MAIN || it == LyricLineSlot.KANA
+        }
+        val readingAboveMain =
+            lineLayoutOrder.indexOf(LyricLineSlot.PRONUNCIATION) < lineLayoutOrder.indexOf(LyricLineSlot.MAIN)
+        val kanaAboveMain =
+            lineLayoutOrder.indexOf(LyricLineSlot.KANA) < lineLayoutOrder.indexOf(LyricLineSlot.MAIN)
         var y = top
         var start = 0
         for (end in rowEnds) {
@@ -1236,15 +1254,44 @@ internal class LyricInkView(
             val rightAligned = duetRightAligned ?: (bidi.baseLevel == 1)
             var left = x + if (rightAligned) available - rowWidth else 0f
             val rubyHeight = row.maxOf { it.ruby?.height ?: 0 }
-            val readingHeight = row.maxOf { it.reading?.height ?: 0 }
+            val readingHeight = if (paired) row.maxOf { it.reading?.height ?: 0 } else 0
             val kanaHeight = if (showKana) row.maxOf { col -> col.kana.maxOfOrNull { it.layout.height } ?: 0 } else 0
-            val mainTop = y + rubyHeight + readingHeight
             val mainBaseline = row.maxOf { it.main.getLineBaseline(0) }
             val mainDescent = row.maxOf { it.main.height - it.main.getLineBaseline(0) }
-            val mainBottom = mainTop + mainBaseline + mainDescent
-            val kanaTop = mainBottom + dp(KANJI_KANA_GAP_DP)
-            val readingBaseline = row.maxOf { it.reading?.getLineBaseline(0) ?: 0 }
-            val readingDescent = row.maxOf { it.reading?.let { layout -> layout.height - layout.getLineBaseline(0) } ?: 0 }
+            val mainBlockHeight = rubyHeight + mainBaseline + mainDescent
+            var cursorY = y
+            var prevSlot: LyricLineSlot? = null
+            var readingTop = y
+            var kanaTop = y
+            var mainTop = y
+            for (slot in rowSlots) {
+                fun gapBefore(next: LyricLineSlot): Float = when {
+                    prevSlot == null -> 0f
+                    prevSlot == LyricLineSlot.PRONUNCIATION && next == LyricLineSlot.MAIN -> 0f
+                    else -> dp(KANJI_KANA_GAP_DP)
+                }
+                when (slot) {
+                    LyricLineSlot.PRONUNCIATION -> if (paired && readingHeight > 0) {
+                        cursorY += gapBefore(slot)
+                        readingTop = cursorY
+                        cursorY += readingHeight
+                        prevSlot = slot
+                    }
+                    LyricLineSlot.KANA -> if (showKana && kanaHeight > 0) {
+                        cursorY += gapBefore(slot)
+                        kanaTop = cursorY
+                        cursorY += kanaHeight
+                        prevSlot = slot
+                    }
+                    LyricLineSlot.MAIN -> {
+                        cursorY += gapBefore(slot)
+                        mainTop = cursorY + rubyHeight
+                        cursorY += mainBlockHeight
+                        prevSlot = slot
+                    }
+                    LyricLineSlot.TRANSLATION -> Unit
+                }
+            }
             val lastOffset = columns[end - 1].offset
             for (column in row) {
                 val rightToLeft = bidi.getLevelAt(column.offset) % 2 != 0
@@ -1262,11 +1309,10 @@ internal class LyricInkView(
                         this.backing = backing
                         pronunciation = reading || ruby
                     }
-                    if (timed) {
-                        val floating = !reading && !ruby
+                    if (timed && !reading && !ruby) {
                         buildTimedCell(
-                            block, column.token, if (floating) emphasis?.get(column.tokenIndex) else null,
-                            groupIndices[column.tokenIndex], floating,
+                            block, column.token, emphasis?.get(column.tokenIndex),
+                            groupIndices[column.tokenIndex], floating = true,
                         )
                     }
                     blocks += block
@@ -1279,9 +1325,14 @@ internal class LyricInkView(
                 val reading = if (paired) column.reading?.let {
                     val isCjkAboveLatin = AmllWordMotion.isAmllCjk(it.text.toString()) && !AmllWordMotion.isAmllCjk(main.text)
                     val colReadingPadding = if (isCjkAboveLatin) 0f else readingPadding
+                    val baselineY = if (readingAboveMain) {
+                        readingTop + (readingHeight - it.height) + it.getLineBaseline(0)
+                    } else {
+                        readingTop + it.getLineBaseline(0)
+                    }
                     addCell(
                         it,
-                        y + (readingHeight - it.height) + it.getLineBaseline(0),
+                        baselineY,
                         reading = true,
                         cellLeft = alignedReadingLeft(main, it, left, column.width, colReadingPadding),
                     )
@@ -1302,9 +1353,14 @@ internal class LyricInkView(
                         var cellLeft = (centerX - w / 2f).coerceIn(left, (maxRight - w).coerceAtLeast(left))
                         if (cellLeft < minNextLeft) cellLeft = minNextLeft
                         minNextLeft = cellLeft + w + dp(1f)
+                        val kanaBaselineY = if (kanaAboveMain) {
+                            kanaTop + (kanaHeight - cell.layout.height) + cell.layout.getLineBaseline(0)
+                        } else {
+                            kanaTop + cell.layout.getLineBaseline(0)
+                        }
                         addCell(
                             cell.layout,
-                            kanaTop + cell.layout.getLineBaseline(0),
+                            kanaBaselineY,
                             reading = true,
                             cellLeft = cellLeft,
                         )
@@ -1314,11 +1370,13 @@ internal class LyricInkView(
                 cells?.set(column.tokenIndex, TimedCell(main, reading, ruby, left, sweepWidth))
                 left += column.width + if (rightToLeft) 0f else gap
             }
-            y = if (kanaHeight > 0) {
-                mainBottom + dp(KANJI_KANA_GAP_DP) + kanaHeight +
-                    (if (end < columns.size) dp(KANJI_KANA_WRAP_GAP_DP) else 0f)
-            } else {
-                mainBottom + (if (paired) dp(LyricMotion.pronunciationRowPaddingDp) else 0f)
+            val hasBelowMainBand =
+                (showKana && kanaHeight > 0 && !kanaAboveMain) || (paired && readingHeight > 0 && !readingAboveMain)
+            y = cursorY + when {
+                end < columns.size && kanaHeight > 0 -> dp(KANJI_KANA_WRAP_GAP_DP)
+                end < columns.size && paired -> dp(LyricMotion.pronunciationRowPaddingDp)
+                kanaHeight == 0 && paired && !hasBelowMainBand -> dp(LyricMotion.pronunciationRowPaddingDp)
+                else -> 0f
             }
             start = end
         }
@@ -1464,33 +1522,66 @@ internal class LyricInkView(
             }
             val mainSize = resolvedMainTextSize(backing)
             val timed = isWord && hasTimed
-            val paired = (timed || spatialPronunciation) && showPronunciation && tokens.any { it.pronunciation.isNotBlank() }
-            val hasBelowKana = kanjiKanaBelowMain && tokens.any { it.kanaRuby.isNotEmpty() }
-            if (!paired && showPronunciation && voice.pronunciation.isNotBlank()) {
-                addText(voice.pronunciation, resolvedPronunciationTextSize(backing), backing,
-                    pronunciation = true, rightAligned = rightAligned)
-                y += dp(LyricMotion.pronunciationRowPaddingDp)
-            }
-            if (voice.fullLineGlow) {
-                addText(plain.ifBlank { tokens.asText() }, mainSize, backing,
-                    rightAligned = rightAligned, balance = !isStatic, fullLineGlow = true)
-            } else if (timed || paired || tokens.any { it.ruby.isNotEmpty() } || hasBelowKana) {
-                y = addWordVoice(tokens, mainSize, backing, duetRightAligned, x, y, available, paired, timed, hasBelowKana)
-            } else {
-                addText(tokens.asText().ifBlank { plain }, mainSize, backing,
-                    rightAligned = rightAligned, balance = !isStatic)
-            }
-            if (showTranslation && voice.translation.isNotBlank() && !voice.translation.equals(plain, true)) {
-                val size = resolvedTranslationTextSize(backing)
-                val margin = when {
-                    isStatic -> LyricMotion.legacyTranslationMarginDp
-                    backing -> LyricMotion.backgroundTranslationMarginDp
-                    hasBelowKana -> KANJI_KANA_TRANSLATION_MARGIN_DP
-                    else -> LyricMotion.karaokeTranslationMarginDp
+            val canPairPronunciation =
+                (timed || spatialPronunciation) && showPronunciation && tokens.any { it.pronunciation.isNotBlank() }
+            val hasKana = kanjiKanaBelowMain && tokens.any { it.kanaRuby.isNotEmpty() }
+            val hasTranslationText =
+                showTranslation && voice.translation.isNotBlank() && !voice.translation.equals(plain, true)
+            val mainIdx = lineLayoutOrder.indexOf(LyricLineSlot.MAIN)
+            val pronIdx = lineLayoutOrder.indexOf(LyricLineSlot.PRONUNCIATION)
+            val transIdx = lineLayoutOrder.indexOf(LyricLineSlot.TRANSLATION)
+            val translationSplitsMainAndPron =
+                hasTranslationText && transIdx in (minOf(mainIdx, pronIdx) + 1) until maxOf(mainIdx, pronIdx)
+            val paired = canPairPronunciation && !translationSplitsMainAndPron
+            val wholeLinePronText = if (!paired && showPronunciation) {
+                voice.pronunciation.ifBlank {
+                    tokens.map { it.pronunciation.trim() }.filter(String::isNotEmpty).joinToString(" ")
                 }
-                y += dp(margin)
-                addText(voice.translation, size, backing,
-                    if (isStatic) 500 else 700, translation = true, rightAligned = rightAligned)
+            } else ""
+            val translationMargin = when {
+                isStatic -> LyricMotion.legacyTranslationMarginDp
+                backing -> LyricMotion.backgroundTranslationMarginDp
+                hasKana -> KANJI_KANA_TRANSLATION_MARGIN_DP
+                else -> LyricMotion.karaokeTranslationMarginDp
+            }
+            var prevRendered: LyricLineSlot? = null
+            for (slot in lineLayoutOrder) {
+                when (slot) {
+                    LyricLineSlot.KANA -> Unit
+                    LyricLineSlot.PRONUNCIATION -> if (!paired && wholeLinePronText.isNotBlank()) {
+                        if (prevRendered == LyricLineSlot.TRANSLATION) {
+                            y += dp(translationMargin)
+                        } else if (prevRendered != null) {
+                            y += dp(LyricMotion.pronunciationRowPaddingDp)
+                        }
+                        addText(wholeLinePronText, resolvedPronunciationTextSize(backing), backing,
+                            pronunciation = true, rightAligned = rightAligned)
+                        prevRendered = LyricLineSlot.PRONUNCIATION
+                    }
+                    LyricLineSlot.MAIN -> {
+                        if (prevRendered == LyricLineSlot.PRONUNCIATION) {
+                            y += dp(LyricMotion.pronunciationRowPaddingDp)
+                        } else if (prevRendered == LyricLineSlot.TRANSLATION) {
+                            y += dp(translationMargin)
+                        }
+                        if (voice.fullLineGlow) {
+                            addText(plain.ifBlank { tokens.asText() }, mainSize, backing,
+                                rightAligned = rightAligned, balance = !isStatic, fullLineGlow = true)
+                        } else if (timed || paired || tokens.any { it.ruby.isNotEmpty() } || hasKana) {
+                            y = addWordVoice(tokens, mainSize, backing, duetRightAligned, x, y, available, paired, timed, hasKana)
+                        } else {
+                            addText(tokens.asText().ifBlank { plain }, mainSize, backing,
+                                rightAligned = rightAligned, balance = !isStatic)
+                        }
+                        prevRendered = LyricLineSlot.MAIN
+                    }
+                    LyricLineSlot.TRANSLATION -> if (hasTranslationText) {
+                        if (prevRendered != null) y += dp(translationMargin)
+                        addText(voice.translation, resolvedTranslationTextSize(backing), backing,
+                            if (isStatic) 500 else 700, translation = true, rightAligned = rightAligned)
+                        prevRendered = LyricLineSlot.TRANSLATION
+                    }
+                }
             }
             if (backing) {
                 backingPivotY = (voiceTop + y) / 2f
@@ -1605,7 +1696,7 @@ internal class LyricInkView(
         val divide = floating && (emphasis != null ||
             (token.pronunciation.isNotBlank() && AmllWordMotion.isAmllCjk(token.text)))
         val individual = divide || LyricTextAutospace.GAP_CHAR in text
-        val iterator = if (individual) BreakIterator.getCharacterInstance().apply { setText(text) } else null
+        val iterator = if (individual) charBreaks.apply { setText(text) } else null
         var index = 0
         for (row in 0 until layout.lineCount) {
             val band = Band(layout.getLineTop(row).toFloat(), layout.getLineBottom(row).toFloat(),
@@ -1824,6 +1915,7 @@ internal class LyricInkView(
     }
 
     private fun projectAnnotationSweep(cell: TimedCell, reading: Block, feather: Float) {
+        if (reading.bands.isEmpty()) return
         val main = cell.main
         if (cell.sharesColumn) {
             val origin = (cell.columnLeft - reading.x) / reading.scaleX

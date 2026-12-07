@@ -99,6 +99,7 @@ internal object NativeLyricsSourceMenu {
         var savedElevation: Float = 0f
         var savedPopupBackground: Drawable? = null
         var savedAnimationStyle: Int = 0
+        var savedPopupWidth: Int = ViewGroup.LayoutParams.WRAP_CONTENT
         var savedPopupHeight: Int = ViewGroup.LayoutParams.WRAP_CONTENT
         var preferredAbove: Boolean = false
         var heightAnimator: ValueAnimator? = null
@@ -601,6 +602,7 @@ internal object NativeLyricsSourceMenu {
             menu.elevation = content.savedElevation
             popup.setBackgroundDrawable(content.savedPopupBackground)
             popup.animationStyle = content.savedAnimationStyle
+            popup.width = content.savedPopupWidth
             popup.height = content.savedPopupHeight
             popup.contentView = menu
             return menu
@@ -683,6 +685,12 @@ internal object NativeLyricsSourceMenu {
         popupTopY = popupTopY,
     ).maxHeightPx
 
+    internal fun fixedMenuWidthPx(context: Context): Int {
+        val metrics = context.resources.displayMetrics
+        return minOf((188 * metrics.density).toInt(),
+            (metrics.widthPixels - 32 * metrics.density).toInt().coerceAtLeast(1)).coerceAtLeast(1)
+    }
+
     private fun wrapMenuIfOverflowing(
         popup: PopupWindow,
         menu: LinearLayout,
@@ -690,9 +698,9 @@ internal object NativeLyricsSourceMenu {
         forceWrap: Boolean = false,
     ) {
         val context = menu.context
-        val maxWidth = (context.resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(1)
+        val maxWidth = fixedMenuWidthPx(context)
         menu.measure(
-            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         val placement = resolveMenuPlacement(
@@ -720,6 +728,7 @@ internal object NativeLyricsSourceMenu {
         }
         if (popup.isShowing) return
         if (!forceWrap && menu.measuredHeight <= maxHeight) return
+        val originalPopupWidth = popup.width
         val originalPopupHeight = popup.height
         val container = GlassMenuPopupContainer(context, menu, maxHeight, anchor).apply {
             tag = MENU_SCROLL_TAG
@@ -727,6 +736,7 @@ internal object NativeLyricsSourceMenu {
             savedElevation = menu.elevation
             savedPopupBackground = popup.background
             savedAnimationStyle = popup.animationStyle
+            savedPopupWidth = originalPopupWidth
             savedPopupHeight = originalPopupHeight
             preferredAbove = placement.openAbove
             scrollView.isScrollbarFadingEnabled = menu.measuredHeight <= maxHeight
@@ -741,6 +751,7 @@ internal object NativeLyricsSourceMenu {
         popup.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         popup.animationStyle = 0
         popup.contentView = container
+        popup.width = maxWidth
         popup.height = initialHeight
     }
 
@@ -753,9 +764,9 @@ internal object NativeLyricsSourceMenu {
         val container = popup.contentView as? GlassMenuPopupContainer ?: return
         val context = menu.context
         val density = context.resources.displayMetrics.density
-        val maxWidth = (context.resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(1)
+        val maxWidth = fixedMenuWidthPx(context)
         menu.measure(
-            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         if (expandedMenus[menu] != true) {
@@ -857,20 +868,21 @@ internal object NativeLyricsSourceMenu {
 
         val replacementOn = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lyricsReplacementEnabled(app)
         val caption = when {
-            !replacementOn -> "插件歌词源已关闭"
+            !replacementOn -> if (LyricsSourceMenuPolicy.provider(applied()) == LyricsSourceMenuPolicy.AMPP)
+                LyricsSourceMenuPolicy.caption(applied()) else "AM++"
             songId > 0 -> LyricsSourceMenuPolicy.caption(applied()).substringBefore('／')
             else -> "暂无歌曲"
         }
-        val detail = if (!replacementOn) "使用原生歌词 · 单击右侧插件设置开启"
-        else CurrentLyricsSourceStatus.description(app, songId).substringAfter("$caption · ", "")
+        val description = CurrentLyricsSourceStatus.description(app, songId)
+        val detail = description.substringAfter("$caption · ", description.takeUnless { it == caption }.orEmpty())
         val sourceRow = NativeLyricsMenuRowLayout(
-            context, caption, detail, labelSizePx = labelSizePx, intrinsicWidth = true, drawTopDivider = false,
+            context, caption, detail, autoSizeLabel = false, labelSizePx = labelSizePx, intrinsicWidth = false, drawTopDivider = false,
         ).apply {
             tag = ROW_TAG
             minimumWidth = (188 * density).toInt()
             isClickable = true
             isFocusable = true
-            contentDescription = if (!replacementOn) "插件歌词源修改已关闭。使用原生歌词，右侧可打开插件设置"
+            contentDescription = if (!replacementOn) "插件歌词源修改已关闭。跟随 AM++ 宿主歌词，右侧可打开插件设置"
             else "歌词源：${LyricsSourceMenuPolicy.caption(applied())}。$detail。单击切换来源，双击寻找当前源的其他匹配，长按打开详细歌词设置"
         }
         menus[menu] = WeakReference(sourceRow)
@@ -1062,7 +1074,7 @@ internal object NativeLyricsSourceMenu {
     ) {
         val context = menu.context
         val density = context.resources.displayMetrics.density
-        val maxWidth = (context.resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(1)
+        val maxWidth = fixedMenuWidthPx(context)
         val contentBefore = popup.contentView
         val oldLoc = IntArray(2)
         val anchorLoc = IntArray(2)
@@ -1102,7 +1114,7 @@ internal object NativeLyricsSourceMenu {
             minOf(availAbove, (visibleH * 0.72f).toInt().coerceAtLeast((120 * density).toInt()))
         }
         menu.measure(
-            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         val targetHeight = minOf(menu.measuredHeight, maxHeight).coerceAtLeast(1)

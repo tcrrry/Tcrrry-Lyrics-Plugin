@@ -12,7 +12,7 @@ internal object LyricsPreference {
         LyricsSourceMenuPolicy.AMPP,
         "网易云音乐",
         "QQ音乐",
-        "LRCLIB",
+        "酷狗音乐",
     )
 
     private fun prefs(context: Context) = context.pluginPreferences("tcrrry_lyrics_policy", Context.MODE_PRIVATE)

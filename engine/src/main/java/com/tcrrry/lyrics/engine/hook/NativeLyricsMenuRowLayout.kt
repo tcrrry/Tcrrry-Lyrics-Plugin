@@ -15,6 +15,8 @@ internal class NativeLyricsMenuRowLayout(context: Context, label: String, detail
         color = 0x33FFFFFF
         strokeWidth = context.resources.displayMetrics.density
     }
+    private val labelView: TextView
+    private val detailView: TextView?
 
     init {
         fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
@@ -23,7 +25,7 @@ internal class NativeLyricsMenuRowLayout(context: Context, label: String, detail
         minimumHeight = dp(48)
         setPadding(dp(16), dp(8), dp(16), dp(8))
         setWillNotDraw(false)
-        addView(TextView(context).apply {
+        labelView = TextView(context).apply {
             text = label
             setTextColor(Color.WHITE)
             setSingleLine(true)
@@ -40,8 +42,9 @@ internal class NativeLyricsMenuRowLayout(context: Context, label: String, detail
             if (autoSizeLabel) setAutoSizeTextTypeUniformWithConfiguration(
                 (8 * resources.displayMetrics.scaledDensity).toInt(), textSize.toInt().coerceAtLeast(9),
                 1, TypedValue.COMPLEX_UNIT_PX)
-        }, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        if (detail.isNotBlank()) addView(TextView(context).apply {
+        }
+        addView(labelView, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        detailView = if (detail.isNotBlank()) TextView(context).apply {
             text = detail
             setTextColor(0xB3FFFFFF.toInt())
             textSize = 10f
@@ -52,7 +55,12 @@ internal class NativeLyricsMenuRowLayout(context: Context, label: String, detail
             isHorizontalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(16))
             isSelected = true
-        }, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }.also { addView(it, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)) } else null
+    }
+
+    fun setDimmed(dimmed: Boolean) {
+        labelView.setTextColor(if (dimmed) 0x5CFFFFFF else Color.WHITE)
+        detailView?.setTextColor(if (dimmed) 0x44FFFFFF else 0xB3FFFFFF.toInt())
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

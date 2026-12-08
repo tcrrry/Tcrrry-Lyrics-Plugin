@@ -5,14 +5,14 @@ internal object LyricsSourceMenuPolicy {
     const val AMPP = "AM++"
     const val NATIVE = "Apple Music 原生"
     const val AUTHOR = "AM++ 作者整理库"
-    val thirdPartySources = listOf("QQ音乐", "网易云音乐", "LRCLIB")
+    val thirdPartySources = listOf("QQ音乐", "网易云音乐", "酷狗音乐")
     val sources = thirdPartySources + listOf(AMPP)
     fun normalize(source: String?): String? = when (source) {
-        NATIVE, AUTHOR, AMPP -> AMPP
+        NATIVE, AUTHOR, "AM-Lyrics", "AM++ · AM-Lyrics", AMPP -> AMPP
         else -> source
     }
     fun provider(applied: String?): String? = when (applied) {
-        "APPLE_NATIVE", NATIVE, AUTHOR, AMPP -> AMPP
+        "APPLE_NATIVE", NATIVE, AUTHOR, "AM-Lyrics", "AM++ · AM-Lyrics", AMPP -> AMPP
         com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS -> AMPP
         else -> if (applied?.startsWith("ampp:") == true) AMPP else applied?.takeIf { it.startsWith("desktop-lyrics:") }
             ?.substringAfter(':')?.takeIf { it in thirdPartySources }
@@ -29,7 +29,7 @@ internal object LyricsSourceMenuPolicy {
     }
     fun caption(applied: String?): String = when (applied) {
         "APPLE_NATIVE", NATIVE, "ampp:am-native" -> "AM++ · 原生"
-        com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS, "ampp:am-lyrics" -> "AM++ · 整理库"
+        com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS, "ampp:am-lyrics" -> "AM++ · AM-Lyrics"
         "ampp:amll-ttml-db" -> "AM++ · AMLL TTML 库"
         "ampp:lunabeat-ttml-hub" -> "AM++ · Lunabeat"
         "ampp:manual" -> "AM++ · 自定义 TTML"

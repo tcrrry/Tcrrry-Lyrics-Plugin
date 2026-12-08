@@ -125,4 +125,64 @@ class PlatformPronunciationTest {
             assertSame(original, result)
         }
     }
+
+    @Test fun albumIdentityMatchesLocalizedAndTranslatedTitlesWithUniqueDuration() {
+        assertEquals("PLAYLIST", repository.coreAlbum("PLAYLIST - EP"))
+        assertEquals("愿望", repository.coreAlbum("愿望 (Deluxe Edition)"))
+
+        val sayonaraScore = repository.albumIdentityMatchScore(
+            track = "sayonara",
+            artist = "MIREI",
+            album = "PLAYLIST - EP",
+            candidateTrack = "サヨナラ",
+            candidateArtist = "當山みれい",
+            candidateAlbum = "PLAYLIST",
+            expectedDurationMs = 320_000L,
+            candidateDurationMs = 320_000L,
+            uniqueDurationMatch = true,
+        )
+        assertTrue("Expected high album+title score for sayonara/サヨナラ, got $sayonaraScore", sayonaraScore >= 95)
+
+        val translatedTitleScore = repository.albumIdentityMatchScore(
+            track = "Snow Love",
+            artist = "MIREI",
+            album = "PLAYLIST - EP",
+            candidateTrack = "ユキコイ",
+            candidateArtist = "當山みれい",
+            candidateAlbum = "PLAYLIST",
+            expectedDurationMs = 248_000L,
+            candidateDurationMs = 248_000L,
+            uniqueDurationMatch = true,
+        )
+        assertTrue("Expected unique duration album match >= 95, got $translatedTitleScore", translatedTitleScore >= 95)
+
+        assertEquals(
+            0,
+            repository.albumIdentityMatchScore(
+                track = "Snow Love",
+                artist = "MIREI",
+                album = "PLAYLIST - EP",
+                candidateTrack = "ユキコイ",
+                candidateArtist = "當山みれい",
+                candidateAlbum = "PLAYLIST",
+                expectedDurationMs = 248_000L,
+                candidateDurationMs = 248_000L,
+                uniqueDurationMatch = false,
+            ),
+        )
+        assertEquals(
+            0,
+            repository.albumIdentityMatchScore(
+                track = "sayonara",
+                artist = "MIREI",
+                album = "PLAYLIST - EP",
+                candidateTrack = "サヨナラ",
+                candidateArtist = "當山みれい",
+                candidateAlbum = "Another Album",
+                expectedDurationMs = 320_000L,
+                candidateDurationMs = 320_000L,
+                uniqueDurationMatch = true,
+            ),
+        )
+    }
 }

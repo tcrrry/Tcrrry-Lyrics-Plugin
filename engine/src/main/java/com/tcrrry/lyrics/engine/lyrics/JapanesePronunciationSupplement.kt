@@ -9,23 +9,47 @@ internal object JapanesePronunciationSupplement {
     private class ReadingTokenizer : Tokenizer() {
         private val trie by lazy { com.atilika.kuromoji.trie.DoubleArrayTrie.newInstance(
             com.atilika.kuromoji.util.ResourceResolver { name -> com.tcrrry.lyrics.plugin.PluginLifetime.context.openAsset("kuromoji/$name") }) }
+        private val alternativesCache = object : LinkedHashMap<String, List<String>>(512, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?) = size > 4096
+        }
         fun alternatives(surface: String): List<String> {
+            alternativesCache[surface]?.let { return it }
             val id = trie.lookup(surface)
-            if (id <= 0) return emptyList()
-            val dictionary = dictionaryMap[com.atilika.kuromoji.viterbi.ViterbiNode.Type.KNOWN]
-                as com.atilika.kuromoji.dict.TokenInfoDictionary
-            return dictionary.lookupWordIds(id).asSequence().mapNotNull { word ->
-                dictionary.getAllFeaturesArray(word).getOrNull(7)?.takeUnless { it == "*" }
-            }.distinct().toList()
+            val resolved = if (id <= 0) emptyList() else {
+                val dictionary = dictionaryMap[com.atilika.kuromoji.viterbi.ViterbiNode.Type.KNOWN]
+                    as com.atilika.kuromoji.dict.TokenInfoDictionary
+                dictionary.lookupWordIds(id).asSequence().mapNotNull { word ->
+                    dictionary.getAllFeaturesArray(word).getOrNull(7)?.takeUnless { it == "*" }
+                }.distinct().toList()
+            }
+            alternativesCache[surface] = resolved
+            return resolved
         }
     }
     private val tokenizer by lazy { ReadingTokenizer() }
     internal data class ReadingUnit(val start: Int, val end: Int, val text: String)
+    private data class AlignedKey(val original: String, val pronunciation: String, val spatialVariants: Boolean)
+    private val alignedCache = object : LinkedHashMap<AlignedKey, List<ReadingUnit>?>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AlignedKey, List<ReadingUnit>?>?) = size > 512
+    }
     private val readings = object : LinkedHashMap<String, List<ReadingUnit>?>(128, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<ReadingUnit>?>?) = size > 128
     }
-    private val kana = Regex("[ぁ-ゖァ-ヺ]")
-    private val kanji = Regex("[\\p{IsHan}]")
+    private fun isKanaChar(c: Char): Boolean = c in '\u3041'..'\u3096' || c in '\u30A1'..'\u30FA'
+    private fun isHanChar(c: Char): Boolean = Character.UnicodeScript.of(c.code) == Character.UnicodeScript.HAN
+    private fun hasKana(text: CharSequence): Boolean {
+        for (i in 0 until text.length) if (isKanaChar(text[i])) return true
+        return false
+    }
+    private fun hasHan(text: CharSequence): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
     private val compoundPrefixReadings = mapOf(
         '雨' to listOf("アマ"),
         '風' to listOf("カザ"),
@@ -58,6 +82,27 @@ internal object JapanesePronunciationSupplement {
     fun cacheMatches(ttml: String, enabled: Boolean, primary: Boolean = false): Boolean =
         !ttml.take(2048).contains("<!--tcrrry-lyrics-v1 ") || ttml.take(2048).contains(cacheMarker(enabled, primary))
 
+    internal fun isMergedOrBrokenReading(
+        original: String,
+        reading: String,
+        adjacentReadings: List<String> = emptyList(),
+    ): Boolean {
+        if (!hasKana(original) || original.length > 500 || reading.length > 2000) return false
+        val readingNorm = reading.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
+        val adjNorms = adjacentReadings.map { it.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT) }
+            .filter { it.length >= 6 }
+        val hasAdjDuplicate = adjNorms.any { adj ->
+            readingNorm.length - adj.length >= 4 && (readingNorm.endsWith(adj) || readingNorm.startsWith(adj))
+        }
+        if (readingNorm.length < 14 && !hasAdjDuplicate) return false
+        if (JapaneseRubyAlignment.align(original, reading) != null) return false
+        if (hasAdjDuplicate) return true
+        val genNorm = reading(original)?.filter(Char::isLetterOrDigit)?.lowercase(Locale.ROOT) ?: return false
+        return genNorm.length >= 4 &&
+            readingNorm.length >= (genNorm.length * 1.55).toInt() &&
+            readingNorm.length - genNorm.length >= 8
+    }
+
     fun fill(result: DirectLyricsRepository.Result,
         estimated: List<DesktopLyricsTtmlConverter.TimedText> = emptyList(),
     ): DirectLyricsRepository.Result {
@@ -66,10 +111,19 @@ internal object JapanesePronunciationSupplement {
         val native = DesktopLyricsTtmlConverter.pronunciationEntries(result)
             .filter { estimated.isEmpty() || it.first in result.supplementalPronunciationStarts }
         val added = originals.mapNotNull { (start, text) ->
-            if (!kana.containsMatchIn(text) || text.length > 500) return@mapNotNull null
+            if (!hasKana(text) || text.length > 500) return@mapNotNull null
             val existing = native.minByOrNull { kotlin.math.abs(it.first - start) }
                 ?.takeIf { kotlin.math.abs(it.first - start) <= 1200 && it.second.isNotBlank() && !it.second.equals(text.trim(), true) }
-            if (existing != null) return@mapNotNull null
+            if (existing != null) {
+                val existingIdx = native.indexOf(existing)
+                val adjacentReadings = listOfNotNull(
+                    native.getOrNull(existingIdx - 1)?.second,
+                    native.getOrNull(existingIdx + 1)?.second,
+                ).filter { it.isNotBlank() && it != existing.second }
+                if (!isMergedOrBrokenReading(text, existing.second, adjacentReadings)) {
+                    return@mapNotNull null
+                }
+            }
             reading(text)?.let { start to it }
         }
         if (added.isEmpty()) return result
@@ -98,27 +152,24 @@ internal object JapanesePronunciationSupplement {
     /** Match the supplied reading against dictionary alternatives, never guess timestamp splits. */
     @Synchronized internal fun alignedUnits(original: String, pronunciation: String, spatialVariants: Boolean = false): List<ReadingUnit>? {
         if (original.length > 500 || pronunciation.length > 2000) return null
+        val cacheKey = AlignedKey(original, pronunciation, spatialVariants)
+        if (alignedCache.containsKey(cacheKey)) return alignedCache[cacheKey]
         fun normalize(value: String) = value.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
         fun foldNormalized(value: String) = value.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT).let { text ->
             if (!spatialVariants) text else text.map(::foldMacronChar).joinToString("")
         }
         val expected = foldNormalized(pronunciation)
-        if (expected.isEmpty()) return null
+        if (expected.isEmpty()) return null.also { alignedCache[cacheKey] = null }
+        if (expected.length > original.length * 10 + 24) return null.also { alignedCache[cacheKey] = null }
         val positions = pronunciation.indices.filter { pronunciation[it].isLetterOrDigit() }
         val preferred = units(original).orEmpty().groupBy { it.start }
         val failed = HashSet<Pair<Int, Int>>()
-        var budget = 8192
+        var budget = 4096
         var variants = false
         val digits = listOf(listOf("ゼロ", "レイ"), listOf("イチ"), listOf("ニ"), listOf("サン"),
             listOf("ヨン", "シ"), listOf("ゴ"), listOf("ロク"), listOf("ナナ", "シチ"), listOf("ハチ"), listOf("キュウ", "ク"))
-        fun solve(start: Int, offset: Int): List<ReadingUnit>? {
-            if (--budget < 0) return null
-            if (start == original.length) return emptyList<ReadingUnit>().takeIf { offset == expected.length }
-            val state = start to offset
-            if (state in failed) return null
-            if (!original[start].isLetterOrDigit()) {
-                solve(start + 1, offset)?.let { return it }
-            }
+        val candidatesByStart = arrayOfNulls<List<Pair<Int, String>>>(original.length)
+        fun candidatesFor(start: Int): List<Pair<Int, String>> = candidatesByStart[start] ?: run {
             val candidates = linkedSetOf<Pair<Int, String>>()
             preferred[start].orEmpty().forEach { candidates += it.end to normalize(it.text) }
             if (spatialVariants) candidates.addAll(JapaneseNumericReading.candidates(original, start))
@@ -129,7 +180,7 @@ internal object JapanesePronunciationSupplement {
                     // Compound rendaku: e.g. 大 + 喧嘩 -> oo + genka.
                     // Only a dictionary-backed kanji suffix after another kanji;
                     // supplied platform letters still have to match completely.
-                    if (start > 0 && kanji.matches(original[start-1].toString()) && kanji.containsMatchIn(surface)) {
+                    if (start > 0 && isHanChar(original[start - 1]) && hasHan(surface)) {
                         val voiced=when(reading.firstOrNull()) {
                             'カ'->'ガ';'キ'->'ギ';'ク'->'グ';'ケ'->'ゲ';'コ'->'ゴ'
                             'サ'->'ザ';'シ'->'ジ';'ス'->'ズ';'セ'->'ゼ';'ソ'->'ゾ'
@@ -151,7 +202,7 @@ internal object JapanesePronunciationSupplement {
                 // dictionary readings. Never infer an arbitrary kanji reading.
                 val geminate = surface.indexOf('っ')
                 if (spatialVariants && geminate > 0 && geminate < surface.lastIndex &&
-                    surface.count { it == 'っ' } == 1 && kanji.containsMatchIn(surface.substring(geminate + 1))) {
+                    surface.count { it == 'っ' } == 1 && hasHan(surface.substring(geminate + 1))) {
                     val prefixes = tokenizer.alternatives(surface.substring(0, geminate))
                     val suffixes = tokenizer.alternatives(surface.substring(geminate + 1))
                     for (prefix in prefixes) for (suffix in suffixes) {
@@ -191,21 +242,32 @@ internal object JapanesePronunciationSupplement {
                 in '0'..'9' -> digits[original[start] - '0'].forEach { candidates += start + 1 to normalize(KanaRomaji.convert(it)) }
             }
             if (spatialVariants) {
-                if (start + 1 < original.length && kanji.matches(original[start + 1].toString())) {
+                if (start + 1 < original.length && isHanChar(original[start + 1])) {
                     compoundPrefixReadings[original[start]]?.forEach {
                         candidates += start + 1 to normalize(KanaRomaji.convert(it))
                     }
                 }
-                if (start > 0 && kanji.matches(original[start - 1].toString())) {
+                if (start > 0 && isHanChar(original[start - 1])) {
                     compoundSuffixReadings[original[start]]?.forEach {
                         candidates += start + 1 to normalize(KanaRomaji.convert(it))
                     }
                 }
             }
+            candidates.toList().also { candidatesByStart[start] = it }
+        }
+        fun solve(start: Int, offset: Int): List<ReadingUnit>? {
+            if (--budget < 0) return null
+            if (start == original.length) return emptyList<ReadingUnit>().takeIf { offset == expected.length }
+            val state = start to offset
+            if (state in failed) return null
+            if (!original[start].isLetterOrDigit()) {
+                solve(start + 1, offset)?.let { return it }
+            }
+            val candidates = candidatesFor(start)
             for ((end, reading) in candidates) {
                 if (reading.isEmpty()) continue
                 val surface = original.substring(start, end)
-                val nextOffsets = if (variants && (kana.containsMatchIn(surface) || kanji.containsMatchIn(surface)))
+                val nextOffsets = if (variants && (hasKana(surface) || hasHan(surface)))
                     JapaneseReadingMatch.ends(reading, expected, offset)
                 else if (expected.startsWith(reading, offset)) listOf(offset + reading.length) else emptyList()
                 for (next in nextOffsets) {
@@ -221,14 +283,14 @@ internal object JapanesePronunciationSupplement {
             failed += state
             return null
         }
-        solve(0, 0)?.takeIf { it.isNotEmpty() }?.let { return it }
-        if (!spatialVariants) return null
+        solve(0, 0)?.takeIf { it.isNotEmpty() }?.let { return it.also { alignedCache[cacheKey] = it } }
+        if (!spatialVariants) return null.also { alignedCache[cacheKey] = null }
         // Timing conversion keeps its strict default. Only spatial ruby opts
         // into a second pass, after all existing exact readings have failed.
         variants = true
         failed.clear()
-        budget = 16384
-        return solve(0, 0)?.takeIf { it.isNotEmpty() }
+        budget = 8192
+        return (solve(0, 0)?.takeIf { it.isNotEmpty() }).also { alignedCache[cacheKey] = it }
     }
 
     internal fun reading(text: String): String? = units(text)?.joinToString(" ") { it.text }
@@ -361,7 +423,7 @@ internal object JapanesePronunciationSupplement {
         val raw = tokens.map { token ->
             val surface = token.surface
             val value = token.reading?.takeUnless { it == "*" || it.isBlank() } ?: surface
-            if (kanji.containsMatchIn(value)) return null.also { readings[text] = null }
+            if (hasHan(value)) return null.also { readings[text] = null }
             when {
                 token.partOfSpeechLevel1 == "助詞" && surface == "は" -> "ワ"
                 token.partOfSpeechLevel1 == "助詞" && surface == "へ" -> "エ"

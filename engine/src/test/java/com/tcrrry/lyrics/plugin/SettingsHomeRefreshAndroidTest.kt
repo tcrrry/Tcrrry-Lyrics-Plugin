@@ -7,7 +7,6 @@ import android.view.ViewGroup
 import android.widget.TextView
 import com.tcrrry.lyrics.engine.config.EmbeddedConfigurationSession
 import com.tcrrry.lyrics.engine.config.HostPrivateEmbeddedStorage
-import com.tcrrry.lyrics.engine.ui.SmoothSourceTicker
 import com.tcrrry.lyrics.plugin.PluginStorage.pluginPreferences
 import org.junit.Assert.*
 import org.junit.Before
@@ -32,6 +31,13 @@ class SettingsHomeRefreshAndroidTest {
         views(root).single { it.contentDescription?.toString()?.startsWith("$name，") == true }.performClick()
     }
 
+    private fun sourceCard(root: View): View = views(root).single { view ->
+        view is ViewGroup && view.isClickable &&
+            views(view).filterIsInstance<TextView>().any { it.text == "源" } &&
+            views(view).filterIsInstance<TextView>().any { it.text == "译" } &&
+            views(view).filterIsInstance<TextView>().any { it.text == "音" }
+    }
+
     private fun session(activity: Activity): Pair<dev.amenhancer.plugin.api.PluginSettingsSession, EmbeddedConfigurationSession> {
         activity.pluginPreferences("lyrics_operation_guide", Context.MODE_PRIVATE).edit().putBoolean("completed", true).commit()
         val configuration = EmbeddedConfigurationSession(HostPrivateEmbeddedStorage(activity))
@@ -45,7 +51,7 @@ class SettingsHomeRefreshAndroidTest {
         val (session, _) = session(activity)
         activity.setContentView(session.view)
         val home = views(session.view).toList()
-        val ticker = home.filterIsInstance<SmoothSourceTicker>().single()
+        val ticker = sourceCard(session.view)
         var detached = 0
         ticker.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) = Unit
@@ -57,7 +63,7 @@ class SettingsHomeRefreshAndroidTest {
         for (choice in listOf("匹配优先级：质量优先", "匹配优先级：逐字优先", "发音排版：字词对应", "发音排版：整行发音")) {
             controls.single { it.contentDescription == choice }.performClick()
             assertEquals(home, views(session.view))
-            assertSame(ticker, views(session.view).filterIsInstance<SmoothSourceTicker>().single())
+            assertSame(ticker, sourceCard(session.view))
             assertEquals(0, detached)
         }
         dialog.dismiss()
@@ -69,12 +75,12 @@ class SettingsHomeRefreshAndroidTest {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
         val (session, configuration) = session(activity)
         activity.setContentView(session.view)
-        val ticker = views(session.view).filterIsInstance<SmoothSourceTicker>().single()
+        val ticker = sourceCard(session.view)
         configuration.saveSettings(configuration.settings().copy(lyricGlowSensitivity = 420))
         open(session.view, "歌词效果")
         val dialog = ShadowAlertDialog.getLatestAlertDialog()
         assertTrue(views(dialog.window!!.decorView).filterIsInstance<TextView>().any { it.text == "辉光灵敏度：420%" })
-        assertSame(ticker, views(session.view).filterIsInstance<SmoothSourceTicker>().single())
+        assertSame(ticker, sourceCard(session.view))
         dialog.dismiss()
         session.close()
         activity.finish()

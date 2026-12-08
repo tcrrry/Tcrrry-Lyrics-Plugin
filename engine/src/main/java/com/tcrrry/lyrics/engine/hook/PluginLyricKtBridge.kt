@@ -411,6 +411,8 @@ internal class PluginLyricKtBridge(
         private var lastKanjiKanaBelowMain: Boolean? = null
         private var lastLineLayoutOrder: List<com.tcrrry.lyrics.lyrickt.LyricLineSlot>? = null
         private var lastFutureBlurEnabled: Boolean? = null
+        private var lastBlurRadiusOffsetPx: Int? = null
+        private var lastBrightnessKey: Triple<Int, Int, Int>? = null
         private var previous = -1L
         private var sampledAt = 0L
         private var wasPlaying = false
@@ -550,17 +552,37 @@ internal class PluginLyricKtBridge(
         fun applyPreferences(animate: Boolean = false) {
             if (disposed) return
             val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
-            view.setTextBrightness(policy.highlightBrightness(root.context), policy.baseBrightness(root.context), policy.auxiliaryBrightness(root.context))
+            val brightnessKey = Triple(
+                policy.highlightBrightness(root.context),
+                policy.baseBrightness(root.context),
+                policy.auxiliaryBrightness(root.context),
+            )
             val spatial = policy.rubyPronunciation(root.context)
             val belowMain = policy.kanjiKanaBelowMain(root.context)
             val layoutOrder = policy.lyricLayoutOrder(root.context)
-            lastSpatialPronunciation = spatial
-            lastKanjiKanaBelowMain = belowMain
-            lastLineLayoutOrder = layoutOrder
-            if (animate) contentTransition.cancel(view)
-            view.setSpatialPronunciation(spatial)
-            view.setKanjiKanaBelowMain(belowMain)
-            view.setLineLayoutOrder(layoutOrder)
+            val brightnessChanged = brightnessKey != lastBrightnessKey
+            val layoutChanged = spatial != lastSpatialPronunciation ||
+                belowMain != lastKanjiKanaBelowMain ||
+                layoutOrder != lastLineLayoutOrder
+            if (!owns || brightnessChanged) {
+                lastBrightnessKey = brightnessKey
+                view.setTextBrightness(brightnessKey.first, brightnessKey.second, brightnessKey.third)
+            }
+            if (!owns || layoutChanged) {
+                if (animate) contentTransition.cancel(view)
+                if (!owns || spatial != lastSpatialPronunciation) {
+                    lastSpatialPronunciation = spatial
+                    view.setSpatialPronunciation(spatial)
+                }
+                if (!owns || belowMain != lastKanjiKanaBelowMain) {
+                    lastKanjiKanaBelowMain = belowMain
+                    view.setKanjiKanaBelowMain(belowMain)
+                }
+                if (!owns || layoutOrder != lastLineLayoutOrder) {
+                    lastLineLayoutOrder = layoutOrder
+                    view.setLineLayoutOrder(layoutOrder)
+                }
+            }
         }
 
         fun applyHostStyle(fontChanged: Boolean = false) {
@@ -615,6 +637,9 @@ internal class PluginLyricKtBridge(
                     val song = LyricKtPronunciation.align(TtmlLyricsParser.parse(localizedXml, Locale.getDefault().toLanguageTag()))
                     check(song.lines.isNotEmpty()) { "Empty parsed document" }
                     val chatSnapshot = synchronized(subLyricChats) { subLyricChats.toList() }
+                    if (owns && baseSong == song && prepared == null && chatSnapshot.isEmpty()) {
+                        return@launch
+                    }
                     val augmented = ListenTogetherSubLyricInjector.inject(song, chatSnapshot)
                     val result = NativeLyricsView.prepareSong(augmented)
                     withContext(Dispatchers.Main) {
@@ -663,16 +688,21 @@ internal class PluginLyricKtBridge(
                 adapter?.let { playback.field("pronunciationSelected").getBoolean(it) } ?: auxState?.selected(true)
             }
             val settings = config.settings()
-            if (nextTranslation != null && nextPronunciation != null) {
+            val annotationsChanged = nextTranslation != null && nextPronunciation != null &&
+                (!owns || nextTranslation != lastTranslation || nextPronunciation != lastPronunciation)
+            val blurChanged = !owns || settings.futureBlurEnabled != lastFutureBlurEnabled ||
+                settings.lyricBlurRadiusOffsetPx != lastBlurRadiusOffsetPx
+            if (animate && (annotationsChanged || blurChanged)) contentTransition.cancel(view)
+            if (annotationsChanged) {
                 lastTranslation = nextTranslation
                 lastPronunciation = nextPronunciation
+                view.showAnnotations(nextTranslation!!, nextPronunciation!!)
             }
-            lastFutureBlurEnabled = settings.futureBlurEnabled
-            if (animate) contentTransition.cancel(view)
-            if (nextTranslation != null && nextPronunciation != null) {
-                view.showAnnotations(nextTranslation, nextPronunciation)
+            if (blurChanged) {
+                lastFutureBlurEnabled = settings.futureBlurEnabled
+                lastBlurRadiusOffsetPx = settings.lyricBlurRadiusOffsetPx
+                view.setDistanceBlur(settings.futureBlurEnabled, settings.lyricBlurRadiusOffsetPx)
             }
-            view.setDistanceBlur(settings.futureBlurEnabled, settings.lyricBlurRadiusOffsetPx)
             applyPreferences(animate = animate)
         }
 
@@ -881,7 +911,8 @@ internal class PluginLyricKtBridge(
                 suppressAllCompeting(includeNative = holdNative)
             }
             lastTranslation = null; lastPronunciation = null
-            lastSpatialPronunciation = null; lastKanjiKanaBelowMain = null; lastFutureBlurEnabled = null
+            lastSpatialPronunciation = null; lastKanjiKanaBelowMain = null; lastLineLayoutOrder = null
+            lastFutureBlurEnabled = null; lastBlurRadiusOffsetPx = null; lastBrightnessKey = null
             previous = -1L; lastPlayer = null; discontinuity = true
         }
 

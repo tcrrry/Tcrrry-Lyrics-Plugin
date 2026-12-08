@@ -212,11 +212,54 @@ class NativeLyricsAuxiliaryControlsTest {
         repeat(2) { menu.addView(TextView(app)) }
         NativeLyricsAuxiliaryControls.extendMenu(page,menu,PopupWindow(menu),{123L})
         assertTrue(menu.getChildAt(0).isEnabled)
+        assertEquals(View.VISIBLE, menu.getChildAt(0).visibility)
         assertFalse(menu.getChildAt(1).isEnabled)
+        assertEquals(View.GONE, menu.getChildAt(1).visibility)
+        assertEquals(0.34f, menu.getChildAt(1).alpha, 0.01f)
         menu.getChildAt(0).performClick()
         assertFalse(page.o1.pronunciation.getValue() as Boolean)
         assertEquals(false,NativeLyricsEmphasisVisibility.saved(app))
         NativeLyricsAuxiliaryControls.restoreMenu(menu)
+    }
+
+    @Test fun glassPopupHidesUnavailableAuxiliariesOnExpandAndKeepsDimmedDisabledEmphasis() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val resources = object : Resources(activity.assets, activity.resources.displayMetrics, activity.resources.configuration) {
+            override fun getIdentifier(name: String?, type: String?, pkg: String?): Int = when (name) {
+                "translations_button" -> 100
+                "translations_popup_menu" -> 101
+                else -> 0
+            }
+        }
+        val context = object : ContextWrapper(activity) { override fun getResources() = resources }
+        val page = PlayerLyricsViewFragment()
+        ja.i0.model = page.o1
+        page.o1.pronunciationAvailable.setValue(true)
+        val menu = LinearLayout(context).apply { id = 101; orientation = LinearLayout.VERTICAL }
+        repeat(2) { menu.addView(TextView(context).apply { text = if (it == 0) "显示发音" else "显示翻译" }) }
+        val popup = PopupWindow(menu)
+        val button = View(context).apply { id = 100 }
+        NativeLyricsSourceMenu.registerAnchor(button)
+        NativeLyricsSourceMenu.registerPage(button, page)
+        NativeLyricsSourceMenu.installPopupHooks({ 123L }, {})
+        val method = TestPluginContext.current.callbacks.keys.first { it.name == "showAsDropDown" && it.parameterCount == 1 }
+        val hook = requireNotNull(TestPluginContext.current.callbacks[method])
+        val call = PluginCall(method, popup, arrayOf(button), null, null)
+        hook.before(call); hook.after(call)
+
+        val splitRow = menu.getChildAt(1) as LinearLayout
+        val moreBtn = splitRow.getChildAt(0) as TextView
+        moreBtn.performClick()
+
+        val pronRow = menu.findViewWithTag<View>(NativeLyricsAuxiliaryControls.PRONUNCIATION)
+        val transRow = menu.findViewWithTag<View>(NativeLyricsAuxiliaryControls.TRANSLATION)
+        val emphasisRow = menu.findViewWithTag<View>("tcrrry_lyrics_emphasis_row")
+        assertEquals(View.VISIBLE, pronRow.visibility)
+        assertEquals(View.GONE, transRow.visibility)
+        assertFalse(transRow.isEnabled)
+        assertEquals(View.VISIBLE, emphasisRow.visibility)
+        assertFalse(emphasisRow.isEnabled)
+        assertTrue("Disabled emphasis row should stay dimmed", emphasisRow.alpha < 0.5f)
     }
     @Test fun mutableAddressWrapperResetDoesNotLoseRememberedSubtitlesOrDocumentFallback() {
         class AddressPtr(var address: Long) {

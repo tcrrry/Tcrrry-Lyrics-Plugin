@@ -121,7 +121,7 @@ class CurrentLyricsMatchingInformationTest {
             CurrentLyricsSourceStatus.continueSourceCycle(context, id, ticket, success = false)
             assertEquals("desktop-lyrics:QQ音乐", CurrentLyricsSourceStatus.appliedSource(context, id))
         }
-        assertEquals(listOf("网易云音乐", "LRCLIB", LyricsSourceMenuPolicy.AMPP, "QQ音乐"), attempted)
+        assertEquals(listOf("网易云音乐", "酷狗音乐", LyricsSourceMenuPolicy.AMPP, "QQ音乐"), attempted)
         assertNull(CurrentLyricsSourceStatus.sourceCycleTicket(id))
         assertNull(CurrentLyricsSourceStatus.continueSourceCycle(context, id, null, false))
     }
@@ -130,11 +130,11 @@ class CurrentLyricsMatchingInformationTest {
         val id = 81239L
         CurrentLyricsSourceStatus.selectSource(context, id, "QQ音乐")
         assertEquals("网易云音乐", CurrentLyricsSourceStatus.beginSourceCycle(context, id))
-        assertEquals("LRCLIB", CurrentLyricsSourceStatus.continueSourceCycle(context, id,
+        assertEquals("酷狗音乐", CurrentLyricsSourceStatus.continueSourceCycle(context, id,
             CurrentLyricsSourceStatus.sourceCycleTicket(id), false))
         assertNull(CurrentLyricsSourceStatus.continueSourceCycle(context, id,
             CurrentLyricsSourceStatus.sourceCycleTicket(id), true))
-        assertEquals("LRCLIB", CurrentLyricsSourceStatus.selectedSource(context, id))
+        assertEquals("酷狗音乐", CurrentLyricsSourceStatus.selectedSource(context, id))
         assertNull(CurrentLyricsSourceStatus.sourceCycleTicket(id))
     }
     @Test fun newGestureExplicitSelectionOrSongChangeCannotBeAdvancedByOldFailure() {
@@ -143,11 +143,11 @@ class CurrentLyricsMatchingInformationTest {
         CurrentLyricsSourceStatus.selectSource(context, id, "QQ音乐")
         assertEquals("网易云音乐", CurrentLyricsSourceStatus.beginSourceCycle(context, id))
         val oldTicket = CurrentLyricsSourceStatus.sourceCycleTicket(id)
-        assertEquals("LRCLIB", CurrentLyricsSourceStatus.beginSourceCycle(context, id))
+        assertEquals("酷狗音乐", CurrentLyricsSourceStatus.beginSourceCycle(context, id))
         val newTicket = CurrentLyricsSourceStatus.sourceCycleTicket(id)
         assertNull(CurrentLyricsSourceStatus.continueSourceCycle(context, id, oldTicket, false))
         assertEquals(newTicket, CurrentLyricsSourceStatus.sourceCycleTicket(id))
-        assertEquals("LRCLIB", CurrentLyricsSourceStatus.selectedSource(context, id))
+        assertEquals("酷狗音乐", CurrentLyricsSourceStatus.selectedSource(context, id))
         CurrentLyricsSourceStatus.selectSource(context, id, "QQ音乐")
         assertNull(CurrentLyricsSourceStatus.sourceCycleTicket(id))
         assertNull(CurrentLyricsSourceStatus.continueSourceCycle(context, id, newTicket, false))

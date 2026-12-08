@@ -210,4 +210,191 @@ class CrossSourceAuxiliaryTest {
         assertFalse(aligned.perCharacter)
     }
 
+    @Test fun autoOffsetAndForceAlignRescueShiftedAndVariantPlatformTracks() {
+        val primaryDoc = buildString {
+            append("<tt xmlns:itunes=\"urn\" itunes:timing=\"Line\"><body><div>")
+            val rows = listOf(1000L to "First line here", 4000L to "Second line here", 7000L to "Third line here", 10000L to "Fourth line here", 13000L to "Fifth line here")
+            rows.forEachIndexed { idx, (ms, text) ->
+                append("<p begin=\"${ms}ms\" end=\"${ms + 2000}ms\" itunes:key=\"L$idx\">$text</p>")
+            }
+            append("</div></body></tt>")
+        }
+        val shiftedResult = DirectLyricsRepository.Result(
+            source = "网易云音乐",
+            lyrics = "[00:03.200]First line here\n[00:06.200]Second line here\n[00:09.200]Third line here\n[00:12.200]Fourth line here\n[00:15.200]Fifth line here",
+            translatedLyrics = "[00:03.200]第一句\n[00:06.200]第二句\n[00:09.200]第三句\n[00:12.200]第四句\n[00:15.200]第五句",
+        )
+        val analysis = CrossSourceAuxiliary.analyzeAlignment(primaryDoc, shiftedResult)
+        assertEquals(0, analysis.directMatched)
+        assertEquals(2200L, analysis.autoShiftMs)
+        assertEquals(5, analysis.shiftedMatched)
+
+        val autoMerged = CrossSourceAuxiliary.enrich(primaryDoc, shiftedResult)
+        assertEquals(mapOf(0 to "第一句", 1 to "第二句", 2 to "第三句", 3 to "第四句", 4 to "第五句"), TtmlSubtitleTrack.subtitleValues(autoMerged))
+
+        // Variant wording + non-uniform jitter requires forceAlign=true.
+        val variantResult = DirectLyricsRepository.Result(
+            source = "QQ音乐",
+            lyrics = "[00:03.900]First line (Intro)\n[00:07.100]Second line!\n[00:10.500]3rd line\n[00:13.200]Fourth line here\n[00:16.400]Fifth line extra",
+            translatedLyrics = "[00:03.900]强制一\n[00:07.100]强制二\n[00:10.500]强制三\n[00:13.200]强制四\n[00:16.400]强制五",
+        )
+        assertEquals(primaryDoc, CrossSourceAuxiliary.enrich(primaryDoc, variantResult))
+        val forced = CrossSourceAuxiliary.enrich(primaryDoc, variantResult, manualOffsetMs = 3000L, forceAlign = true)
+        assertEquals(5, TtmlSubtitleTrack.subtitleValues(forced).size)
+        assertEquals("强制一", TtmlSubtitleTrack.subtitleValues(forced)[0])
+        assertEquals("强制五", TtmlSubtitleTrack.subtitleValues(forced)[4])
+    }
+
+    @Test fun autoFineTuningHandlesCaseBackgroundVocalsAndProgressiveDrift() {
+        val primaryLines = listOf(
+            "I Love You",
+            "Walking down the street!",
+            "君の声 <span ttm:role=\"x-bg\"><span begin=\"7.5s\" end=\"8.5s\">(ooh)</span></span>",
+            "Hold me tight now",
+            "星空の下で",
+            "Never gonna let you go",
+            "夜が明けるまで",
+            "Dreaming in the rain",
+            "風が吹くまま",
+            "Stay With Me Tonight",
+            "Silent whispers call",
+            "君と見た夢",
+            "Racing through the dark",
+            "声を聞かせて",
+            "Running to the light",
+            "涙を拭いて",
+            "Always by your side",
+            "明日へ向かう",
+            "One more last goodbye",
+            "ありがとういつも",
+        )
+        val platformLines = listOf(
+            "i love you",
+            "Walking down the street",
+            "君の声",
+            "Hold me tight now?",
+            "星空の下で",
+            "Never gonna let you go!",
+            "夜が明けるまで",
+            "dreaming in the rain",
+            "風が吹くまま",
+            "stay with me tonight",
+            "Silent whispers call...",
+            "君とみた夢", // hiragana vs kanji small gap 1-to-1 rescue
+            "Racing through the dark",
+            "声を聞かせて",
+            "running to the light",
+            "涙を拭いて!",
+            "Always by your side (Chorus)",
+            "明日へ向かう",
+            "one more last goodbye",
+            "ありがとう いつも",
+        )
+        val primaryDoc = buildString {
+            append("<tt xmlns:itunes=\"urn\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\" itunes:timing=\"Word\"><body><div>")
+            primaryLines.forEachIndexed { idx, html ->
+                val startMs = (idx + 1) * 3_000L
+                append("<p begin=\"${startMs}ms\" end=\"${startMs + 2_200L}ms\" itunes:key=\"L$idx\">$html</p>")
+            }
+            append("</div></body></tt>")
+        }
+        fun fmt(ms: Long) = String.format(java.util.Locale.US, "[%02d:%02d.%03d]", ms / 60_000, ms / 1000 % 60, ms % 1000)
+        // Progressive section drift: +0.8s in lines 0..6, +1.8s in lines 7..13, +2.7s in lines 14..19
+        val shiftedLyrics = StringBuilder()
+        val shiftedTrans = StringBuilder()
+        val shiftedPron = StringBuilder()
+        platformLines.forEachIndexed { idx, text ->
+            val drift = when {
+                idx < 7 -> 800L
+                idx < 14 -> 1_800L
+                else -> 2_700L
+            }
+            val stamp = fmt((idx + 1) * 3_000L + drift)
+            shiftedLyrics.append(stamp).append(text).append('\n')
+            shiftedTrans.append(stamp).append("译文${idx + 1}").append('\n')
+            shiftedPron.append(stamp).append("yomi${idx + 1}").append('\n')
+        }
+        val platformSource = DirectLyricsRepository.Result(
+            source = "网易云音乐",
+            lyrics = shiftedLyrics.toString().trim(),
+            translatedLyrics = shiftedTrans.toString().trim(),
+            romanizedLyrics = shiftedPron.toString().trim(),
+        )
+
+        val enriched = CrossSourceAuxiliary.enrich(primaryDoc, platformSource)
+        val gotTrans = TtmlSubtitleTrack.subtitleValues(enriched)
+        val gotPron = TtmlSubtitleTrack.subtitleValues(enriched, true)
+        val japaneseIndices = setOf(2, 4, 6, 8, 11, 13, 15, 17, 19)
+        assertEquals("Expected all 20 drifted/mixed-case lines aligned, got keys=${gotTrans.keys}", 20, gotTrans.size)
+        assertEquals(japaneseIndices.size, gotPron.size)
+        for (i in 0 until 20) {
+            assertEquals("译文${i + 1}", gotTrans[i])
+            if (i in japaneseIndices) {
+                assertEquals("yomi${i + 1}", gotPron[i])
+            }
+        }
+    }
+
+    @Test fun mergedPlatformLineAndMergedPronunciationNeverOverwriteSplitHostLines() {
+        val primaryDoc = buildString {
+            append("<tt xmlns:itunes=\"urn\" itunes:timing=\"Word\"><body><div>")
+            append("<p begin=\"58000ms\" end=\"60000ms\" itunes:key=\"L1\">君の声</p>")
+            append("<p begin=\"63140ms\" end=\"65200ms\" itunes:key=\"L2\">言葉は blah blah blah</p>")
+            append("<p begin=\"65380ms\" end=\"68000ms\" itunes:key=\"L3\">器用なのは 口先だけ？</p>")
+            append("<p begin=\"70000ms\" end=\"72000ms\" itunes:key=\"L4\">明日へ向かう</p>")
+            append("</div></body></tt>")
+        }
+        val mergedNetEase = DirectLyricsRepository.Result(
+            source = "网易云音乐",
+            lyrics = "[00:58.000]君の声\n[01:02.750]言葉はblah blah blah 器用なのは口先だけ？\n[01:10.000]明日へ向かう",
+            translatedLyrics = "[00:58.000]你的声音\n[01:02.750]嘴上喋喋不休 只会耍嘴皮子吗\n[01:10.000]走向明天",
+            romanizedLyrics = "[00:58.000]kimi no koe\n[01:02.750]ko to ba wa blah blah blah ki yo u na no wa ku chi sa ki da ke?\n[01:10.000]asu e mukau",
+        )
+        val mergedEnriched = CrossSourceAuxiliary.enrich(primaryDoc, mergedNetEase)
+        val gotTrans = TtmlSubtitleTrack.subtitleValues(mergedEnriched, false)
+        val gotPron = TtmlSubtitleTrack.subtitleValues(mergedEnriched, true)
+        assertEquals("你的声音", gotTrans[0])
+        assertEquals("走向明天", gotTrans[3])
+        assertNull(gotTrans[1])
+        assertNull(gotTrans[2])
+        assertNull(gotPron[1])
+        assertNull(gotPron[2])
+
+        val brokenLine1PronSource = DirectLyricsRepository.Result(
+            source = "QQ音乐",
+            lyrics = "[00:58.000]君の声\n[01:03.140]言葉は blah blah blah\n[01:05.380]器用なのは 口先だけ？\n[01:10.000]明日へ向かう",
+            romanizedLyrics = "[00:58.000]kimi no koe\n[01:03.140]ko to ba wa blah blah blah ki yo u na no wa ku chi sa ki da ke?\n[01:05.380]ki yo u na no wa ku chi sa ki da ke?\n[01:10.000]asu e mukau",
+        )
+        val pronFiltered = CrossSourceAuxiliary.enrich(primaryDoc, brokenLine1PronSource)
+        val gotFilteredPron = TtmlSubtitleTrack.subtitleValues(pronFiltered, true)
+        assertEquals("kimi no koe", gotFilteredPron[0])
+        assertNull(gotFilteredPron[1])
+        assertEquals("ki yo u na no wa ku chi sa ki da ke?", gotFilteredPron[2])
+        assertEquals("asu e mukau", gotFilteredPron[3])
+    }
+
+    @Test fun historyEntriesReuseInMemoryCacheAndReloadAfterClearMemory() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val songId = 998877L
+        TcrrryLyricsHistory.clearMemory(context, songId)
+        val first = DirectLyricsRepository.Result(
+            source = "QQ音乐",
+            recordId = "rec-1",
+            title = "サヨナラ",
+            artist = "當山みれい",
+            lyrics = "[00:01.000]さよなら",
+            translatedLyrics = "[00:01.000]再见",
+        )
+        TcrrryLyricsHistory.remember(context, songId, first)
+        val fromMem = TcrrryLyricsHistory.entries(context, songId)
+        assertEquals(1, fromMem.size)
+        assertEquals("rec-1", fromMem.single().recordId)
+
+        TcrrryLyricsHistory.clearMemory(context, songId)
+        val reloaded = TcrrryLyricsHistory.entries(context, songId)
+        assertEquals(1, reloaded.size)
+        assertEquals("サヨナラ", reloaded.single().title)
+        assertEquals("[00:01.000]再见", reloaded.single().translatedLyrics)
+    }
+
 }

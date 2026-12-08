@@ -15,11 +15,19 @@ class LyricsSourceMenuPolicyTest {
         assertTrue(description.contains("AM++ · 自定义 TTML"))
         assertTrue(description.contains("跟随宿主"))
         assertTrue(CurrentLyricsSourceStatus.matchingInformation(context, 42).contains("由 AM++ 宿主选定并交付"))
+
+        val inlinePronTtml = """<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word" xml:lang="ja"><body><div><p begin="1s" end="2s" itunes:key="L1"><span begin="1s" end="2s">思い</span><span ttm:role="x-roman">omoi</span></p></div></body></tt>"""
+        CurrentLyricsSourceStatus.recordHostApplied(context, HostLyricsDocument(43, inlinePronTtml, "manual", true))
+        val customDesc = CurrentLyricsSourceStatus.description(context, 43)
+        assertTrue("Expected 自带发音 in $customDesc", customDesc.contains("自带发音"))
+        assertTrue(CurrentLyricsSourceStatus.canEmphasizePronunciation(context, 43))
     }
     @Test fun mergesLegacySourceOrderAtItsEarliestPositionAndMigratesSongSelection() {
         val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
-        assertEquals(listOf("QQ音乐", LyricsSourceMenuPolicy.AMPP, "网易云音乐", "LRCLIB"),
+        assertEquals(listOf("QQ音乐", LyricsSourceMenuPolicy.AMPP, "网易云音乐", "酷狗音乐"),
             policy.normalizeSourceOrder(listOf("QQ音乐", LyricsSourceMenuPolicy.AUTHOR, "网易云音乐", LyricsSourceMenuPolicy.NATIVE)))
+        assertEquals(listOf("QQ音乐", "网易云音乐", LyricsSourceMenuPolicy.AMPP, "酷狗音乐"),
+            policy.normalizeSourceOrder(listOf("QQ音乐", "LRCLIB", "网易云音乐")))
         val context = org.robolectric.RuntimeEnvironment.getApplication()
         com.tcrrry.lyrics.plugin.PluginStorage.run {
             context.pluginPreferences("ampp-current-lyrics-source", 0).edit()
@@ -34,13 +42,13 @@ class LyricsSourceMenuPolicyTest {
     @org.junit.After fun closePlugin() { com.tcrrry.lyrics.plugin.TestPluginContext.current.close() }
     @Test fun cyclesFromTheAppliedAutomaticProviderWhenThereIsNoExplicitSelection() {
         assertEquals("网易云音乐", LyricsSourceMenuPolicy.next("desktop-lyrics:QQ音乐", null))
-        assertEquals("LRCLIB", LyricsSourceMenuPolicy.next("desktop-lyrics:网易云音乐", null))
-        assertEquals(LyricsSourceMenuPolicy.AMPP, LyricsSourceMenuPolicy.next("desktop-lyrics:LRCLIB", null))
+        assertEquals("酷狗音乐", LyricsSourceMenuPolicy.next("desktop-lyrics:网易云音乐", null))
+        assertEquals(LyricsSourceMenuPolicy.AMPP, LyricsSourceMenuPolicy.next("desktop-lyrics:酷狗音乐", null))
         assertEquals("QQ音乐", LyricsSourceMenuPolicy.next("APPLE_NATIVE", null))
         assertEquals("QQ音乐", LyricsSourceMenuPolicy.next("am-lyrics", null))
     }
     @Test fun aFailedSwitchCanAdvanceAgainWithoutClaimingTheFailedSourceWasApplied() {
-        assertEquals("LRCLIB", LyricsSourceMenuPolicy.next("desktop-lyrics:QQ音乐", "网易云音乐"))
+        assertEquals("酷狗音乐", LyricsSourceMenuPolicy.next("desktop-lyrics:QQ音乐", "网易云音乐"))
         assertEquals("QQ音乐", LyricsSourceMenuPolicy.caption("desktop-lyrics:QQ音乐"))
     }
     @Test fun nativeAndManualLyricsStartWithTheFirstProvider() {
@@ -66,8 +74,28 @@ class LyricsSourceMenuPolicyTest {
     }
     @Test fun nativeAndAuthorSourcesHaveDifferentCaptionsAndNeverClaimAnUnknownSourceIsNative() {
         assertEquals("AM++ · 原生", LyricsSourceMenuPolicy.caption("APPLE_NATIVE"))
-        assertEquals("AM++ · 整理库", LyricsSourceMenuPolicy.caption("am-lyrics"))
+        assertEquals("AM++ · AM-Lyrics", LyricsSourceMenuPolicy.caption("am-lyrics"))
+        assertEquals("AM++ · AM-Lyrics", LyricsSourceMenuPolicy.caption("ampp:am-lyrics"))
         assertEquals("来源尚未确认", LyricsSourceMenuPolicy.caption(null))
         assertEquals("AMLL TTML 库", LyricsSourceMenuPolicy.caption("amll-ttml-db"))
+        val detail = TtmlAuxiliaryOrigins(setOf("author"), setOf("author")).detail()
+        assertTrue(detail.contains("AM-Lyrics 译文"))
+        assertTrue(detail.contains("AM-Lyrics 发音"))
+        val amllDoc = """
+            <tt xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+              <head><metadata><iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+                <translations><translation type="subtitle" xml:lang="zh-Hans"><text for="L1">t</text></translation></translations>
+                <transliterations><transliteration><text for="L1">p</text></transliteration></transliterations>
+              </iTunesMetadata></metadata></head>
+              <body><div><p begin="1s" end="2s" itunes:key="L1">詞</p></div></body>
+            </tt>
+        """.trimIndent()
+        val amllOrigins = TtmlAuxiliaryOrigins.original("ampp:amll-ttml-db", amllDoc)
+        assertEquals(setOf("ampp:amll-ttml-db"), amllOrigins.translation)
+        assertEquals(setOf("ampp:amll-ttml-db"), amllOrigins.pronunciation)
+        assertEquals("AM++ · AMLL TTML 库", TtmlAuxiliaryOrigins.amppOriginCaption("ampp:amll-ttml-db"))
+        assertEquals("AM++ · Lunabeat", TtmlAuxiliaryOrigins.amppOriginCaption("ampp:lunabeat-ttml-hub"))
+        assertEquals("AM++ · AM-Lyrics", TtmlAuxiliaryOrigins.amppOriginCaption("author"))
+        assertEquals("AM++ · 原生", TtmlAuxiliaryOrigins.amppOriginCaption("native"))
     }
 }

@@ -1017,18 +1017,28 @@ internal object NativeLyricsSourceMenu {
                     child.tag != CHAT_DIVIDER_TAG
             }
 
+        fun isHiddenUnavailableAuxiliary(row: View): Boolean =
+            (row.tag == NativeLyricsAuxiliaryControls.PRONUNCIATION ||
+                row.tag == NativeLyricsAuxiliaryControls.TRANSLATION) && !row.isEnabled
+
         moreHalf.setOnClickListener {
             expanded = !expanded
             expandedMenus[menu] = expanded
             moreHalf.text = if (expanded) "收起" else "更多"
             currentExpandableRows().forEach { row ->
                 if (expanded) {
-                    row.visibility = View.VISIBLE
-                    row.alpha = 0f
-                    row.animate().alpha(1f).setDuration(150L).start()
+                    if (isHiddenUnavailableAuxiliary(row)) {
+                        row.animate().cancel()
+                        row.visibility = View.GONE
+                    } else {
+                        val targetAlpha = if (row.isEnabled) 1f else 0.34f
+                        row.visibility = View.VISIBLE
+                        row.alpha = 0f
+                        row.animate().alpha(targetAlpha).setDuration(150L).start()
+                    }
                 } else {
                     row.animate().cancel()
-                    row.alpha = 1f
+                    row.alpha = if (row.isEnabled) 1f else 0.34f
                     row.visibility = View.GONE
                 }
             }

@@ -239,4 +239,96 @@ class FallbackLyricsTranslationTest {
             CurrentLyricsSourceStatus.installRefreshHandler { _, _ -> false }
         }
     }
+
+    @Test fun manualHostAmllInlineTtmlGetsPlatformAndMachineTranslationsWhileKeepingCustomOrigin() {
+        val context = context()
+        context.pluginPreferences("supplement_translation", Context.MODE_PRIVATE).edit().putString("mode", "offline").commit()
+        val inlineManual = """<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word" xml:lang="ja"><body><div><p begin="1s" end="3s" itunes:key="L1"><span begin="1s" end="3s">君の声</span><span ttm:role="x-roman">kimi no koe</span></p><p begin="4s" end="6s" itunes:key="L2"><span begin="4s" end="6s">夜の空</span><span ttm:role="x-roman">yoru no sora</span></p></div></body></tt>"""
+        val enrichment = FallbackLyricsTranslation(
+            context = context,
+            platformLookup = { listOf(source) },
+            worker = direct,
+            translateRows = { _, emit ->
+                emit(org.json.JSONObject().put("id", 1).put("text", "夜晚的天空"))
+            },
+        )
+        enrichment.enrichWithTrack(track.appleMusicId, AutoLyricsCandidate("ampp:manual", inlineManual), track)
+        val actual = enrichment.enrichWithTrack(track.appleMusicId, AutoLyricsCandidate("ampp:manual", inlineManual), track)
+        val translations = TtmlSubtitleTrack.subtitleValues(actual.ttml)
+        val pronunciations = TtmlSubtitleTrack.subtitleValues(actual.ttml, true)
+        assertEquals("你的声音", translations[0])
+        assertEquals("夜晚的天空", translations[1])
+        assertEquals("kimi no koe", pronunciations[0])
+        assertEquals("yoru no sora", pronunciations[1])
+        val origins = TtmlAuxiliaryOrigins.read(actual.ttml)!!
+        assertTrue(origins.pronunciation.contains("custom"))
+        assertTrue(origins.translation.contains("QQ音乐"))
+        assertTrue(origins.translation.contains("offline"))
+        assertTrue(origins.detail().contains("自带发音"))
+    }
+
+    @Test fun nativeFallbackStillRefreshesAndResolvesTrackMetadataWhenSelectedSourceHasNoMatch() {
+        val context = context()
+        val id = track.appleMusicId
+        CurrentLyricsSourceStatus.selectSource(context, id, "QQ音乐")
+        CurrentLyricsSourceStatus.rememberCandidate(context, id, "APPLE_NATIVE", candidate.ttml)
+        CurrentLyricsSourceStatus.recordApplied(context, id, false)
+        CurrentLyricsSourceStatus.currentTrackProvider = { reqId ->
+            if (reqId == id) track else null
+        }
+        val pending = mutableListOf<Runnable>()
+        var refreshes = 0
+        CurrentLyricsSourceStatus.installRefreshHandler { reqId, _ ->
+            if (reqId == id) { refreshes++; true } else false
+        }
+        try {
+            val netEaseResult = source.copy(source = "网易云音乐", translatedLyrics = "[00:01.000]网易云译文")
+            val enrichment = FallbackLyricsTranslation(
+                context = context,
+                platformLookup = { input ->
+                    assertEquals(track, input)
+                    listOf(netEaseResult)
+                },
+                worker = Executor { pending += it },
+            )
+            val first = enrichment.enrich(id, candidate)
+            assertTrue(TtmlSubtitleTrack.subtitleValues(first.ttml).isEmpty())
+            assertEquals(1, pending.size)
+            pending.single().run()
+            assertEquals(1, refreshes)
+            val updated = enrichment.enrich(id, candidate)
+            assertEquals("网易云译文", TtmlSubtitleTrack.subtitleValues(updated.ttml)[0])
+        } finally {
+            CurrentLyricsSourceStatus.installRefreshHandler { _, _ -> false }
+            CurrentLyricsSourceStatus.currentTrackProvider = null
+            CurrentLyricsSourceStatus.resetMatching(context, id)
+        }
+    }
+
+    @Test fun nativeOrHostBackgroundEnrichmentDoesNotTriggerRefreshWhenThirdPartySourceIsAlreadyApplied() {
+        val context = context()
+        val id = track.appleMusicId
+        CurrentLyricsSourceStatus.resetMatching(context, id)
+        CurrentLyricsSourceStatus.rememberCandidate(context, id, "desktop-lyrics:网易云音乐", candidate.ttml)
+        CurrentLyricsSourceStatus.recordApplied(context, id, false)
+        var refreshes = 0
+        CurrentLyricsSourceStatus.installRefreshHandler { reqId, _ ->
+            if (reqId == id) refreshes++
+            true
+        }
+        try {
+            val netEaseResult = source.copy(source = "网易云音乐", translatedLyrics = "[00:01.000]网易云译文")
+            val nativeEnrichment = FallbackLyricsTranslation(
+                context = context,
+                platformLookup = { listOf(netEaseResult) },
+                worker = direct,
+            )
+            nativeEnrichment.enrichWithTrack(id, candidate, track)
+            nativeEnrichment.enrichWithTrack(id, AutoLyricsCandidate("ampp:am-lyrics", candidate.ttml), track)
+            assertEquals(0, refreshes)
+        } finally {
+            CurrentLyricsSourceStatus.installRefreshHandler { _, _ -> false }
+            CurrentLyricsSourceStatus.resetMatching(context, id)
+        }
+    }
 }

@@ -43,6 +43,8 @@ class TcrrrySettingsLayoutAndroidTest {
                 it is TextView && it.text.toString() == heading) }
         assertTrue(row.performClick())
     }
+    private fun homeSourceCard(home: View, activity: Activity, id: Long): View =
+        views(home).single { it.isClickable && it.contentDescription == CurrentLyricsSourceStatus.description(activity, id) }
 
     @Test fun sourceOrderEditorOpensFromLyricsPreferencesWithoutPluginResources() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
@@ -200,25 +202,118 @@ class TcrrrySettingsLayoutAndroidTest {
         assertTrue(home.any { it.contains("一首很长的歌曲名称") })
         assertFalse(home.any { it == "外观" || it.contains("双击寻找") || it == "恢复自动选源" })
         assertFalse(home.any { it.startsWith("当前来源") })
-        val sourceText = texts(parent).single { it.text == CurrentLyricsSourceStatus.description(activity, 321) }
-        assertNull(sourceText.ellipsize)
-        assertTrue(sourceText.parent is SmoothSourceTicker)
-        val source = sourceText.parent.parent as View
+        assertFalse(home.any { it.contains("我的歌词源") })
+        assertEquals(listOf("源", "译", "音"), texts(parent).map { it.text.toString() }.filter { it in setOf("源", "译", "音") })
+        val sourceBadge = texts(parent).first { it.text == "源" }
+        val transBadge = texts(parent).first { it.text == "译" }
+        assertEquals(transBadge.currentTextColor, sourceBadge.currentTextColor)
+        assertTrue(home.contains("›"))
+        val source = homeSourceCard(parent, activity, 321L)
         assertTrue(source.isClickable)
+        assertFalse(texts(parent).any { it.text == "逐字" })
+        // Word-timed capability tag appears on home entry card when active lyrics are 逐字, and prefix 我的歌词源 is gone
+        CurrentLyricsSourceStatus.rememberCandidate(
+            activity,
+            321L,
+            "desktop-lyrics:QQ音乐",
+            "<tt xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\" itunes:timing=\"Word\"><body><div><p begin=\"1s\" end=\"2s\"><span begin=\"1s\" end=\"2s\">詞</span></p></div></body></tt>",
+        )
+        CurrentLyricsSourceStatus.recordApplied(activity, 321L, false)
+        assertFalse(CurrentLyricsSourceStatus.description(activity, 321L).contains("我的歌词源"))
+        val taggedPage = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            TcrrryLyricsSettingsUi.render(activity, this,
+                CurrentSongDetails(321, "一首很长的歌曲名称用于验证卡片自适应布局", "歌手"),
+                {}, ModuleSettings(), {})
+        }
+        assertTrue(texts(taggedPage).any { it.text == "逐字" })
+        assertTrue(texts(taggedPage).any { it.text == "QQ音乐" })
+        // Ordered translation & pronunciation tags put sourceOrder sources first and 机翻/离线注音 last
+        val orderTestContext = activity
+        val prevOrder = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(orderTestContext)
+        val prevDoc = CurrentLyricsSourceStatus.activeDocumentProvider
+        try {
+            com.tcrrry.lyrics.engine.lyrics.LyricsPreference.updateSourceOrder(
+                orderTestContext,
+                listOf("酷狗音乐", com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy.AMPP, "网易云音乐", "QQ音乐"),
+            )
+            val mixedTtml = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins(
+                translation = setOf("offline", "api", "QQ音乐", "酷狗音乐"),
+                pronunciation = setOf("dictionary", "QQ音乐", "native", "酷狗音乐"),
+            ).attach(
+                """
+                <tt xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word">
+                  <head><metadata><iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+                    <translations><translation type="subtitle" xml:lang="zh-Hans"><text for="L1">t</text></translation></translations>
+                    <transliterations><transliteration><text for="L1">p</text></transliteration></transliterations>
+                  </iTunesMetadata></metadata></head>
+                  <body><div><p begin="1s" end="2s" itunes:key="L1"><span begin="1s" end="2s">詞</span></p></div></body>
+                </tt>
+                """.trimIndent(),
+            )
+            CurrentLyricsSourceStatus.activeDocumentProvider = { id -> if (id == 321L) mixedTtml else null }
+            val orderedSummary = TcrrryLyricsSettingsUi.resolveHomeSourceCardSummary(
+                orderTestContext,
+                321L,
+                "酷狗音乐 · 逐字",
+            )
+            assertTrue(orderedSummary.isWordTimed)
+            assertEquals(listOf("酷狗音乐", "QQ音乐", "API", "机翻"), orderedSummary.translations)
+            assertEquals(listOf("酷狗音乐", "AM++ · 原生", "QQ音乐", "离线注音"), orderedSummary.pronunciations)
+
+            val amppVariantsDoc = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins(
+                translation = setOf("author", "ampp:amll-ttml-db"),
+                pronunciation = setOf("ampp:lunabeat-ttml-hub", "custom"),
+            ).attach(
+                """
+                <tt xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word">
+                  <head><metadata><iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+                    <translations><translation type="subtitle" xml:lang="zh-Hans"><text for="L1">t</text></translation></translations>
+                    <transliterations><transliteration><text for="L1">p</text></transliteration></transliterations>
+                  </iTunesMetadata></metadata></head>
+                  <body><div><p begin="1s" end="2s" itunes:key="L1"><span begin="1s" end="2s">詞</span></p></div></body>
+                </tt>
+                """.trimIndent(),
+            )
+            CurrentLyricsSourceStatus.activeDocumentProvider = { id -> if (id == 321L) amppVariantsDoc else null }
+            val variantsSummary = TcrrryLyricsSettingsUi.resolveHomeSourceCardSummary(
+                orderTestContext,
+                321L,
+                "AM++ · 原生 · 逐字",
+            )
+            assertEquals(listOf("AM++ · AMLL TTML 库", "AM++ · AM-Lyrics"), variantsSummary.translations)
+            assertEquals(listOf("AM++ · Lunabeat", "AM++ · 自定义 TTML"), variantsSummary.pronunciations)
+        } finally {
+            CurrentLyricsSourceStatus.activeDocumentProvider = prevDoc
+            if (prevOrder == null) com.tcrrry.lyrics.engine.lyrics.LyricsPreference.resetSourceOrder(orderTestContext)
+            else com.tcrrry.lyrics.engine.lyrics.LyricsPreference.updateSourceOrder(orderTestContext, prevOrder)
+        }
+        CurrentLyricsSourceStatus.recordNativeApplied(activity, 321)
         assertTrue(source.performClick())
         val dialog = ShadowAlertDialog.getLatestAlertDialog()
-        val menu = texts(dialog.window!!.decorView).map { it.text.toString() }
-        for (heading in listOf("选择歌词源", "下一个来源", "同源下一版", "当前源最佳", "自动选择源", "匹配记录与预览", "歌词偏移"))
-            assertTrue(menu.contains(heading))
-        val buttons = texts(dialog.window!!.decorView)
-        for ((left, right) in listOf("下一个来源" to "同源下一版", "当前源最佳" to "自动选择源")) {
-            val first = buttons.single { it.text == left }
-            val second = buttons.single { it.text == right }
-            assertSame(first.parent, second.parent)
-            assertTrue(first.isClickable && second.isClickable)
-            assertEquals(1f, (first.layoutParams as LinearLayout.LayoutParams).weight)
-            assertEquals(1f, (second.layoutParams as LinearLayout.LayoutParams).weight)
-        }
+        val root = dialog.window!!.decorView
+        val menu = texts(root).map { it.text.toString() }
+        for (heading in listOf("自动选择", "来源顺序", "翻译与发音", "歌词偏移", "检测歌词源"))
+            assertTrue("Missing $heading", menu.contains(heading))
+        assertTrue(menu.indexOf("自动选择") < menu.indexOf("来源顺序"))
+        assertTrue(menu.indexOf("歌词偏移") < menu.indexOf("翻译与发音"))
+        assertTrue("Missing 刷新 or 刷新中", menu.contains("刷新") || menu.contains("刷新中"))
+        for (removed in listOf("可用歌词源与歌词", "选择歌词源", "下一个来源", "同源下一版", "当前源最佳", "自动选择源", "匹配记录与预览", "重新装载译文和发音", "自动匹配", "自动匹配来源顺序", "翻译与发音调整", "检测译文和发音"))
+            assertFalse("Unexpected removed item: $removed", menu.contains(removed))
+
+        val tabControl = views(root).filterIsInstance<SettingsSegmentedControl>().single { it.heading == "歌词源切换" }
+        assertTrue(tabControl.inlineGlass)
+        assertEquals(listOf("AM++", "网易云", "QQ", "酷狗"), tabControl.choices)
+        tabControl.labels.single { it.text == "网易云" }.performClick()
+        assertTrue(texts(root).any { it.text.toString().startsWith("网易云音乐 ·") })
+        tabControl.labels.single { it.text == "QQ" }.performClick()
+        assertTrue(texts(root).any { it.text.toString().startsWith("QQ音乐 ·") })
+        tabControl.labels.single { it.text == "酷狗" }.performClick()
+        assertTrue(texts(root).any { it.text.toString().startsWith("酷狗音乐 ·") })
+
+        val checkSources = texts(root).single { it.text == "检测歌词源" }
+        assertTrue(checkSources.isClickable)
+        assertEquals(SettingsGlassKind.Button, SettingsGlassMaterial.style(checkSources)?.kind)
         dialog.dismiss()
         val width = (300 * activity.resources.displayMetrics.density).toInt()
         parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
@@ -230,22 +325,64 @@ class TcrrrySettingsLayoutAndroidTest {
 
     @Test fun sourceActionsRefreshTheSameDialogInsteadOfReturningToHome() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+        val sample = com.tcrrry.lyrics.sources.DirectLyricsRepository.Result(
+            lyrics = "[00:01.000]Hello",
+            source = "网易云音乐",
+            recordId = "ne-sample-1",
+            title = "Sample",
+            artist = "Tester",
+            score = 95,
+        )
+        com.tcrrry.lyrics.engine.hook.TcrrryLyricsHistory.remember(activity, 321L, sample)
         val home = page(activity)
-        val provider = com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy.thirdPartySources.first()
-        CurrentLyricsSourceStatus.selectSource(activity, 321, provider)
-        val status = texts(home).single { it.text == CurrentLyricsSourceStatus.description(activity, 321) }
-        (status.parent.parent as View).performClick()
+        homeSourceCard(home, activity, 321L).performClick()
         val dialog = ShadowAlertDialog.getLatestAlertDialog()
-        for (caption in listOf("同源下一版", "当前源最佳", "下一个来源", "自动选择源")) {
-            val button = texts(dialog.window!!.decorView).single { it.text == caption }
-            assertTrue("Enabled: $caption", button.isEnabled)
-            assertTrue(button.performClick())
-            assertTrue("Must stay in source dialog: $caption", dialog.isShowing)
-            assertSame(dialog, ShadowAlertDialog.getLatestAlertDialog())
-            assertTrue(texts(dialog.window!!.decorView).any { it.text == "当前歌曲歌词源" })
+
+        // Auto select starts active (red accent border) before manual pick, drops accent after manual pick, and resets back to auto
+        val autoBefore = texts(dialog.window!!.decorView).single { it.text == "自动选择" }
+        assertTrue(autoBefore.isSelected)
+        assertTrue(SettingsGlassMaterial.style(autoBefore)?.accent == true)
+
+        // Switching to 网易云 with an immediate refresh handler shows 切换中…, and notifyRefreshOutcome clears it
+        var immediateRefreshes = 0
+        CurrentLyricsSourceStatus.installImmediateRefreshHandler { id ->
+            if (id == 321L) { immediateRefreshes++; true } else false
         }
-        assertNull(CurrentLyricsSourceStatus.selectedSource(activity, 321))
-        assertFalse(texts(dialog.window!!.decorView).any { it.text.toString().contains("来源切换平台") })
+        try {
+            val tabControl = views(dialog.window!!.decorView).filterIsInstance<SettingsSegmentedControl>().single { it.heading == "歌词源切换" }
+            tabControl.labels.single { it.text == "网易云" }.performClick()
+            val candidateTitle = texts(dialog.window!!.decorView).single { it.text == "Sample" }
+            assertTrue((candidateTitle.parent.parent as View).performClick())
+            assertEquals(1, immediateRefreshes)
+            assertTrue("Must stay in source dialog", dialog.isShowing)
+            assertSame(dialog, ShadowAlertDialog.getLatestAlertDialog())
+            assertFalse(texts(dialog.window!!.decorView).any { it.text == "当前歌曲歌词源" })
+            assertTrue(texts(dialog.window!!.decorView).any { it.text == "自动选择" })
+            assertEquals("网易云音乐", CurrentLyricsSourceStatus.selectedSource(activity, 321))
+            assertTrue(texts(dialog.window!!.decorView).any { it.text == "切换中…" })
+            CurrentLyricsSourceStatus.notifyRefreshOutcome(321L, false)
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertFalse(texts(dialog.window!!.decorView).any { it.text == "切换中…" })
+            val autoAfterManual = texts(dialog.window!!.decorView).single { it.text == "自动选择" }
+            assertFalse(autoAfterManual.isSelected)
+            assertFalse(SettingsGlassMaterial.style(autoAfterManual)?.accent == true)
+            assertTrue(autoAfterManual.performClick())
+            assertNull(CurrentLyricsSourceStatus.selectedSource(activity, 321))
+            val autoRestored = texts(dialog.window!!.decorView).single { it.text == "自动选择" }
+            assertTrue(autoRestored.isSelected)
+            assertTrue(SettingsGlassMaterial.style(autoRestored)?.accent == true)
+        } finally {
+            CurrentLyricsSourceStatus.installImmediateRefreshHandler(null)
+        }
+
+        // Clicking 来源顺序 opens order editor while keeping source dialog open
+        val orderBtn = texts(dialog.window!!.decorView).single { it.text == "来源顺序" }
+        assertTrue(orderBtn.isEnabled)
+        assertTrue(orderBtn.performClick())
+        val orderDialog = ShadowAlertDialog.getLatestAlertDialog()
+        assertTrue(texts(orderDialog.window!!.decorView).any { it.text == "自动匹配来源顺序" })
+        orderDialog.dismiss()
+        assertTrue(dialog.isShowing)
         dialog.dismiss()
         activity.finish()
     }
@@ -358,43 +495,150 @@ class TcrrrySettingsLayoutAndroidTest {
     @Config(qualifiers = "w420dp-h900dp")
     fun nestedPopupsShareTheNarrowWidthWhileTheMainPageKeepsItsOriginalWidth() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
-        val parent = page(activity)
-        val sourceText = texts(parent).single { it.text == CurrentLyricsSourceStatus.description(activity, 321) }
-        (sourceText.parent.parent as View).performClick()
-        val sourceDialog = ShadowAlertDialog.getLatestAlertDialog()
-        val sourceTitle = texts(sourceDialog.window!!.decorView).single { it.text == "当前歌曲歌词源" }
-        assertFalse(texts(sourceDialog.window!!.decorView).single { it.text == "重置偏移" }.isEnabled)
-        val sourcePanel = sourceTitle.parent.parent.parent as View
-        openMenu(sourceDialog.window!!.decorView, "选择歌词源")
-        val picker = ShadowAlertDialog.getLatestAlertDialog()
-        val pickerTitle = texts(picker.window!!.decorView).single { it.text == "选择歌词源" }
-        val pickerPanel = pickerTitle.parent.parent.parent as View
-        assertEquals(sourcePanel.layoutParams.width, pickerPanel.layoutParams.width)
-        val density = activity.resources.displayMetrics.density
-        assertTrue(sourcePanel.layoutParams.width < activity.resources.displayMetrics.widthPixels - (48 * density).toInt())
-        assertTrue(sourceDialog.isShowing)
-        val provider = com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy.thirdPartySources.first()
-        texts(picker.window!!.decorView).single { it.text == provider }.performClick()
-        assertFalse(picker.isShowing)
-        assertTrue(sourceDialog.isShowing)
-        assertTrue(texts(sourceDialog.window!!.decorView).any { it.text == provider })
-        sourceDialog.dismiss()
-        for (heading in listOf("歌词偏好", "翻译与注音", "歌词效果", "更多工具", "操作说明")) {
-            openMenu(parent, heading)
-            val dialog = ShadowAlertDialog.getLatestAlertDialog()
-            val title = texts(dialog.window!!.decorView).single {
-                it.text == if (heading == "歌词效果") "歌词辉光增强" else heading
+        val prevDocProvider = CurrentLyricsSourceStatus.activeDocumentProvider
+        val baseTtml = """
+            <tt xmlns:itunes="urn:itunes" itunes:timing="Word">
+              <body><div><p begin="1s" end="3s" itunes:key="L1">君の声</p></div></body>
+            </tt>
+        """.trimIndent()
+        val sampleDoc = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins(
+            translation = setOf(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.QQ),
+            pronunciation = setOf("native"),
+        ).attach(
+            com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.attachPronunciation(
+                com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.attach(baseTtml, mapOf(0 to "QQ译文"))!!,
+                mapOf(0 to "kimi no koe"),
+            )!!,
+        )
+        CurrentLyricsSourceStatus.activeDocumentProvider = { songId -> if (songId == 321L) sampleDoc else null }
+        try {
+            val parent = page(activity)
+            homeSourceCard(parent, activity, 321L).performClick()
+            val sourceDialog = ShadowAlertDialog.getLatestAlertDialog()
+            assertFalse(texts(sourceDialog.window!!.decorView).any { it.text == "当前歌曲歌词源" })
+            val songHeader = texts(sourceDialog.window!!.decorView).single { it.text.toString().contains("一首很长的歌曲名称") }
+            assertFalse(texts(sourceDialog.window!!.decorView).single { it.text == "重置偏移" }.isEnabled)
+            val sourcePanel = songHeader.parent.parent.parent.parent as View
+            openMenu(sourceDialog.window!!.decorView, "翻译与发音")
+            val picker = ShadowAlertDialog.getLatestAlertDialog()
+            val pickerTitle = texts(picker.window!!.decorView).single { it.text == "翻译与发音" }
+            val pickerPanel = pickerTitle.parent.parent.parent as View
+            assertEquals(sourcePanel.layoutParams.width, pickerPanel.layoutParams.width)
+            val density = activity.resources.displayMetrics.density
+            assertTrue(sourcePanel.layoutParams.width < activity.resources.displayMetrics.widthPixels - (48 * density).toInt())
+            assertTrue(sourceDialog.isShowing)
+            val adjustRoot = picker.window!!.decorView
+            val adjustLabels = texts(adjustRoot).map { it.text.toString() }
+            for (expected in listOf("译文", "发音", "重新装载", "关闭")) {
+                assertTrue("Missing $expected in 翻译与发音", expected in adjustLabels)
             }
-            val panel = title.parent.parent.parent as View
-            assertEquals("Width of $heading", pickerPanel.layoutParams.width, panel.layoutParams.width)
-            dialog.dismiss()
+            assertTrue(adjustLabels.any { it.contains("自动 · QQ音乐") })
+            assertTrue(adjustLabels.any { it.contains("自动 · AM++") })
+            assertTrue(adjustLabels.any { it.contains("正常 1/1") })
+            assertTrue(adjustLabels.count { it == "›" } >= 2)
+            assertTrue(adjustLabels.indexOf("译文") < adjustLabels.indexOf("发音"))
+            assertTrue(adjustLabels.indexOf("发音") < adjustLabels.indexOf("自动用其他源补齐"))
+            assertFalse("Main adjust dialog should not embed API card directly", "API 整首翻译" in adjustLabels)
+
+            // Check translation picker: top 自动选择 toggle + 6 cards starting with AM++ (no 自动 card) + 本次使用 on QQ音乐
+            val transCardTitle = texts(adjustRoot).single { it.text == "译文" }
+            val transCard = transCardTitle.parent.parent as View
+            assertTrue(transCard.isClickable)
+            assertEquals(SettingsGlassKind.Button, SettingsGlassMaterial.style(transCard)?.kind)
+            assertTrue(transCard.performClick())
+            val transPicker = ShadowAlertDialog.getLatestAlertDialog()
+            val transRoot = transPicker.window!!.decorView
+            val transTexts = texts(transRoot).map { it.text.toString() }
+            assertTrue("选择译文来源" in transTexts)
+            val expectedTransOrder = listOf("AM++", "QQ音乐", "网易云音乐", "酷狗音乐", "API", "机翻")
+            assertEquals(expectedTransOrder, transTexts.filter { it in expectedTransOrder })
+            assertFalse("Picker cards must not include 自动", "自动" in transTexts)
+            assertFalse("Picker cards must not include 自带", "自带" in transTexts)
+            assertFalse("Contradictory copy must be removed", transTexts.any { it.contains("不跨源也不机翻") })
+            val autoTransBtn = texts(transRoot).single { it.contentDescription == "自动选择" }
+            assertTrue(autoTransBtn.isSelected)
+            assertTrue("◉" in transTexts)
+            assertTrue("本次使用" in transTexts)
+            assertFalse("Unconfigured API must not claim 就绪", "就绪" in transTexts)
+            assertTrue("已加载 1 句" in transTexts)
+            assertTrue("未填密钥" in transTexts)
+
+            // Clicking API enters API detail dialog
+            val apiRowTitle = texts(transRoot).single { it.text == "API" }
+            val apiRowCard = apiRowTitle.parent.parent as View
+            assertTrue(apiRowCard.performClick())
+            val apiDetailDialog = ShadowAlertDialog.getLatestAlertDialog()
+            val apiDetailTexts = texts(apiDetailDialog.window!!.decorView).map { it.text.toString() }
+            assertTrue("API 整首翻译" in apiDetailTexts)
+            assertTrue("API 服务配置" in apiDetailTexts)
+            assertTrue("本曲生成与保存" in apiDetailTexts)
+            apiDetailDialog.dismiss()
+
+            // Clicking 网易云音乐 opens platform detail dialog with offset & 强制使用 toggle; 使用此来源 applies and saves manual memory
+            val neRowTitle = texts(transRoot).single { it.text == "网易云音乐" }
+            assertTrue((neRowTitle.parent.parent as View).performClick())
+            val neDetailDialog = ShadowAlertDialog.getLatestAlertDialog()
+            val neDetailTexts = texts(neDetailDialog.window!!.decorView).map { it.text.toString() }
+            assertTrue("网易云音乐 译文详情" in neDetailTexts)
+            assertTrue("对齐校正与强制使用" in neDetailTexts)
+            assertTrue("使用此来源" in neDetailTexts)
+            val forceToggle = texts(neDetailDialog.window!!.decorView).single { it.contentDescription == "强制使用" }
+            assertFalse(forceToggle.isSelected)
+            forceToggle.performClick()
+            assertTrue(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.platformOverride(activity, 321L, "网易云音乐").forceAlign)
+            texts(neDetailDialog.window!!.decorView).single { it.text == "使用此来源" }.performClick()
+            assertFalse(neDetailDialog.isShowing)
+            assertEquals("网易云音乐", com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.translationSource(activity, 321L))
+            val autoBtn2 = texts(transRoot).single { it.contentDescription == "自动选择" }
+            assertFalse(autoBtn2.isSelected)
+            autoBtn2.performClick() // Back to Auto ON
+            assertNull(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.translationSource(activity, 321L))
+            texts(transRoot).single { it.contentDescription == "自动选择" }.performClick() // Auto OFF restores 网易云音乐
+            assertEquals("网易云音乐", com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.translationSource(activity, 321L))
+            transPicker.dismiss()
+
+            // Check pronunciation picker: top 自动选择 toggle + 5 choices starting with AM++ and NO API
+            val pronCardTitle = texts(adjustRoot).single { it.text == "发音" }
+            val pronCard = pronCardTitle.parent.parent as View
+            assertTrue(pronCard.performClick())
+            val pronPicker = ShadowAlertDialog.getLatestAlertDialog()
+            val pronTexts = texts(pronPicker.window!!.decorView).map { it.text.toString() }
+            assertTrue("选择发音来源" in pronTexts)
+            val expectedPronOrder = listOf("AM++", "QQ音乐", "网易云音乐", "酷狗音乐", "机翻")
+            assertEquals(expectedPronOrder, pronTexts.filter { it in expectedPronOrder })
+            assertFalse("Pronunciation picker must not contain API", "API" in pronTexts)
+            assertTrue("本次使用" in pronTexts)
+            pronPicker.dismiss()
+
+            texts(adjustRoot).single { it.text == "关闭" }.performClick()
+            assertFalse(picker.isShowing)
+            assertTrue(sourceDialog.isShowing)
+            sourceDialog.dismiss()
+            for (heading in listOf("歌词偏好", "翻译与注音", "歌词效果", "更多工具", "操作说明")) {
+                openMenu(parent, heading)
+                val dialog = ShadowAlertDialog.getLatestAlertDialog()
+                if (heading == "翻译与注音") {
+                    val langLabels = texts(dialog.window!!.decorView).map { it.text.toString() }
+                    assertFalse(langLabels.contains("检测歌词源"))
+                    assertFalse(langLabels.contains("检测译文和发音"))
+                    assertFalse(langLabels.contains("重新装载译文和发音"))
+                }
+                val title = texts(dialog.window!!.decorView).single {
+                    it.text == if (heading == "歌词效果") "歌词辉光增强" else heading
+                }
+                val panel = title.parent.parent.parent as View
+                assertEquals("Width of $heading", pickerPanel.layoutParams.width, panel.layoutParams.width)
+                dialog.dismiss()
+            }
+            val main = TcrrryLyricsSettingsUi.mainDialog(activity, parent)
+            main.show()
+            val mainPanel = parent.parent.parent as View
+            assertEquals(activity.resources.displayMetrics.widthPixels - (48 * density).toInt(), mainPanel.layoutParams.width)
+            assertTrue(mainPanel.layoutParams.width > pickerPanel.layoutParams.width)
+            main.dismiss()
+        } finally {
+            CurrentLyricsSourceStatus.activeDocumentProvider = prevDocProvider
         }
-        val main = TcrrryLyricsSettingsUi.mainDialog(activity, parent)
-        main.show()
-        val mainPanel = parent.parent.parent as View
-        assertEquals(activity.resources.displayMetrics.widthPixels - (48 * density).toInt(), mainPanel.layoutParams.width)
-        assertTrue(mainPanel.layoutParams.width > pickerPanel.layoutParams.width)
-        main.dismiss()
     }
 
     private fun assertMeasuredPopupIsNarrowerThanMain(activity: Activity) {
@@ -637,16 +881,15 @@ class TcrrrySettingsLayoutAndroidTest {
         val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
         assertTrue(policy.lyricsReplacementEnabled(activity))
         val home = page(activity)
-        val statusText = texts(home).single { it.text == CurrentLyricsSourceStatus.description(activity, 321) }
-        assertTrue((statusText.parent.parent as View).performClick())
+        assertTrue(homeSourceCard(home, activity, 321L).performClick())
 
         val dialog = ShadowAlertDialog.getLatestAlertDialog()
         val root = dialog.window!!.decorView
         val allTexts = texts(root)
-        val reloadIdx = allTexts.indexOfFirst { it.text == "重新装载译文和发音" }
+        val diagBtnIdx = allTexts.indexOfFirst { it.text == "检测歌词源" }
         val toggle = allTexts.single { it.contentDescription == "插件歌词源修改" }
         val toggleIdx = allTexts.indexOf(toggle)
-        assertTrue(reloadIdx >= 0 && toggleIdx > reloadIdx)
+        assertTrue(diagBtnIdx >= 0 && toggleIdx > diagBtnIdx)
         val toggleCard = toggle.parent as View
         assertEquals(SettingsGlassKind.Card, SettingsGlassMaterial.style(toggleCard)?.kind)
         assertTrue(SettingsGlassMaterial.style(toggleCard)!!.accent)
@@ -658,8 +901,10 @@ class TcrrrySettingsLayoutAndroidTest {
         assertFalse(policy.lyricsReplacementEnabled(activity))
         assertTrue(CurrentLyricsSourceStatus.description(activity, 321).contains("AM++"))
         assertTrue(dialog.isShowing)
-        assertFalse(texts(dialog.window!!.decorView).single { it.text == "下一个来源" }.isEnabled)
-        assertFalse(texts(dialog.window!!.decorView).single { it.text == "自动选择源" }.isEnabled)
+        assertFalse(texts(dialog.window!!.decorView).single { it.text == "来源顺序" }.isEnabled)
+        assertTrue(views(dialog.window!!.decorView).single {
+            it.isClickable && it.contentDescription?.toString()?.startsWith("翻译与发音，") == true
+        }.isEnabled)
 
         val toggleOff = texts(dialog.window!!.decorView).single { it.contentDescription == "插件歌词源修改" }
         val toggleOffCard = toggleOff.parent as View
@@ -669,15 +914,18 @@ class TcrrrySettingsLayoutAndroidTest {
         assertFalse(SettingsGlassMaterial.style(toggleOff)!!.accent)
         toggleOff.performClick()
         assertTrue(policy.lyricsReplacementEnabled(activity))
-        assertTrue(texts(dialog.window!!.decorView).single { it.text == "下一个来源" }.isEnabled)
+        assertTrue(texts(dialog.window!!.decorView).single { it.text == "来源顺序" }.isEnabled)
+        openMenu(dialog.window!!.decorView, "翻译与发音")
+        val auxDialog = ShadowAlertDialog.getLatestAlertDialog()
+        assertTrue(texts(auxDialog.window!!.decorView).any { it.text == "翻译与发音" })
+        auxDialog.dismiss()
         dialog.dismiss()
 
         val noSongHome = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             TcrrryLyricsSettingsUi.render(activity, this, null, {}, ModuleSettings(), {})
         }
-        val noSongStatus = texts(noSongHome).single { it.text == CurrentLyricsSourceStatus.description(activity, 0L) }
-        assertTrue((noSongStatus.parent.parent as View).performClick())
+        assertTrue(homeSourceCard(noSongHome, activity, 0L).performClick())
         val noSongDialog = ShadowAlertDialog.getLatestAlertDialog()
         assertTrue(texts(noSongDialog.window!!.decorView).single { it.contentDescription == "插件歌词源修改" }.isEnabled)
         noSongDialog.dismiss()
@@ -843,6 +1091,131 @@ class TcrrrySettingsLayoutAndroidTest {
             policy.lyricLayoutOrder(activity),
         )
         prefsDialog.dismiss()
+        activity.finish()
+    }
+
+    @Test fun sourceCandidatesCapAtThreePerTabAndExpandOnDemand() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+        for (i in 1..5) {
+            com.tcrrry.lyrics.engine.hook.TcrrryLyricsHistory.remember(
+                activity,
+                321L,
+                com.tcrrry.lyrics.sources.DirectLyricsRepository.Result(
+                    lyrics = "[00:01.000]Line $i",
+                    source = "网易云音乐",
+                    recordId = "cap-$i",
+                    title = "Candidate-$i",
+                    artist = "Artist-$i",
+                    score = 90 - i,
+                ),
+            )
+        }
+        val home = page(activity)
+        assertTrue(homeSourceCard(home, activity, 321L).performClick())
+        val dialog = ShadowAlertDialog.getLatestAlertDialog()
+        val root = dialog.window!!.decorView
+        val tabControl = views(root).filterIsInstance<SettingsSegmentedControl>().single { it.heading == "歌词源切换" }
+        tabControl.labels.single { it.text == "网易云" }.performClick()
+
+        val initialLabels = texts(root).map { it.text.toString() }
+        // History is iterated in reversed insertion order (cap-5, cap-4, cap-3 shown first)
+        assertEquals(3, initialLabels.count { it.startsWith("Candidate-") })
+        val expandBtn = texts(root).single { it.text == "展开更多（还有 2 条） ⌄" }
+        assertEquals(SettingsGlassKind.Button, SettingsGlassMaterial.style(expandBtn)?.kind)
+        assertTrue(expandBtn.performClick())
+
+        val expandedLabels = texts(root).map { it.text.toString() }
+        assertEquals(5, expandedLabels.count { it.startsWith("Candidate-") })
+        val collapseBtn = texts(root).single { it.text == "收起 ⌃" }
+        assertTrue(collapseBtn.performClick())
+
+        val collapsedAgain = texts(root).map { it.text.toString() }
+        assertEquals(3, collapsedAgain.count { it.startsWith("Candidate-") })
+        assertTrue("展开更多（还有 2 条） ⌄" in collapsedAgain)
+        dialog.dismiss()
+        activity.finish()
+    }
+
+    @Test fun strictSingleActiveCandidateAndLiveSongChangeRefreshSourceSettings() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+        val prevHost = CurrentLyricsSourceStatus.availableHostSourcesProvider
+        val prevSub = CurrentLyricsSourceStatus.songChangeSubscriptionInstaller
+        var songListener: ((CurrentSongDetails?) -> Unit)? = null
+        CurrentLyricsSourceStatus.songChangeSubscriptionInstaller = { cb ->
+            songListener = cb
+            com.tcrrry.lyrics.engine.hook.HostSubscription { songListener = null }
+        }
+        CurrentLyricsSourceStatus.availableHostSourcesProvider = { songId ->
+            if (songId == 321L) {
+                listOf(
+                    CurrentLyricsSourceStatus.HostSourceSnapshot("AM++ · 手动", "ampp:manual", true, false, false, false, "Line 1", false, false),
+                    CurrentLyricsSourceStatus.HostSourceSnapshot("AM++ · 原生", "APPLE_NATIVE", true, false, false, false, "Line 2", false, false),
+                )
+            } else emptyList()
+        }
+        try {
+            for (i in 1..2) {
+                com.tcrrry.lyrics.engine.hook.TcrrryLyricsHistory.remember(
+                    activity,
+                    321L,
+                    com.tcrrry.lyrics.sources.DirectLyricsRepository.Result(
+                        lyrics = "[00:01.000]Line $i",
+                        source = "网易云音乐",
+                        recordId = "ne-dup-$i",
+                        title = "Track-$i",
+                        artist = "Tester",
+                        score = 90,
+                    ),
+                )
+            }
+            // Select AM++: at most 1 host card highlights even when both HostSourceSnapshots have active=false
+            CurrentLyricsSourceStatus.selectSource(activity, 321L, com.tcrrry.lyrics.engine.hook.LyricsSourceMenuPolicy.AMPP)
+            val home = page(activity)
+            assertTrue(homeSourceCard(home, activity, 321L).performClick())
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            val root = dialog.window!!.decorView
+            assertEquals(1, texts(root).count { it.text == "当前使用" || it.text == "切换中…" })
+
+            // Switch to 网易云 with appliedRecordId == null -> ZERO cards falsely lit up as 当前使用
+            val tabControl = views(root).filterIsInstance<SettingsSegmentedControl>().single { it.heading == "歌词源切换" }
+            tabControl.labels.single { it.text == "网易云" }.performClick()
+            assertEquals(0, texts(root).count { it.text == "当前使用" })
+
+            // Simulate song change while showSourceSettings is open -> UI refreshes to new song
+            songListener?.invoke(CurrentSongDetails(999L, "新切换的歌曲", "新歌手"))
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertTrue(texts(root).any { it.text.toString().contains("新切换的歌曲 · 新歌手") })
+            dialog.dismiss()
+        } finally {
+            CurrentLyricsSourceStatus.availableHostSourcesProvider = prevHost
+            CurrentLyricsSourceStatus.songChangeSubscriptionInstaller = prevSub
+        }
+        activity.finish()
+    }
+
+    @Test fun autoCrossSourceSupplementToggleInAuxDialogDefaultsOnAndPersists() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
+        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setAutoCrossSourceSupplement(activity, true)
+        assertTrue(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.autoCrossSourceSupplement(activity))
+        val home = page(activity)
+        assertTrue(homeSourceCard(home, activity, 321L).performClick())
+        val sourceDialog = ShadowAlertDialog.getLatestAlertDialog()
+        val sourceRoot = sourceDialog.window!!.decorView
+        val auxMenuText = texts(sourceRoot).first { it.text.toString() == "翻译与发音" }
+        assertTrue((auxMenuText.parent.parent as View).performClick())
+
+        val auxDialog = ShadowAlertDialog.getLatestAlertDialog()
+        val auxRoot = auxDialog.window!!.decorView
+        val toggleBtn = views(auxRoot).filterIsInstance<TextView>().single {
+            it.text.toString() == "自动用其他源补齐" && it.isClickable
+        }
+        assertTrue(texts(auxRoot).any { it.text.toString().contains("AM++ / QQ / 网易云 / 酷狗 → API → 机翻") })
+        assertTrue(toggleBtn.performClick())
+        assertFalse(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.autoCrossSourceSupplement(activity))
+
+        auxDialog.dismiss()
+        sourceDialog.dismiss()
+        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setAutoCrossSourceSupplement(activity, true)
         activity.finish()
     }
 }

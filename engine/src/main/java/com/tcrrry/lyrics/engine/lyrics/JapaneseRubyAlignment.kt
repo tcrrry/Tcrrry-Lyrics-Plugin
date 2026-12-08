@@ -18,13 +18,46 @@ internal object JapaneseRubyAlignment {
     }.joinToString("")
     fun displayReading(text:String)=text.filter { it.isLetterOrDigit() || it=='\'' || it=='’' || it=='-' }
 
+    private data class AlignCacheKey(val original: String, val reading: String, val revision: Long)
+    private val alignLock = Any()
+    private val alignCache = object : LinkedHashMap<AlignCacheKey, Result?>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AlignCacheKey, Result?>?) = size > 512
+    }
+    private fun hasHangul(text: CharSequence): Boolean {
+        for (i in 0 until text.length) if (text[i] in '\uAC00'..'\uD7A3') return true
+        return false
+    }
+    private fun hasJapaneseOrHan(text: CharSequence): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c in '\u3041'..'\u3096' || c in '\u30A1'..'\u30FA') return true
+            val cp = Character.codePointAt(text, i)
+            if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
+
     fun align(original: String, reading: String): Result? {
         if(original.length>500 || reading.length>2000) return null
-        if(Regex("[가-힣]").containsMatchIn(original)) {
+        val cacheKey = AlignCacheKey(original, reading, LanguagePronunciationSupplement.alignmentRevision)
+        synchronized(alignLock) {
+            if (alignCache.containsKey(cacheKey)) return alignCache[cacheKey]
+        }
+        val computed = computeAlign(original, reading)
+        synchronized(alignLock) {
+            alignCache[cacheKey] = computed
+        }
+        return computed
+    }
+
+    private fun computeAlign(original: String, reading: String): Result? {
+        if(hasHangul(original)) {
             val units=KoreanPronunciationAlignment.units(original,reading) ?: return null
             return Result(units.map { Unit(it.start,it.end,it.text) },true,perCharacter=true)
         }
-        if (!Regex("[ぁ-ゖァ-ヺ\\p{IsHan}]").containsMatchIn(original)) return null
+        if (!hasJapaneseOrHan(original)) return null
         LanguagePronunciationSupplement.alignedCantoneseUnits(original,reading)?.let { units ->
             return Result(units.map { Unit(it.start,it.end,it.text) },true,perCharacter=true)
         }

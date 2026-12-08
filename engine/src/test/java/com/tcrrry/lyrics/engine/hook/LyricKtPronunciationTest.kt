@@ -244,4 +244,69 @@ class LyricKtPronunciationTest {
             )
         } finally { TestPluginContext.current.close() }
     }
+
+    @Test fun mergedThirdPartyPronunciationFallsBackPerLineToAlignedOfflinePronunciation() {
+        TestPluginContext.attach()
+        try {
+            val mergedBrokenPron = "ko to ba wa blah blah blah ki yo u na no wa ku chi sa ki da ke?"
+            val validLine2Pron = "ki yo u na no wa ku chi sa ki da ke?"
+            val wordSong = LyricSong(
+                timing = "Word",
+                language = "ja",
+                lines = listOf(
+                    LyricLine(
+                        63_140L, 65_200L,
+                        LyricVoice(
+                            text = "言葉は blah blah blah",
+                            pronunciation = mergedBrokenPron,
+                            tokens = listOf(
+                                LyricToken(63_140L, 63_800L, "言葉"),
+                                LyricToken(63_800L, 64_100L, "は", spaceAfter = true),
+                                LyricToken(64_100L, 64_400L, "blah", spaceAfter = true),
+                                LyricToken(64_400L, 64_700L, "blah", spaceAfter = true),
+                                LyricToken(64_700L, 65_200L, "blah"),
+                            ),
+                        ),
+                    ),
+                    LyricLine(
+                        65_380L, 68_000L,
+                        LyricVoice(
+                            text = "器用なのは口先だけ",
+                            pronunciation = validLine2Pron.removeSuffix("?"),
+                            tokens = listOf(
+                                LyricToken(65_380L, 66_000L, "器用"),
+                                LyricToken(66_000L, 66_500L, "なのは"),
+                                LyricToken(66_500L, 67_200L, "口先"),
+                                LyricToken(67_200L, 68_000L, "だけ"),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            val wordAligned = LyricKtPronunciation.align(wordSong)
+            val line1 = wordAligned.lines[0].main
+            assertEquals("", line1.pronunciation)
+            assertEquals(listOf("kotoba", "wa", "blah", "blah", "blah"), line1.tokens.map { it.pronunciation })
+            assertEquals("", wordAligned.lines[1].main.pronunciation)
+            assertTrue(wordAligned.lines[1].main.tokens.all { it.pronunciation.isNotBlank() })
+
+            val lineSong = LyricSong(
+                timing = "Line",
+                language = "ja",
+                lines = listOf(
+                    LyricLine(
+                        63_140L, 65_200L,
+                        LyricVoice(
+                            text = "言葉は blah blah blah",
+                            pronunciation = mergedBrokenPron,
+                        ),
+                    ),
+                ),
+            )
+            val lineAligned = LyricKtPronunciation.align(lineSong)
+            val spatialTokens = lineAligned.lines[0].main.tokens
+            assertTrue(spatialTokens.any { it.pronunciation == "kotoba" })
+            assertTrue(spatialTokens.none { it.pronunciation.contains("ki yo u") })
+        } finally { TestPluginContext.current.close() }
+    }
 }

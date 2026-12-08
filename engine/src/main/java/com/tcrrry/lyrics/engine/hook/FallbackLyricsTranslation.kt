@@ -16,6 +16,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val INTERMEDIATE_EMIT_INTERVAL_MS = 6_000L
+private val TRANSLITERATIONS_BLOCK_REGEX = Regex("(?is)<transliterations\\b[^>]*>.*?</transliterations\\s*>")
 
 /** Adds a Chinese subtitle track to AM++ fallback lyrics after the original is already visible. */
 internal class FallbackLyricsTranslation(private val context: Context,
@@ -39,90 +40,257 @@ internal class FallbackLyricsTranslation(private val context: Context,
         working.filter { it.startsWith(prefix) }.forEach(working::remove)
     }
 
+    private fun isHostOrNativeSource(source: String): Boolean =
+        source == "APPLE_NATIVE" ||
+            source == com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS ||
+            source.startsWith("ampp:")
+
     private fun present(candidate: AutoLyricsCandidate, complete: Boolean = true): AutoLyricsCandidate {
         val primary = context.pluginPreferences("japanese_pronunciation", Context.MODE_PRIVATE)
             .getBoolean("primary", false) && NativeLyricsEmphasisVisibility.visible(context)
-        val tracked = if (TtmlAuxiliaryOrigins.read(candidate.ttml) == null &&
-            candidate.source in setOf("APPLE_NATIVE", com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS))
+        val tracked = if (TtmlAuxiliaryOrigins.read(candidate.ttml) == null && isHostOrNativeSource(candidate.source))
             TtmlAuxiliaryOrigins.original(candidate.source, candidate.ttml).attach(candidate.ttml) else candidate.ttml
-        val rendered = if (candidate.source in setOf("APPLE_NATIVE", com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS))
+        val rendered = if (isHostOrNativeSource(candidate.source))
             NativeLyricsPhoneticPresentation.render(tracked, primary,
                 com.tcrrry.lyrics.engine.lyrics.LyricsPreference.smoothShortUnits(context)) else tracked
         val stamped = AutoLyricsCachePolicy.stampEnrichmentComplete(rendered, complete)
         return if (stamped == candidate.ttml) candidate else candidate.copy(ttml = stamped)
     }
     private val executor = com.tcrrry.lyrics.plugin.PluginExecutors.pool(2, 2, 0L, TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(2), { task -> Thread(task, "ampp-fallback-translation").apply { isDaemon = true } },
+        ArrayBlockingQueue(2), { task ->
+            Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                task.run()
+            }, "ampp-fallback-translation").apply { isDaemon = true }
+        },
         ThreadPoolExecutor.AbortPolicy())
     private val platformExecutor = com.tcrrry.lyrics.plugin.PluginExecutors.pool(2, 2, 0L, TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(2), { task -> Thread(task, "ampp-platform-auxiliary").apply { isDaemon = true } },
+        ArrayBlockingQueue(2), { task ->
+            Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                task.run()
+            }, "ampp-platform-auxiliary").apply { isDaemon = true }
+        },
         ThreadPoolExecutor.AbortPolicy())
 
     fun enrich(id: Long, rawCandidate: AutoLyricsCandidate): AutoLyricsCandidate = enrichWithTrack(id, rawCandidate, null)
 
     fun enrichWithTrack(id: Long, rawCandidate: AutoLyricsCandidate, playbackTrack: DesktopLyricsTrack?): AutoLyricsCandidate {
+        val normalizedRaw = TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(rawCandidate.ttml)
+        val baseWithOrigins = if (TtmlAuxiliaryOrigins.read(normalizedRaw) == null && isHostOrNativeSource(rawCandidate.source))
+            TtmlAuxiliaryOrigins.original(rawCandidate.source, normalizedRaw).attach(normalizedRaw) else normalizedRaw
         val cleaned = TtmlSubtitleTrack.cleanRedundantPronunciation(
-            TtmlSubtitleTrack.cleanChineseSubtitles(rawCandidate.ttml),
+            TtmlSubtitleTrack.cleanChineseSubtitles(baseWithOrigins),
         )
         val baseCandidate = if (cleaned == rawCandidate.ttml) rawCandidate else rawCandidate.copy(ttml = cleaned)
         val pronunciationPrefs = context.pluginPreferences("japanese_pronunciation", Context.MODE_PRIVATE)
+        val transPref = AuxiliarySourcePreference.translationSource(context, id)
+        val pronPref = AuxiliarySourcePreference.pronunciationSource(context, id)
+        val qqOverride = AuxiliarySourcePreference.platformOverride(context, id, AuxiliarySourcePreference.QQ)
+        val neOverride = AuxiliarySourcePreference.platformOverride(context, id, AuxiliarySourcePreference.NETEASE)
+        val kgOverride = AuxiliarySourcePreference.platformOverride(context, id, AuxiliarySourcePreference.KUGOU)
+        val platformOverrides = mapOf(
+            AuxiliarySourcePreference.QQ to qqOverride,
+            AuxiliarySourcePreference.NETEASE to neOverride,
+            AuxiliarySourcePreference.KUGOU to kgOverride,
+        )
+        val overrideKey = "${qqOverride.recordId.orEmpty()}:${qqOverride.offsetMs}:${qqOverride.forceAlign}|" +
+            "${neOverride.recordId.orEmpty()}:${neOverride.offsetMs}:${neOverride.forceAlign}|" +
+            "${kgOverride.recordId.orEmpty()}:${kgOverride.offsetMs}:${kgOverride.forceAlign}"
+        val autoCrossSource = AuxiliarySourcePreference.autoCrossSourceSupplement(context)
+        val savedTranslation = if (transPref == AuxiliarySourcePreference.API_SAVED || transPref == null) {
+            SavedSongTranslationStore.read(context, id)
+        } else null
         val readingKey = "$id|${baseCandidate.source}|${pronunciationPrefs.getBoolean("enabled", true)}|" +
             "${pronunciationPrefs.getBoolean("korean_enabled", true)}|${pronunciationPrefs.getBoolean("cantonese_$id", false)}|" +
+            "${transPref.orEmpty()}|${pronPref.orEmpty()}|$autoCrossSource|${savedTranslation?.updatedAtMs ?: 0L}|$overrideKey|" +
             MessageDigest.getInstance("SHA-256").digest(cleaned.toByteArray()).joinToString("") { "%02x".format(it) }
+        val savedApiMap = if (savedTranslation != null) {
+            SavedSongTranslationStore.matchLines(savedTranslation, TtmlSubtitleTrack.lines(baseCandidate.ttml))
+        } else emptyMap()
         // enrich is called by the lyrics-fetch worker, never by the playback/UI hook.
         // Local readings must be available in the first published native document,
         // even when platform lookup or machine translation blocks/fails later.
-        val candidate = readings[readingKey] ?: runCatching {
-            val dictionary = CrossSourceAuxiliary.dictionary(context, id, baseCandidate.ttml)
-            val result = if (dictionary == baseCandidate.ttml) baseCandidate else {
-                val origins = TtmlAuxiliaryOrigins.read(baseCandidate.ttml)
-                    ?: TtmlAuxiliaryOrigins.original(baseCandidate.source, baseCandidate.ttml)
-                baseCandidate.copy(ttml = origins.copy(pronunciation = origins.pronunciation + "dictionary").attach(dictionary))
+        var dictOnlyMap: Map<Int, String> = emptyMap()
+        val withLocalReadings = readings[readingKey] ?: runCatching {
+            var workingCandidate = baseCandidate
+            if (transPref == AuxiliarySourcePreference.API_SAVED && savedApiMap.isNotEmpty()) {
+                val attached = TtmlSubtitleTrack.attach(workingCandidate.ttml, savedApiMap, overwrite = true)
+                if (attached != null) {
+                    val origins = (TtmlAuxiliaryOrigins.read(attached)
+                        ?: TtmlAuxiliaryOrigins.original(workingCandidate.source, attached))
+                        .copy(translation = setOf("api"))
+                    workingCandidate = workingCandidate.copy(ttml = origins.attach(attached))
+                }
             }
+            val beforePronMap = TtmlSubtitleTrack.subtitleValues(workingCandidate.ttml, true)
+            val beforePronCount = beforePronMap.size
+            val result = when {
+                pronPref == AuxiliarySourcePreference.AMPP ||
+                    pronPref in AuxiliarySourcePreference.PLATFORM_SOURCES -> workingCandidate
+                pronPref == AuxiliarySourcePreference.OFFLINE -> {
+                    val stripped = TRANSLITERATIONS_BLOCK_REGEX
+                        .replace(workingCandidate.ttml, "")
+                    val dictionary = CrossSourceAuxiliary.dictionary(context, id, stripped)
+                    dictOnlyMap = TtmlSubtitleTrack.subtitleValues(dictionary, true)
+                    if (dictionary == stripped) workingCandidate else {
+                        val origins = (TtmlAuxiliaryOrigins.read(dictionary)
+                            ?: TtmlAuxiliaryOrigins.read(workingCandidate.ttml)
+                            ?: TtmlAuxiliaryOrigins.original(workingCandidate.source, workingCandidate.ttml))
+                            .copy(pronunciation = setOf("dictionary"))
+                        workingCandidate.copy(ttml = origins.attach(dictionary))
+                    }
+                }
+                else -> {
+                    val dictionary = CrossSourceAuxiliary.dictionary(context, id, workingCandidate.ttml)
+                    val afterMap = TtmlSubtitleTrack.subtitleValues(dictionary, true)
+                    dictOnlyMap = afterMap.filterKeys { it !in beforePronMap.keys }
+                    if (dictionary == workingCandidate.ttml) workingCandidate else {
+                        val origins = TtmlAuxiliaryOrigins.read(dictionary)
+                            ?: TtmlAuxiliaryOrigins.read(workingCandidate.ttml)
+                            ?: TtmlAuxiliaryOrigins.original(workingCandidate.source, workingCandidate.ttml)
+                        workingCandidate.copy(ttml = origins.copy(pronunciation = origins.pronunciation + "dictionary").attach(dictionary))
+                    }
+                }
+            }
+            val afterPronCount = TtmlSubtitleTrack.subtitleValues(result.ttml, true).size
+            AuxiliaryLoadDiagnostics.recordLocalPronunciation(id, (afterPronCount - beforePronCount).coerceAtLeast(0))
             if (readings.size >= 64) readings.keys.firstOrNull()?.let(readings::remove)
             ModernXposedRuntime.log("local pronunciation id=$id source=${baseCandidate.source} " +
                 "rows=${TtmlSubtitleTrack.lines(baseCandidate.ttml).size} " +
-                "before=${TtmlSubtitleTrack.subtitleValues(baseCandidate.ttml, true).size} " +
-                "after=${TtmlSubtitleTrack.subtitleValues(result.ttml, true).size}")
+                "before=$beforePronCount after=$afterPronCount")
             readings[readingKey] = result
             result
         }.getOrElse {
+            AuxiliaryLoadDiagnostics.recordLocalPronunciation(id, 0, it.message ?: it.javaClass.simpleName)
             ModernXposedRuntime.log("local pronunciation supplementation failed; retained source lyrics", it)
             baseCandidate
         }
+        val basePronMapForSync = TtmlSubtitleTrack.subtitleValues(baseCandidate.ttml, true)
+        if (dictOnlyMap.isEmpty() && pronPref != AuxiliarySourcePreference.AMPP && pronPref !in AuxiliarySourcePreference.PLATFORM_SOURCES) {
+            val allAfter = TtmlSubtitleTrack.subtitleValues(withLocalReadings.ttml, true)
+            dictOnlyMap = if (pronPref == AuxiliarySourcePreference.OFFLINE) allAfter else allAfter.filterKeys { it !in basePronMapForSync.keys }
+        }
+        val candidate = withLocalReadings
+        val progressBaseCandidate = if (pronPref == null && dictOnlyMap.isNotEmpty()) baseCandidate else candidate
         val prefs = context.pluginPreferences("supplement_translation", Context.MODE_PRIVATE)
-        val mode = prefs.getString("mode", "off")
+        val mode = prefs.getString("mode", "off") ?: "off"
+        val explicitPlatformNeeded = transPref in AuxiliarySourcePreference.PLATFORM_SOURCES ||
+            pronPref in AuxiliarySourcePreference.PLATFORM_SOURCES
         val quality = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(context) ||
-            candidate.source in setOf("APPLE_NATIVE", com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS)
+            isHostOrNativeSource(candidate.source) ||
+            explicitPlatformNeeded
+        val transLocallyFinalized = transPref in setOf(
+            AuxiliarySourcePreference.AMPP,
+            AuxiliarySourcePreference.OFFLINE,
+            AuxiliarySourcePreference.API_SAVED,
+        )
+        val pronLocallyFinalized = pronPref in setOf(
+            AuxiliarySourcePreference.AMPP,
+            AuxiliarySourcePreference.OFFLINE,
+        )
+        val allowPlatform = explicitPlatformNeeded ||
+            (autoCrossSource && quality && !(transLocallyFinalized && pronLocallyFinalized))
+        val effectiveMachineMode = when {
+            transPref == AuxiliarySourcePreference.OFFLINE -> "offline"
+            transPref == AuxiliarySourcePreference.AMPP ||
+                (transPref == AuxiliarySourcePreference.API_SAVED && savedTranslation != null) -> "off"
+            else -> mode
+        }
+        if (transPref == AuxiliarySourcePreference.API_SAVED && savedTranslation != null) {
+            AuxiliaryLoadDiagnostics.recordMachineTranslation(
+                id = id,
+                mode = "api",
+                added = TtmlSubtitleTrack.subtitleValues(candidate.ttml).size,
+            )
+        }
         val revision = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.revision(context)
-        if (!quality && (mode !in setOf("offline", "api") || TtmlTimingPolicy.metadataOf(candidate.ttml).hasTranslation)) {
-            return present(candidate)
+        val candidateLines = if (effectiveMachineMode in setOf("api", "offline") && transPref != AuxiliarySourcePreference.OFFLINE) {
+            TtmlSubtitleTrack.lines(candidate.ttml)
+        } else emptyList()
+        val existingTrans = if (candidateLines.isNotEmpty()) TtmlSubtitleTrack.subtitleValues(candidate.ttml) else emptyMap()
+        val machineNeeded = effectiveMachineMode in setOf("api", "offline") &&
+            (transPref == AuxiliarySourcePreference.OFFLINE ||
+                candidateLines.indices.any { idx ->
+                    ChineseSubtitlePolicy.needsChineseTranslation(candidateLines[idx]) &&
+                        existingTrans[idx].isNullOrBlank() &&
+                        (transPref != null || savedApiMap[idx].isNullOrBlank())
+                })
+        if (!allowPlatform && !explicitPlatformNeeded && !machineNeeded) {
+            val earlyCandidate = if (transPref == null && savedApiMap.isNotEmpty()) {
+                val attached = TtmlSubtitleTrack.attach(candidate.ttml, savedApiMap, overwrite = false)
+                if (attached != null && attached != candidate.ttml) {
+                    val origins = (TtmlAuxiliaryOrigins.read(attached)
+                        ?: TtmlAuxiliaryOrigins.read(candidate.ttml)
+                        ?: TtmlAuxiliaryOrigins.original(candidate.source, candidate.ttml))
+                    val addedApi = origins.copy(translation = origins.translation + "api").attach(attached)
+                    AuxiliaryLoadDiagnostics.recordMachineTranslation(id, "api", added = savedApiMap.size)
+                    candidate.copy(ttml = addedApi)
+                } else candidate
+            } else candidate
+            if (!explicitPlatformNeeded && !autoCrossSource && (transPref == null || pronPref == null)) {
+                AuxiliaryLoadDiagnostics.recordPlatformLookup(id, skippedReason = "已关闭「自动用其他源补齐」")
+            }
+            val presented = present(earlyCandidate)
+            AuxiliaryLoadDiagnostics.markFinished(context, id, presented.ttml)
+            return presented
         }
         val lines = TtmlSubtitleTrack.lines(candidate.ttml)
-        if (lines.isEmpty()) return present(candidate)
+        if (lines.isEmpty()) {
+            val presented = present(candidate)
+            AuxiliaryLoadDiagnostics.markFinished(context, id, presented.ttml)
+            return presented
+        }
         val digest = MessageDigest.getInstance("SHA-256").digest(candidate.ttml.toByteArray())
             .take(8).joinToString("") { "%02x".format(it) }
         val metadata = com.tcrrry.lyrics.metadata.amprovider.xposed.MediaMetadataCache.getMetadataById(id.toString())
         val track = playbackTrack?.takeIf { (it.appleMusicId == 0L || it.appleMusicId == id) &&
-            it.title.isNotBlank() && it.artist.isNotBlank() } ?: metadata?.let {
-            DesktopLyricsTrack(it.title?.takeIf(String::isNotBlank) ?: it.originalTitle.orEmpty(),
-                it.artist?.takeIf(String::isNotBlank) ?: it.originalArtist.orEmpty(), it.originalAlbum.orEmpty(),
-                preferredSongDurationMs(it.duration, null), id)
-        }?.takeIf { it.title.isNotBlank() && it.artist.isNotBlank() }
+            it.title.isNotBlank() && it.artist.isNotBlank() }
+            ?: CurrentLyricsSourceStatus.currentTrackProvider?.invoke(id)?.takeIf {
+                (it.appleMusicId == 0L || it.appleMusicId == id) && it.title.isNotBlank() && it.artist.isNotBlank()
+            }
+            ?: metadata?.let {
+                DesktopLyricsTrack(it.title?.takeIf(String::isNotBlank) ?: it.originalTitle.orEmpty(),
+                    it.artist?.takeIf(String::isNotBlank) ?: it.originalArtist.orEmpty(), it.originalAlbum.orEmpty(),
+                    preferredSongDurationMs(it.duration, null), id)
+            }?.takeIf { it.title.isNotBlank() && it.artist.isNotBlank() }
         val identity = track?.let { JSONObject().put("title", it.title).put("artist", it.artist)
             .put("album", it.album).put("duration", it.durationMs).toString() }.orEmpty()
-        val key = "$id|${candidate.source}|$digest|$mode|$revision|" +
+        val sourceOrder = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.sourceOrder(context)
+        val key = "$id|${candidate.source}|$digest|$effectiveMachineMode|$revision|" +
             "${pronunciationPrefs.getBoolean("enabled", true)}|${pronunciationPrefs.getBoolean("korean_enabled", true)}|${pronunciationPrefs.getBoolean("cantonese_$id", false)}|" +
-            "${prefs.getString("active_api_profile", "")}|auto-v2|$identity"
+            "${transPref.orEmpty()}|${pronPref.orEmpty()}|$autoCrossSource|${sourceOrder.joinToString(">")}|" +
+            "${savedTranslation?.updatedAtMs ?: 0L}|$overrideKey|" +
+            "${prefs.getString("active_api_profile", "")}|auto-v4|$identity"
         val cached = completed[key]
         if (cached != null && now() < cached.retryAt) {
-            return present(cached.candidate, complete = !working.contains(key) && !(quality && track == null))
+            val finalDoc = present(cached.candidate, complete = !working.contains(key) && !(allowPlatform && track == null))
+            if (!working.contains(key)) {
+                if (allowPlatform && track == null) {
+                    AuxiliaryLoadDiagnostics.recordPlatformLookup(
+                        id = id,
+                        skippedReason = "缺少当前歌曲的歌名/歌手元数据，无法自动跨源搜索",
+                    )
+                }
+                AuxiliaryLoadDiagnostics.markFinished(context, id, finalDoc.ttml)
+            }
+            return finalDoc
         }
         if (working.add(key)) {
-            val progress = AuxiliaryEnrichmentProgress(candidate, mode)
+            AuxiliaryLoadDiagnostics.markWorkQueued(id)
+            val progress = AuxiliaryEnrichmentProgress(
+                base = progressBaseCandidate,
+                mode = effectiveMachineMode,
+                preferredTranslationSource = transPref,
+                preferredPronunciationSource = pronPref,
+                platformOverrides = platformOverrides,
+                savedApiTranslations = savedApiMap,
+                dictionaryPronunciations = dictOnlyMap,
+                allowAutoPlatform = autoCrossSource || explicitPlatformNeeded,
+            )
             val state = Any()
-            var platformDone = !quality
-            var machineDone = mode !in setOf("api", "offline")
+            var platformDone = !(allowPlatform || explicitPlatformNeeded)
+            var machineDone = effectiveMachineMode !in setOf("api", "offline")
             var machineFailed = false
             var lastDocument = candidate.ttml
             var lastEmission = Long.MIN_VALUE
@@ -138,7 +306,7 @@ internal class FallbackLyricsTranslation(private val context: Context,
                     val retry = when {
                         !finished -> Long.MAX_VALUE
                         machineFailed -> time + 5_000L
-                        quality && progress.missingPlatform() -> time + 30_000L
+                        (allowPlatform || explicitPlatformNeeded) && progress.missingPlatform() -> time + 30_000L
                         else -> Long.MAX_VALUE
                     }
                     if (completed.size >= 64) completed.keys.firstOrNull()?.let(completed::remove)
@@ -149,10 +317,19 @@ internal class FallbackLyricsTranslation(private val context: Context,
                     different
                 }
                 val selected = CurrentLyricsSourceStatus.selectedSource(context, id)
+                val appliedProvider = LyricsSourceMenuPolicy.provider(CurrentLyricsSourceStatus.appliedSource(context, id))
+                val candidateProvider = LyricsSourceMenuPolicy.provider(candidate.source)
+                val ownsDisplay = when {
+                    appliedProvider != null && appliedProvider != candidateProvider -> false
+                    selected != null -> selected == candidateProvider ||
+                        (candidateProvider == LyricsSourceMenuPolicy.AMPP &&
+                            (appliedProvider == null || appliedProvider == LyricsSourceMenuPolicy.AMPP))
+                    else -> true
+                }
                 // Refresh re-runs current-source arbitration; it does not force this
                 // candidate into the host. A previous source's status may still be
                 // recorded while this first result is being prepared.
-                if (changed && (selected == null || selected == LyricsSourceMenuPolicy.provider(candidate.source)))
+                if (changed && ownsDisplay)
                     CurrentLyricsSourceStatus.refreshSilently(id)
             }
             fun finish(machine: Boolean, failed: Boolean = false) {
@@ -160,60 +337,241 @@ internal class FallbackLyricsTranslation(private val context: Context,
                     if (machine) { machineDone = true; machineFailed = failed } else platformDone = true
                     platformDone && machineDone
                 }
-                try { publish(true) } finally { if (done) working.remove(key) }
+                try {
+                    publish(true)
+                } finally {
+                    if (done) {
+                        working.remove(key)
+                        val finalPresented = present(
+                            completed[key]?.candidate ?: progress.candidate(),
+                            complete = !((allowPlatform || explicitPlatformNeeded) && track == null),
+                        )
+                        AuxiliaryLoadDiagnostics.markFinished(context, id, finalPresented.ttml)
+                    }
+                }
             }
             fun machine() {
-                if (mode !in setOf("api", "offline")) return
+                if (effectiveMachineMode !in setOf("api", "offline")) return
                 runCatching { (worker ?: executor).execute {
                     var failed = false
                     try {
                         if (!active()) return@execute
                         val payload = progress.missingPayload()
-                        if (JSONArray(payload).length() > 0) {
+                        val missingCount = JSONArray(payload).length()
+                        if (missingCount > 0) {
+                            var added = 0
                             val accept: (JSONObject) -> Unit = { row ->
                                 if (!active()) throw kotlinx.coroutines.CancellationException("歌曲或翻译设置已变更")
-                                progress.machineRow(row); publish(false)
+                                if (progress.machineRow(row)) added++
+                                publish(false)
                             }
                             if (translateRows != null) translateRows.invoke(payload, accept)
                             else {
-                                if (mode == "offline") EmbeddedMlKit.initialize(context)
-                                runBlocking { SupplementTranslation(context).translate(payload, accept) }
+                                if (effectiveMachineMode == "offline") EmbeddedMlKit.initialize(context)
+                                runBlocking {
+                                    SupplementTranslation(context).translateWithMode(
+                                        payload = payload,
+                                        modeOverride = effectiveMachineMode,
+                                        emit = accept,
+                                    )
+                                }
                             }
+                            AuxiliaryLoadDiagnostics.recordMachineTranslation(
+                                id = id,
+                                mode = effectiveMachineMode,
+                                added = added,
+                                error = if (added == 0) "模型未返回可用的中文译文" else null,
+                            )
+                        } else {
+                            AuxiliaryLoadDiagnostics.recordMachineTranslation(id, effectiveMachineMode, added = 0, skippedReason = "已有译文覆盖全部需要翻译的行")
                         }
                     } catch (error: Exception) {
                         failed = true
-                        if (error !is kotlinx.coroutines.CancellationException)
+                        if (error !is kotlinx.coroutines.CancellationException) {
+                            AuxiliaryLoadDiagnostics.recordMachineTranslation(
+                                id = id,
+                                mode = effectiveMachineMode,
+                                added = 0,
+                                error = error.message?.take(120).orEmpty().ifBlank { error.javaClass.simpleName },
+                            )
                             ModernXposedRuntime.log("auxiliary translation incomplete; retained completed rows", error)
+                        }
                     } finally { finish(true, failed) }
-                } }.onFailure { finish(true, true) }
+                } }.onFailure {
+                    AuxiliaryLoadDiagnostics.recordMachineTranslation(id, effectiveMachineMode, 0, error = "翻译任务队列已满")
+                    finish(true, true)
+                }
             }
             // Local work and platform IO have independent bounded queues. A slow
             // provider, including a previous song's search, cannot hold up local readings/translation.
-            if (mode == "offline" || !quality) machine()
-            if (quality) {
+            if (effectiveMachineMode == "offline" || !(allowPlatform || explicitPlatformNeeded)) machine()
+            if (allowPlatform || explicitPlatformNeeded) {
                 runCatching { (networkWorker ?: worker ?: platformExecutor).execute {
                     try {
                         if (!active()) return@execute
                         if (track != null) {
-                            val results = platformLookup?.invoke(track) ?: platformRepository.resolveLyrics(
-                                track.title, track.artist, track.album, track.durationMs).let { listOf(it) + it.alternatives }
-                            results.forEach(progress::platformResult)
+                            val results = if (platformLookup != null) {
+                                platformLookup.invoke(track)
+                            } else {
+                                val wantedSources = buildSet {
+                                    if (transPref in AuxiliarySourcePreference.PLATFORM_SOURCES) {
+                                        add(transPref!!)
+                                    }
+                                    if (pronPref in AuxiliarySourcePreference.PLATFORM_SOURCES) {
+                                        add(pronPref!!)
+                                    }
+                                }
+                                fun findCachedCandidate(src: String): com.tcrrry.lyrics.sources.DirectLyricsRepository.Result? {
+                                    val ov = platformOverrides[src]
+                                    val byOverride = ov?.recordId?.let { recId ->
+                                        TcrrryLyricsHistory.entries(context, id).firstOrNull {
+                                            it.source == src && it.recordId == recId
+                                        }
+                                    }
+                                    return byOverride
+                                        ?: TcrrryLyricsHistory.selected(context, id, src)
+                                        ?: TcrrryLyricsHistory.best(context, id, src)
+                                }
+                                fun findPreferredCandidate(src: String): com.tcrrry.lyrics.sources.DirectLyricsRepository.Result? =
+                                    findCachedCandidate(src)
+                                        ?: platformRepository.fetchBestFromSource(
+                                            src, track.title, track.artist, track.album, track.durationMs,
+                                        )?.also { TcrrryLyricsHistory.remember(context, id, it) }
+                                if (wantedSources.isNotEmpty() && transPref != null && pronPref != null) {
+                                    wantedSources.mapNotNull(::findPreferredCandidate)
+                                } else {
+                                    val cachedByProvider = AuxiliarySourcePreference.PLATFORM_SOURCES
+                                        .associateWith(::findCachedCandidate)
+                                    val autoResults = if (cachedByProvider.values.all { it != null } ||
+                                        (!autoCrossSource && wantedSources.all { cachedByProvider[it] != null })
+                                    ) {
+                                        cachedByProvider.values.filterNotNull().toMutableList()
+                                    } else {
+                                        val fetched = platformRepository.resolveLyrics(
+                                            track.title, track.artist, track.album, track.durationMs,
+                                        ).let { listOf(it) + it.alternatives }
+                                            .filter { it.lyrics.isNotBlank() }
+                                            .toMutableList()
+                                        fetched.filter { it.score >= 50 }
+                                            .forEach { TcrrryLyricsHistory.remember(context, id, it) }
+                                        cachedByProvider.forEach { (src, cached) ->
+                                            if (cached != null && fetched.none { it.source == src }) {
+                                                fetched += cached
+                                            }
+                                        }
+                                        fetched
+                                    }
+                                    wantedSources.forEach { src ->
+                                        val preferred = findCachedCandidate(src)
+                                        if (preferred != null) {
+                                            autoResults.removeAll { it.source == src }
+                                            autoResults += preferred
+                                        } else if (autoResults.none { it.source == src && it.score >= 50 }) {
+                                            platformRepository.fetchBestFromSource(
+                                                src, track.title, track.artist, track.album, track.durationMs,
+                                            )?.let {
+                                                TcrrryLyricsHistory.remember(context, id, it)
+                                                autoResults.removeAll { r -> r.source == src }
+                                                autoResults += it
+                                            }
+                                        }
+                                    }
+                                    autoResults
+                                }
+                            }
+                            val eligible = results.filter {
+                                it.source in AuxiliarySourcePreference.PLATFORM_SOURCES &&
+                                    (it.score >= 50 ||
+                                        platformOverrides[it.source]?.recordId == it.recordId ||
+                                        platformOverrides[it.source]?.forceAlign == true)
+                            }
+                            val orderedResults = results.sortedWith(
+                                compareBy<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>(
+                                    { sourceOrder.indexOf(it.source).let { idx -> if (idx < 0) Int.MAX_VALUE else idx } },
+                                    { -it.score },
+                                ),
+                            )
+                            val beforeDoc = progress.candidate().ttml
+                            val beforeTrans = TtmlSubtitleTrack.subtitleValues(beforeDoc).size
+                            val beforePron = TtmlSubtitleTrack.subtitleValues(beforeDoc, true).size
+                            orderedResults.forEach(progress::platformResult)
+                            val afterDoc = progress.candidate().ttml
+                            val addedTrans = (TtmlSubtitleTrack.subtitleValues(afterDoc).size - beforeTrans).coerceAtLeast(0)
+                            val addedPron = (TtmlSubtitleTrack.subtitleValues(afterDoc, true).size - beforePron).coerceAtLeast(0)
+                            val best = eligible.maxByOrNull { it.score }
+                            val unalignedReason = if (best != null && addedTrans == 0 && addedPron == 0) {
+                                val hasRemoteAux = best.translatedLyrics.isNotBlank() || best.romanizedLyrics.isNotBlank() || best.romanizedWordLyrics.isNotBlank()
+                                if (!hasRemoteAux) "第三方匹配歌词本身不含译文或发音"
+                                else {
+                                    val ov = platformOverrides[best.source]
+                                    val analysis = CrossSourceAuxiliary.analyzeAlignment(
+                                        beforeDoc,
+                                        best,
+                                        manualOffsetMs = ov?.offsetMs ?: 0L,
+                                        forceAlign = ov?.forceAlign == true,
+                                    )
+                                    val deltaMs = analysis.medianDeltaMs
+                                    if (deltaMs != null && kotlin.math.abs(deltaMs) > 1200L) {
+                                        val sign = if (deltaMs > 0L) "+" else "-"
+                                        val sec = String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(deltaMs) / 1000.0)
+                                        "时间轴差 $sign${sec} 秒导致未对齐（点进 ${best.source} 详情可校正偏移或强制使用）"
+                                    } else {
+                                        "逐行文本或时间轴偏差超过 1.2 秒（点进 ${best.source} 详情可调整偏移或强制使用）"
+                                    }
+                                }
+                            } else null
+                            AuxiliaryLoadDiagnostics.recordPlatformLookup(
+                                id = id,
+                                matchedSource = best?.source,
+                                matchedScore = best?.score ?: results.maxOfOrNull { it.score } ?: 0,
+                                addedTranslation = addedTrans,
+                                addedPronunciation = addedPron,
+                                unalignedReason = unalignedReason,
+                            )
+                        } else {
+                            AuxiliaryLoadDiagnostics.recordPlatformLookup(
+                                id = id,
+                                skippedReason = "缺少当前歌曲的歌名/歌手元数据，无法自动跨源搜索",
+                            )
                         }
                     } catch (error: Exception) {
+                        AuxiliaryLoadDiagnostics.recordPlatformLookup(
+                            id = id,
+                            error = error.message?.take(120).orEmpty().ifBlank { error.javaClass.simpleName },
+                        )
                         ModernXposedRuntime.log("platform auxiliary lookup unavailable; retained local results", error)
                     } finally {
                         finish(false)
                         // Paid API translation keeps its provider-first policy.
-                        if (mode == "api") machine()
+                        if (effectiveMachineMode == "api") machine()
                     }
-                } }.onFailure { finish(false); if (mode == "api") machine() }
-            } else if (mode !in setOf("api", "offline")) finish(false)
+                } }.onFailure {
+                    AuxiliaryLoadDiagnostics.recordPlatformLookup(id, error = "跨源搜索队列繁忙")
+                    finish(false)
+                    if (effectiveMachineMode == "api") machine()
+                }
+            } else if (effectiveMachineMode !in setOf("api", "offline")) {
+                val skipMsg = if (!autoCrossSource && (transPref == null || pronPref == null)) {
+                    "已关闭「自动用其他源补齐」"
+                } else {
+                    "质量优先未开启且未选择宿主/原生来源"
+                }
+                AuxiliaryLoadDiagnostics.recordPlatformLookup(id, skippedReason = skipMsg)
+                finish(false)
+            } else {
+                val skipMsg = if (!autoCrossSource && (transPref == null || pronPref == null)) {
+                    "已关闭「自动用其他源补齐」"
+                } else {
+                    "质量优先未开启且未选择宿主/原生来源"
+                }
+                AuxiliaryLoadDiagnostics.recordPlatformLookup(id, skippedReason = skipMsg)
+            }
         }
         // An inline/fast completion may happen before the first candidate is published.
         // Re-read the cache instead of returning the snapshot taken before enqueueing.
         return present(
             completed[key]?.candidate ?: cached?.candidate ?: candidate,
-            complete = !working.contains(key) && !(quality && track == null),
+            complete = !working.contains(key) && !((allowPlatform || explicitPlatformNeeded) && track == null),
         )
     }
 }
@@ -326,7 +684,11 @@ internal object TtmlSubtitleTrack {
               else """(?is)<translations\b[^>]*>.*?</translations\s*>""").find(ttml)
 
     fun subtitleValues(ttml: String, pronunciation: Boolean = false): Map<Int, String> {
-        val block = auxiliaryBlock(ttml, pronunciation) ?: return emptyMap()
+        val block = auxiliaryBlock(ttml, pronunciation) ?: run {
+            val normalized = TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(ttml)
+            if (normalized === ttml || normalized == ttml) return emptyMap()
+            auxiliaryBlock(normalized, pronunciation) ?: return emptyMap()
+        }
         val values = auxiliaryEntries.findAll(block.value).associate { entry ->
             auxiliaryFor.find(entry.groupValues[1])?.groupValues?.get(2).orEmpty() to
                 markup.replace(entry.groupValues[2], "").trim()
@@ -337,9 +699,27 @@ internal object TtmlSubtitleTrack {
         }.toMap()
     }
 
-    fun attach(ttml: String, translated: Map<Int, String>): String? = attachTrack(ttml, translated, false)
-    fun attachPronunciation(ttml: String, values: Map<Int, String>): String? = attachTrack(ttml, values, true)
-    private fun attachTrack(ttml: String, translated: Map<Int, String>, pronunciation: Boolean): String? {
+    fun attach(
+        ttml: String,
+        translated: Map<Int, String>,
+        overwrite: Boolean = false,
+        replaceIndices: Set<Int> = emptySet(),
+    ): String? =
+        attachTrack(ttml, translated, false, overwrite, replaceIndices)
+    fun attachPronunciation(
+        ttml: String,
+        values: Map<Int, String>,
+        overwrite: Boolean = false,
+        replaceIndices: Set<Int> = emptySet(),
+    ): String? =
+        attachTrack(ttml, values, true, overwrite, replaceIndices)
+    private fun attachTrack(
+        ttml: String,
+        translated: Map<Int, String>,
+        pronunciation: Boolean,
+        overwrite: Boolean = false,
+        replaceIndices: Set<Int> = emptySet(),
+    ): String? {
         val original = lines(ttml)
         if (!pronunciation && ChineseSubtitlePolicy.isChineseSong(original)) return null
         val useful = translated.mapNotNull { (index, value) ->
@@ -353,9 +733,15 @@ internal object TtmlSubtitleTrack {
         val keys = matches.mapIndexed { index, match ->
             key.find(match.groupValues[1])?.groupValues?.get(2) ?: "TcrrryL${index + 1}"
         }
-        val existing = auxiliaryBlock(ttml, pronunciation)
+        val indexByKey = keys.withIndex().associate { (index, k) -> k to index }
+        val existingBlock = auxiliaryBlock(ttml, pronunciation)
+        if (overwrite && existingBlock != null) {
+            val stripped = ttml.removeRange(existingBlock.range)
+            return attachTrack(stripped, useful, pronunciation, overwrite = false)
+        }
+        val existing = existingBlock
         if (existing != null) {
-            // Keep every populated native entry byte-for-byte; replace blanks only.
+            // Keep every populated native entry byte-for-byte; replace blanks or explicitly replaceable fallback rows only.
             val desired = useful.mapKeys { keys[it.key] }
             val entries = auxiliaryEntries.findAll(existing.value).toList()
             val present = (entries.asSequence() + emptyAuxiliary.findAll(existing.value))
@@ -365,7 +751,9 @@ internal object TtmlSubtitleTrack {
             entries.asReversed().forEach { entry ->
                 val id = auxiliaryFor.find(entry.groupValues[1])?.groupValues?.get(2)
                 val value = desired[id]
-                if (value != null && markup.replace(entry.groupValues[2], "").isBlank()) {
+                val replaceable = markup.replace(entry.groupValues[2], "").isBlank() ||
+                    (id != null && indexByKey[id] in replaceIndices)
+                if (value != null && replaceable) {
                     val start = entry.range.first + entry.value.indexOf('>') + 1
                     val end = entry.range.first + entry.value.lastIndexOf('<')
                     block = block.substring(0, start) + escape(value) + block.substring(end)

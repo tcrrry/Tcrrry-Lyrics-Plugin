@@ -22,24 +22,68 @@ internal object LyricKtPronunciation {
             latinLetterRegex.containsMatchIn(source) &&
             !cjkScriptRegex.containsMatchIn(source)
 
+    private fun offlineReadingFor(source: String, isJapanese: Boolean): String? = runCatching {
+        when {
+            hangulRegex.containsMatchIn(source) ->
+                com.tcrrry.lyrics.engine.lyrics.LanguagePronunciationSupplement.koreanReading(source)
+            isJapanese && (kanaRegex.containsMatchIn(source) || Regex("[\\p{IsHan}]").containsMatchIn(source)) ->
+                JapanesePronunciationSupplement.reading(source)
+            kanaRegex.containsMatchIn(source) ->
+                JapanesePronunciationSupplement.reading(source)
+            else -> null
+        }
+    }.getOrNull()?.takeIf(String::isNotBlank)
+
     fun align(song: LyricSong): LyricSong {
         val japanese = isJapaneseSong(song)
         return song.copy(lines = song.lines.map { line ->
-            val main = alignVoice(if (song.timing != "Word") spatialVoice(line.main) else line.main, allowResilientFallback = japanese)
-                .let { if (japanese) annotateKanjiKanaSafe(it) else it }
-            val bg = alignVoice(if (song.timing != "Word") spatialVoice(line.background) else line.background, allowResilientFallback = japanese)
-                .let { if (japanese) annotateKanjiKanaSafe(it) else it }
+            val mainVoice = if (song.timing != "Word") {
+                spatialVoice(line.main, isJapanese = japanese, allowOfflineFallback = true)
+            } else {
+                line.main
+            }
+            val main = alignVoice(
+                mainVoice,
+                allowResilientFallback = japanese,
+                isJapanese = japanese,
+                allowOfflineFallback = true,
+            ).let { if (japanese) annotateKanjiKanaSafe(it) else it }
+            val bgVoice = if (song.timing != "Word") {
+                spatialVoice(line.background, isJapanese = japanese, allowOfflineFallback = true)
+            } else {
+                line.background
+            }
+            val bg = alignVoice(
+                bgVoice,
+                allowResilientFallback = japanese,
+                isJapanese = japanese,
+                allowOfflineFallback = true,
+            ).let { if (japanese) annotateKanjiKanaSafe(it) else it }
             line.copy(main = main, background = bg)
         })
     }
 
-    internal fun spatialVoice(voice: LyricVoice): LyricVoice {
+    internal fun spatialVoice(
+        voice: LyricVoice,
+        isJapanese: Boolean = false,
+        allowOfflineFallback: Boolean = false,
+    ): LyricVoice {
         if (voice.pronunciation.isBlank() || voice.tokens.any { it.isTimed || it.pronunciation.isNotBlank() || it.ruby.isNotEmpty() }) return voice
         val source = voice.tokens.joinToString("") { it.text + if (it.spaceAfter) " " else "" }.ifEmpty { voice.text }
         if (isReversedPrimaryVoice(source, voice.pronunciation)) {
             return spatialReversedPrimaryVoice(voice, source)
         }
-        val aligned = JapaneseRubyAlignment.align(source, voice.pronunciation) ?: return voice
+        val aligned = JapaneseRubyAlignment.align(source, voice.pronunciation)
+        if (aligned == null) {
+            if (allowOfflineFallback) {
+                val offline = offlineReadingFor(source, isJapanese)
+                if (offline != null && !offline.equals(voice.pronunciation, ignoreCase = true)) {
+                    val fallback = spatialVoice(voice.copy(pronunciation = offline), isJapanese = isJapanese, allowOfflineFallback = false)
+                    if (fallback.tokens.any { it.pronunciation.isNotBlank() }) return fallback
+                }
+            }
+            return voice
+        }
         val tokens = ArrayList<LyricToken>()
         var cursor = 0
         for (unit in aligned.units) {
@@ -248,6 +292,8 @@ internal object LyricKtPronunciation {
     internal fun alignVoice(
         voice: LyricVoice,
         allowResilientFallback: Boolean = kanaRegex.containsMatchIn(voice.tokens.joinToString("") { it.text }),
+        isJapanese: Boolean = false,
+        allowOfflineFallback: Boolean = false,
     ): LyricVoice {
         if (voice.pronunciation.isBlank() || voice.tokens.isEmpty() ||
             voice.tokens.any { it.pronunciation.isNotBlank() || it.ruby.isNotEmpty() }) return voice
@@ -298,8 +344,24 @@ internal object LyricKtPronunciation {
                 })
             }
         }
-        if (!allowResilientFallback) return voice
-        return resilientAlignVoice(voice) ?: voice
+        if (allowResilientFallback) {
+            resilientAlignVoice(voice)?.let { return it }
+        }
+        if (allowOfflineFallback) {
+            val offline = offlineReadingFor(source, isJapanese)
+            if (offline != null && !offline.equals(voice.pronunciation, ignoreCase = true)) {
+                val fallback = alignVoice(
+                    voice.copy(pronunciation = offline),
+                    allowResilientFallback = false,
+                    isJapanese = isJapanese,
+                    allowOfflineFallback = false,
+                )
+                if (fallback.pronunciation.isEmpty() && fallback.tokens.any { it.pronunciation.isNotBlank() }) {
+                    return fallback
+                }
+            }
+        }
+        return voice
     }
 
     private fun alignReversedPrimaryVoice(voice: LyricVoice, source: String): LyricVoice {
@@ -654,9 +716,11 @@ internal object LyricKtPronunciation {
         var curT = tokenCount
         var curA = atomCount
         var anchoredTokens = 0
+        var unmatchedAtoms = 0
         while (curT > 0 || curA > 0) {
             val step = prev[curT][curA] ?: return null
             if (step.matched) anchoredTokens += step.tokenCount
+            else unmatchedAtoms += (curA - step.prevA)
             steps += (step.prevT to curT) to (step.prevA to curA)
             curT = step.prevT
             curA = step.prevA
@@ -664,6 +728,7 @@ internal object LyricKtPronunciation {
 
         val minRequiredAnchors = maxOf(2, (tokenCount * 55 + 99) / 100)
         if (anchoredTokens < minRequiredAnchors) return null
+        if (unmatchedAtoms > maxOf(4, atomCount / 3)) return null
 
         val assigned = Array(voice.tokens.size) { "" }
         for ((tRange, aRange) in steps.asReversed()) {

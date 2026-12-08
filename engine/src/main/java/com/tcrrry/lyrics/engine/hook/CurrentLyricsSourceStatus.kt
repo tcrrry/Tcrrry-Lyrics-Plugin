@@ -46,12 +46,55 @@ internal object CurrentLyricsSourceStatus {
         return next
     }
 
+    data class HostSourceSnapshot(
+        val label: String,
+        val provenance: String,
+        val isWordTimed: Boolean,
+        val isUntimed: Boolean,
+        val hasOwnPronunciation: Boolean,
+        val hasOwnTranslation: Boolean,
+        val previewLine: String,
+        val explicit: Boolean,
+        val active: Boolean,
+    )
+
     @Volatile private var refreshHandler: ((Long, Boolean) -> Boolean)? = null
     @Volatile private var immediateRefreshHandler: ((Long) -> Boolean)? = null
     @Volatile private var auxiliaryReloadHandler: ((Long) -> Boolean)? = null
+    @Volatile internal var activeDocumentProvider: ((Long) -> String?)? = null
+    @Volatile internal var availableHostSourcesProvider: ((Long) -> List<HostSourceSnapshot>)? = null
+    @Volatile internal var hostDocumentsProvider: ((Long) -> List<String>)? = null
+    @Volatile internal var hostTaggedDocumentsProvider: ((Long) -> List<Pair<String, String>>)? = null
+    @Volatile internal var currentTrackProvider: ((Long) -> DesktopLyricsTrack?)? = null
+    @Volatile internal var currentSongProvider: (() -> com.tcrrry.lyrics.engine.CurrentSongDetails?)? = null
+    @Volatile internal var songChangeSubscriptionInstaller: (((com.tcrrry.lyrics.engine.CurrentSongDetails?) -> Unit) -> HostSubscription)? = null
+    private val appliedListeners = java.util.concurrent.CopyOnWriteArrayList<(Long) -> Unit>()
+    private val refreshOutcomeListeners = java.util.concurrent.CopyOnWriteArrayList<(Long, Boolean) -> Unit>()
+
+    fun subscribeSongChanges(listener: (com.tcrrry.lyrics.engine.CurrentSongDetails?) -> Unit): HostSubscription =
+        songChangeSubscriptionInstaller?.invoke(listener) ?: HostSubscription {}
+
+    fun subscribeAppliedChanges(listener: (Long) -> Unit): HostSubscription {
+        appliedListeners.add(listener)
+        return HostSubscription { appliedListeners.remove(listener) }
+    }
+
+    fun subscribeRefreshOutcomes(listener: (Long, Boolean) -> Unit): HostSubscription {
+        refreshOutcomeListeners.add(listener)
+        return HostSubscription { refreshOutcomeListeners.remove(listener) }
+    }
+
+    fun notifyRefreshOutcome(id: Long, success: Boolean) {
+        refreshOutcomeListeners.forEach { listener -> runCatching { listener(id, success) } }
+    }
+
+    private fun notifyAppliedChanged(id: Long) {
+        appliedListeners.forEach { listener -> runCatching { listener(id) } }
+    }
 
     @Volatile private var pageHandler: ((Any) -> Unit)? = null
     @Volatile private var identityPageHandler: ((Any) -> Unit)? = null
+    @Volatile private var lastNativeRecordKey: String? = null
     fun installIdentityPageHandler(handler: (Any) -> Unit): HostSubscription {
         identityPageHandler = handler
         return HostSubscription { if (identityPageHandler === handler) identityPageHandler = null }
@@ -62,13 +105,36 @@ internal object CurrentLyricsSourceStatus {
         pageHandler?.invoke(fragment)
     }
 
-    fun installRefreshHandler(handler: (Long, Boolean) -> Boolean) { refreshHandler = handler }
-    fun installImmediateRefreshHandler(handler: (Long) -> Boolean) { immediateRefreshHandler = handler }
+    fun installRefreshHandler(handler: ((Long, Boolean) -> Boolean)?) { refreshHandler = handler }
+    fun installImmediateRefreshHandler(handler: ((Long) -> Boolean)?) { immediateRefreshHandler = handler }
     fun refresh(id: Long): Boolean = refreshHandler?.invoke(id, true) ?: false
     fun refreshSilently(id: Long): Boolean = refreshHandler?.invoke(id, false) ?: false
     fun refreshImmediately(id: Long): Boolean = immediateRefreshHandler?.invoke(id) ?: refreshSilently(id)
     fun installAuxiliaryReloadHandler(handler: (Long) -> Boolean) { auxiliaryReloadHandler = handler }
-    fun reloadAuxiliaries(id: Long): Boolean = auxiliaryReloadHandler?.invoke(id) ?: false
+    fun activeDocument(id: Long): String? = if (id > 0L) activeDocumentProvider?.invoke(id) else null
+    fun reloadAuxiliaries(id: Long): Boolean = reloadAuxiliaries(id, null, null)
+    fun reloadAuxiliaries(
+        id: Long,
+        context: Context? = null,
+        onResult: ((AuxReloadResult) -> Unit)? = null,
+    ): Boolean {
+        if (id <= 0L) {
+            onResult?.invoke(AuxReloadResult(started = false, success = false, message = "请先播放歌曲后重试", snapshot = null))
+            return false
+        }
+        onResult?.let { AuxiliaryLoadDiagnostics.registerReloadWaiter(id, it) }
+        val started = auxiliaryReloadHandler?.invoke(id) ?: false
+        if (!started) {
+            val appCtx = context?.applicationContext
+                ?: if (com.tcrrry.lyrics.plugin.PluginLifetime.alive) com.tcrrry.lyrics.plugin.PluginLifetime.context.application else null
+            if (appCtx != null) {
+                AuxiliaryLoadDiagnostics.markFinished(appCtx, id, immediateFailure = "请先播放歌曲并打开歌词页后重试")
+            } else {
+                onResult?.invoke(AuxReloadResult(started = false, success = false, message = "请先播放歌曲并打开歌词页后重试", snapshot = null))
+            }
+        }
+        return started
+    }
 
     fun rememberMatchInput(context: Context, track: DesktopLyricsTrack) {
         context.pluginPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -191,36 +257,50 @@ internal object CurrentLyricsSourceStatus {
             ?.takeIf { prefs.getLong("applied_id", 0L) == id && prefs.getInt("applied_pid", 0) == Process.myPid() }
     }
 
+    fun appliedRecordId(context: Context, id: Long): String? {
+        val prefs = context.pluginPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getLong("applied_id", 0L) != id || prefs.getInt("applied_pid", 0) != Process.myPid()) {
+            return null
+        }
+        return prefs.getString("applied_record_id", null)?.takeIf(String::isNotBlank)
+    }
+
     fun candidateSource(context: Context, id: Long): String? =
         context.pluginPreferences(PREFS, Context.MODE_PRIVATE).getString("source_$id", null)
 
     fun rememberCandidate(context: Context, id: Long, source: String, ttml: String) {
         if (id <= 0L || source.isBlank()) return
-        val presentation = DesktopLyricsPresentation.fromTtml(ttml)
+        val normalized = TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(ttml)
+        val presentation = DesktopLyricsPresentation.fromTtml(ttml) ?: DesktopLyricsPresentation.fromTtml(normalized)
         val effectiveSource = if (source.startsWith("ampp:")) source else presentation?.source?.takeIf { it in LyricsSourceMenuPolicy.thirdPartySources }
             ?.let { "desktop-lyrics:$it" } ?: source
-        val metadata = TtmlTimingPolicy.metadataOf(ttml)
-        val untimed = TtmlTimingPolicy.isExplicitlyUntimed(ttml)
+        val metadata = TtmlTimingPolicy.metadataOf(normalized)
+        val untimed = TtmlTimingPolicy.isExplicitlyUntimed(normalized)
         val timingLabel = when {
             presentation?.estimatedTiming == true -> "无时间戳估算"
             metadata.timingMode == TtmlTimingMode.WORD -> "逐字"
             untimed -> "无时间轴"
             else -> "逐行"
         }
-        val origins = TtmlAuxiliaryOrigins.read(ttml)
-        val detail = if (origins != null) buildList {
+        val resolvedOrigins = TtmlAuxiliaryOrigins.read(ttml)
+            ?: TtmlAuxiliaryOrigins.read(normalized)
+            ?: if (presentation == null) TtmlAuxiliaryOrigins.original(effectiveSource, normalized) else null
+        val detail = if (resolvedOrigins != null) buildList {
             add(timingLabel)
-            origins.detail().takeIf(String::isNotBlank)?.let(::add)
-            if (presentation?.primaryPronunciation == true) add(NativeLyricsPhoneticPresentation.alignmentDetail(ttml)
+            resolvedOrigins.detail().takeIf(String::isNotBlank)?.let(::add)
+            if (presentation?.primaryPronunciation == true) add(NativeLyricsPhoneticPresentation.alignmentDetail(normalized)
                 ?: if (metadata.timingMode == TtmlTimingMode.WORD) "发音逐段高亮" else "发音逐行显示")
         }.joinToString(" · ") else presentation?.detail() ?: buildList {
             add(timingLabel)
             if (metadata.hasTranslation) add("含译文")
         }.joinToString(" · ")
+        val hasPron = presentation?.pronunciation == true ||
+            resolvedOrigins?.pronunciation?.isNotEmpty() == true ||
+            TtmlSubtitleTrack.subtitleValues(normalized, true).isNotEmpty()
         context.pluginPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("source_$id", effectiveSource)
             .putString("detail_$id", detail)
-            .putBoolean("pronunciation_$id", presentation?.pronunciation == true)
+            .putBoolean("pronunciation_$id", hasPron)
             .apply()
     }
 
@@ -236,7 +316,11 @@ internal object CurrentLyricsSourceStatus {
     }
 
     fun recordNativeApplied(context: Context, id: Long, ttml: String? = null) {
-        val detail = ttml?.let { document ->
+        val pid = Process.myPid()
+        val key = "$pid|$id|${ttml?.hashCode() ?: 0}"
+        if (key == lastNativeRecordKey && appliedSource(context, id) == "Apple Music 原生") return
+        val normalized = ttml?.let(TtmlAuxiliaryOrigins::normalizeForAuxiliaryPipeline)
+        val detail = normalized?.let { document ->
             val label = when {
                 TtmlTimingPolicy.isWord(document) -> "逐字"
                 TtmlTimingPolicy.isExplicitlyUntimed(document) -> "无时间轴"
@@ -246,15 +330,19 @@ internal object CurrentLyricsSourceStatus {
                 TtmlAuxiliaryOrigins.original("APPLE_NATIVE", document).detail()).filter(String::isNotBlank).joinToString(" · ")
         }.orEmpty()
         context.pluginPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putLong("applied_id", id).putInt("applied_pid", Process.myPid())
+            .putLong("applied_id", id).putInt("applied_pid", pid)
             .putString("applied_source", "Apple Music 原生").remove("applied_match_result").remove("applied_record_id")
-            .putString("applied_detail", detail).putBoolean("applied_pronunciation", ttml?.let {
-                DesktopLyricsPresentation.fromTtml(NativeLyricsPhoneticPresentation.render(it, false))?.pronunciation
+            .putString("applied_detail", detail).putBoolean("applied_pronunciation", normalized?.let {
+                DesktopLyricsPresentation.fromTtml(it)?.pronunciation == true ||
+                    TtmlSubtitleTrack.subtitleValues(it, true).isNotEmpty()
             } == true).apply()
+        lastNativeRecordKey = key
+        notifyAppliedChanged(id)
     }
 
     fun recordApplied(context: Context, id: Long, manual: Boolean) {
         if (id <= 0L) return
+        lastNativeRecordKey = null
         val prefs = context.pluginPreferences(PREFS, Context.MODE_PRIVATE)
         val source = if (manual) "manual" else prefs.getString("source_$id", null) ?: "automatic-cache"
         prefs.edit()
@@ -268,6 +356,7 @@ internal object CurrentLyricsSourceStatus {
             .putString("applied_detail", if (manual) "" else prefs.getString("detail_$id", ""))
             .putBoolean("applied_pronunciation", !manual && prefs.getBoolean("pronunciation_$id", false))
             .apply()
+        notifyAppliedChanged(id)
     }
 
     fun canEmphasizePronunciation(context: Context, id: Long): Boolean {
@@ -290,7 +379,7 @@ internal object CurrentLyricsSourceStatus {
         if (followsHost && LyricsSourceMenuPolicy.provider(source) != LyricsSourceMenuPolicy.AMPP)
             return "AM++ · 等待宿主歌词"
         val name = when {
-            source.startsWith("desktop-lyrics:") -> "我的歌词源 · ${source.substringAfter(':')}"
+            source.startsWith("desktop-lyrics:") -> source.substringAfter(':')
             source == "manual" -> "手动指定的歌词"
             source == "automatic-cache" -> "自动歌词缓存（来源未记录）"
             source.isBlank() -> "来源未记录"

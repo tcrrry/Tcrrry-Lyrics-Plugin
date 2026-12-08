@@ -48,6 +48,10 @@ class LyricsPlugin : AmppPlugin() {
             PluginDiagnosticLog.record(line)
         }
         requireActive("曲目信息",AppleMusicCurrentSongIdentityTarget(resolver,currentSong).install())
+        CurrentLyricsSourceStatus.currentSongProvider = { currentSong.current()?.details }
+        CurrentLyricsSourceStatus.songChangeSubscriptionInstaller = { listener ->
+            currentSong.addListener { cur -> listener(cur?.details) }
+        }
         NativeLyricsSourceMenu.install(context.hostClassLoader,{currentSong.current()?.details?.appleMusicId},::openSettings,build)
         val lyricKt = PluginLyricKtBridge(currentSong, config).takeIf { it.install() }
         if (host1629 && lyricKt == null) throw PluginUnsupportedException("Apple Music 1629 的 LyricKt 歌词桥未加载")
@@ -77,6 +81,10 @@ class LyricsPlugin : AmppPlugin() {
         PlaybackModeOptimization.start()
         MoreToolsCoordinator.start()
         ReleaseUpdates.start(runtime.application)
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            prewarmSettingsGlassContext(runtime.application)
+        }, "tcrrry-glass-prewarm").apply { isDaemon = true }.start()
     }
     override fun onStop() {
         ListenTogetherLyricsChatPane.close()
@@ -88,6 +96,8 @@ class LyricsPlugin : AmppPlugin() {
         settingsViews.toList().forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) };settingsViews.clear()
         PronunciationHeaderLayout.clearAll()
         NativeLyricsSourceMenu.cleanupPluginRows()
+        CurrentLyricsSourceStatus.currentSongProvider = null
+        CurrentLyricsSourceStatus.songChangeSubscriptionInstaller = null
     }
     private fun activity(context:Context):Activity {
         var value=context
@@ -99,8 +109,9 @@ class LyricsPlugin : AmppPlugin() {
         if(hostSurface!=null) SettingsSurfaceContext.mark(body,hostSurface)
         var renderedSong:com.tcrrry.lyrics.engine.CurrentSongDetails?=null
         var renderedColors:SettingsColors?=null
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
         fun refresh() {
-            if(activity.isFinishing || !PluginLifetime.alive) return
+            if(activity.isFinishing || activity.isDestroyed || !PluginLifetime.alive) return
             SettingsSurfaceContext.from(body) {
                 val song=currentSong.current()?.details
                 val colors=SettingsUiTheme.colors(activity)
@@ -113,6 +124,17 @@ class LyricsPlugin : AmppPlugin() {
                 renderedColors=colors
             }
         }
+        val scheduleRefresh = Runnable { refresh() }
+        val songSub = currentSong.addListener { _ -> handler.post(scheduleRefresh) }
+        val appliedSub = CurrentLyricsSourceStatus.subscribeAppliedChanges { _ -> handler.post(scheduleRefresh) }
+        body.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) { handler.post(scheduleRefresh) }
+            override fun onViewDetachedFromWindow(v: View) {
+                handler.removeCallbacks(scheduleRefresh)
+                songSub.close()
+                appliedSub.close()
+            }
+        })
         refresh();settingsViews.add(body);return body
     }
     private fun openSettings(activity:Activity) {

@@ -15,7 +15,7 @@ internal class DesktopLyricsSupplement(
     private val context: Context,
     private val translate: (String, String, (JSONObject) -> Unit) -> Unit = { mode, payload, emit ->
         if (mode == "offline") EmbeddedMlKit.initialize(context)
-        runBlocking { SupplementTranslation(context).translate(payload, emit) }
+        runBlocking { SupplementTranslation(context).translateWithMode(payload, mode, emit) }
     },
 ) {
     data class Outcome(val result: DirectLyricsRepository.Result, val status: String, val retryable: Boolean = false)

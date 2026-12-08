@@ -12,20 +12,51 @@ import java.util.Locale
 
 internal object LanguagePronunciationSupplement {
     internal data class Unit(val start: Int, val end: Int, val text: String)
+    private fun hasHangul(text: CharSequence): Boolean {
+        for (i in 0 until text.length) if (text[i] in '\uAC00'..'\uD7A3') return true
+        return false
+    }
+    private fun hasHangulOrJamo(text: CharSequence): Boolean {
+        for (i in 0 until text.length) {
+            val c = text[i]
+            if (c in '\uAC00'..'\uD7A3' || c in '\u1100'..'\u11FF') return true
+        }
+        return false
+    }
+    private fun hasKanaOrHangul(text: CharSequence): Boolean {
+        for (i in 0 until text.length) {
+            val c = text[i]
+            if (c in '\u3041'..'\u3096' || c in '\u30A1'..'\u30FA' || c in '\uAC00'..'\uD7A3') return true
+        }
+        return false
+    }
+    private fun hasHan(text: CharSequence): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
+    private fun hasHanOrKana(text: CharSequence): Boolean = hasHan(text) || text.any { it in '\u3041'..'\u3096' || it in '\u30A1'..'\u30FA' }
+    private val koreanWordPattern = Regex("[가-힣]+|[A-Za-z0-9]+(?:['’-][A-Za-z]+)*")
+    private val cantoneseAlignTokenPattern = Regex("[A-Za-z]+(?:['’-][A-Za-z]+)*[1-6]?|[0-9]+")
+
     @RequiresApi(29)
     internal class Korean(xml: String) {
         private val rules = Regex("<tRule><!\\[CDATA\\[(.*?)]]></tRule>", RegexOption.DOT_MATCHES_ALL)
             .find(xml)?.groupValues?.get(1) ?: error("缺少韩语规则")
         private val converter = Transliterator.createFromRules("AMPP-Korean", rules, Transliterator.REVERSE)
         @Synchronized fun units(text: String): List<Unit>? {
-            if (Regex("[\\p{IsHan}ぁ-ゖァ-ヺ]").containsMatchIn(text)) return null
+            if (hasHanOrKana(text)) return null
             if (text.codePoints().anyMatch { code -> Character.isLetter(code) &&
                     Character.UnicodeScript.of(code) !in setOf(Character.UnicodeScript.HANGUL, Character.UnicodeScript.LATIN) }) return null
-            val words = Regex("[가-힣]+|[A-Za-z0-9]+(?:['’-][A-Za-z]+)*").findAll(text).toList()
-            if (words.none { Regex("[가-힣]").containsMatchIn(it.value) }) return null
+            val words = koreanWordPattern.findAll(text).toList()
+            if (words.none { hasHangul(it.value) }) return null
             return words.map { word ->
-                val reading = if (Regex("[가-힣]").containsMatchIn(word.value)) converter.transliterate(Normalizer.normalize(word.value, Normalizer.Form.NFD)) else word.value
-                if (Regex("[가-힣ᄀ-ᇿ]").containsMatchIn(reading)) return null
+                val reading = if (hasHangul(word.value)) converter.transliterate(Normalizer.normalize(word.value, Normalizer.Form.NFD)) else word.value
+                if (hasHangulOrJamo(reading)) return null
                 Unit(word.range.first, word.range.last + 1, reading)
             }
         }
@@ -53,7 +84,7 @@ internal object LanguagePronunciationSupplement {
             } }
         }
         fun units(text: String): List<Unit>? {
-            if (Regex("[가-힣ぁ-ゖァ-ヺ]").containsMatchIn(text) || !Regex("[\\p{IsHan}]").containsMatchIn(text)) return null
+            if (hasKanaOrHangul(text) || !hasHan(text)) return null
             val result = mutableListOf<Unit>()
             var cursor = 0
             while (cursor < text.length) {
@@ -85,9 +116,8 @@ internal object LanguagePronunciationSupplement {
         fun providerUnits(original:String,pronunciation:String):List<Unit>? = align(original,pronunciation,false)
         private fun align(original:String, pronunciation:String, verifySound:Boolean):List<Unit>? {
             if(original.length>500 || pronunciation.length>2000) return null
-            val tokenPattern=Regex("[A-Za-z]+(?:['’-][A-Za-z]+)*[1-6]?|[0-9]+")
-            val tokens=tokenPattern.findAll(pronunciation).toList()
-            if(tokenPattern.replace(pronunciation,"").any(Char::isLetterOrDigit)) return null
+            val tokens=cantoneseAlignTokenPattern.findAll(pronunciation).toList()
+            if(cantoneseAlignTokenPattern.replace(pronunciation,"").any(Char::isLetterOrDigit)) return null
             val result=mutableListOf<Unit>();var cursor=0;var tokenIndex=0;var han=false
             while(cursor<original.length) {
                 val code=original.codePointAt(cursor);val end=cursor+Character.charCount(code)
@@ -168,8 +198,8 @@ internal object LanguagePronunciationSupplement {
         val native=DesktopLyricsTtmlConverter.pronunciationEntries(source)
         if(enabledYue) rememberProviderRows(originalLines,native)
         val missingLines=originalLines.filter { (start,text) -> !hasExisting(native,start,text) }
-        val current = engines(context, enabledKorean && missingLines.any { Regex("[가-힣]").containsMatchIn(it.second) },
-            enabledYue && missingLines.any { Regex("[\\p{IsHan}]").containsMatchIn(it.second) })
+        val current = engines(context, enabledKorean && missingLines.any { hasHangul(it.second) },
+            enabledYue && missingLines.any { hasHan(it.second) })
         return fill(source, enabledKorean, enabledYue, current.korean, current.cantonese)
     }
     private fun hasExisting(native:List<Pair<Long,String>>,start:Long,text:String):Boolean =
@@ -179,11 +209,18 @@ internal object LanguagePronunciationSupplement {
 
     internal fun alignedCantoneseUnits(original:String,reading:String):List<Unit>? {
         if(Build.VERSION.SDK_INT<29) return null
-        if(!Regex("[\\p{IsHan}]").containsMatchIn(original) || Regex("[ぁ-ゖァ-ヺ가-힣]").containsMatchIn(original)) return null
+        if(!hasHan(original) || hasKanaOrHangul(original)) return null
         if(synchronized(providerRows) { providerRows[providerKey(original,reading)]==true })
             return providerAlignment.providerUnits(original,reading)
         val engine=engines(com.tcrrry.lyrics.plugin.PluginLifetime.context.application,false,true).cantonese ?: return null
         return engine.alignedUnits(original,reading)
+    }
+
+    internal fun koreanReading(text: String): String? {
+        if (Build.VERSION.SDK_INT < 29 || !hasHangul(text)) return null
+        val app = runCatching { com.tcrrry.lyrics.plugin.PluginLifetime.context.application }.getOrNull() ?: return null
+        val engine = engines(app, koreanNeeded = true, cantoneseNeeded = false).korean ?: return null
+        return engine.units(text)?.joinToString(" ") { it.text }?.takeIf(String::isNotBlank)
     }
     @RequiresApi(29)
     internal fun fill(source: DirectLyricsRepository.Result, enabledKorean: Boolean, enabledYue: Boolean,
@@ -197,7 +234,7 @@ internal object LanguagePronunciationSupplement {
             val existing = native.minByOrNull { kotlin.math.abs(it.first - start) }
                 ?.takeIf { kotlin.math.abs(it.first - start) <= 1200L && it.second.isNotBlank() && !it.second.equals(text.trim(), true) }
             if (existing != null) return@mapNotNull null
-            val language = if (Regex("[가-힣]").containsMatchIn(text)) "ko" else if (enabledYue) "yue" else return@mapNotNull null
+            val language = if (hasHangul(text)) "ko" else if (enabledYue) "yue" else return@mapNotNull null
             val units = if (language == "ko" && enabledKorean) korean?.units(text) else if (language == "ko") null else cantonese?.units(text)
             units?.let { Triple(start, language, it) }
         }

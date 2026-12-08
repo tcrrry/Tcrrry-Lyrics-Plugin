@@ -455,4 +455,17 @@ class DesktopLyricsTtmlConverterTest {
         assertEquals("忘れられたら そんな都合良くない", com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(ttml, true)[0])
     }
 
+    @Test fun divergentYrcAndLrcTimestampsStillRecoverTranslationsAndPronunciations() {
+        val result = DirectLyricsRepository.Result(
+            source = "网易云音乐",
+            lyrics = "[00:01.000]君の声\n[00:05.000]星空の下",
+            wordLyrics = "[2800,2000](2800,1000,0)君の(3800,1000,0)声\n[6800,2000](6800,1000,0)星空の(7800,1000,0)下",
+            translatedLyrics = "[00:01.000]你的声音\n[00:05.000]星空之下",
+            romanizedLyrics = "[00:01.000]kimi no koe\n[00:05.000]hoshizora no shita",
+        )
+        val ttml = requireNotNull(DesktopLyricsTtmlConverter.convert(result))
+        assertEquals(mapOf(0 to "你的声音", 1 to "星空之下"), com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(ttml))
+        assertEquals(mapOf(0 to "kimi no koe", 1 to "hoshizora no shita"), com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(ttml, true))
+    }
+
 }

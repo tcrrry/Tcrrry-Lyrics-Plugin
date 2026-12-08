@@ -13,7 +13,7 @@ import java.util.WeakHashMap
 
 /** Auxiliary tracks belong to the native row, outside its word-gradient children. */
 internal object NativeLyricsPronunciationSubtitle {
-    private data class Managed(val word: Boolean, val pronunciation: Boolean, val primaryPronunciation: Boolean, val subtitles: NativeSubtitleLookup)
+    private data class Managed(val word: Boolean, val pronunciation: Boolean, val primaryPronunciation: Boolean, val subtitles: NativeSubtitleLookup, val ttmlHash: Int = 0)
     private val managedLock = Any()
     private val managed = WeakIdentityMap<Any, Managed>()
     private val managedByAddress = object : LinkedHashMap<Long, Managed>(32, 0.75f, true) {
@@ -180,6 +180,18 @@ internal object NativeLyricsPronunciationSubtitle {
     fun remember(pointer: Any, ttml: String) = rememberForSong(0L, pointer, ttml)
 
     fun rememberForSong(songId: Long, pointer: Any, ttml: String) {
+        val address = pointerAddress(pointer)
+        val ttmlHash = ttml.hashCode()
+        synchronized(managedLock) {
+            val cached = (managed[pointer] ?: address.takeIf { it != 0L }?.let(managedByAddress::get))
+                ?.takeIf { it.ttmlHash == ttmlHash }
+            if (cached != null) {
+                managed[pointer] = cached
+                if (address != 0L) managedByAddress[address] = cached
+                if (songId > 0L) managedBySongId[songId] = address to cached
+                return
+            }
+        }
         val presentation = DesktopLyricsPresentation.fromTtml(ttml)
         val cleanedTtml = if (presentation?.primaryPronunciation == true) ttml else TtmlSubtitleTrack.cleanRedundantPronunciation(ttml)
         val cleanedPresentation = if (cleanedTtml == ttml) presentation else DesktopLyricsPresentation.fromTtml(cleanedTtml)
@@ -189,8 +201,8 @@ internal object NativeLyricsPronunciationSubtitle {
         val platformPronunciation=TtmlAuxiliaryOrigins.read(cleanedTtml)?.pronunciation.orEmpty()
         val japaneseRoot=TtmlOriginalLanguage.read(cleanedTtml)?.startsWith("ja",true)==true ||
             cleanedPresentation?.offlinePronunciationLanguages?.contains("ja")==true
-        if(!japaneseRoot && (cleanedPresentation?.source in setOf("QQ音乐","网易云音乐") ||
-            platformPronunciation.any { it in setOf("QQ音乐","网易云音乐") })) {
+        if(!japaneseRoot && (cleanedPresentation?.source in AuxiliarySourcePreference.PLATFORM_SOURCES ||
+            platformPronunciation.any { it in AuxiliarySourcePreference.PLATFORM_SOURCES })) {
             val body=Regex("(?is)<body\\b[^>]*>(.*?)</body\\s*>").find(cleanedTtml)?.groupValues?.get(1).orEmpty()
             val lines=Regex("(?is)<p\\b[^>]*>(.*?)</p\\s*>").findAll(body)
                 .map { LyricsAuxiliaryText.plain(it.groupValues[1]) }.toList()
@@ -202,9 +214,8 @@ internal object NativeLyricsPronunciationSubtitle {
         }
         val entry = if (cleanedPresentation != null || subtitles.hasPronunciation || subtitles.hasTranslation) {
             Managed(TtmlTimingPolicy.isWord(cleanedTtml), subtitles.hasPronunciation,
-                cleanedPresentation?.primaryPronunciation == true, subtitles)
+                cleanedPresentation?.primaryPronunciation == true, subtitles, ttmlHash)
         } else null
-        val address = pointerAddress(pointer)
         synchronized(managedLock) {
             if (entry != null) {
                 managed[pointer] = entry

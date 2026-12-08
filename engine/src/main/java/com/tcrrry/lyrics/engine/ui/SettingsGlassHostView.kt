@@ -137,41 +137,92 @@ internal class SettingsGlassHostView(context: Context, bleedDp: Int = 0) : Frame
     }
 }
 
+private data class CachedGlassModule(
+    val info: android.content.pm.ApplicationInfo,
+    val resources: Resources,
+)
+
+private data class GlassThemeKey(
+    val hostPackage: String,
+    val dark: Boolean?,
+    val uiMode: Int,
+    val densityDpi: Int,
+    val fontScale: Float,
+)
+
+private data class CachedGlassResources(
+    val resources: Resources,
+    val theme: Resources.Theme,
+)
+
+private val glassModuleLock = Any()
+private val glassModuleCache = java.util.concurrent.ConcurrentHashMap<String, CachedGlassModule>()
+private val glassThemeCache = java.util.concurrent.ConcurrentHashMap<GlassThemeKey, CachedGlassResources>()
+
 internal fun settingsGlassModuleNames(hostPackage: String): List<String> =
     if (hostPackage == "com.tcrrry.ampplyrics.coexist") listOf("dev.amenhancer.module.coexist")
     else listOf("dev.amenhancer.module", "dev.amenhancer.module.debug")
 
+private fun resolveGlassModule(context: Context): CachedGlassModule {
+    val hostPackage = context.packageName
+    glassModuleCache[hostPackage]?.let { return it }
+    return synchronized(glassModuleLock) {
+        glassModuleCache[hostPackage]?.let { return@synchronized it }
+        val names = settingsGlassModuleNames(hostPackage)
+        // Prefer the loaded module archive: an installed ordinary module may be a different build.
+        val info = PluginContext::class.java.classLoader!!.getResources("AndroidManifest.xml").asSequence()
+            .firstNotNullOfOrNull { resource ->
+                runCatching {
+                    val jar = resource.openConnection() as? JarURLConnection ?: return@runCatching null
+                    val file = File(jar.jarFileURL.toURI())
+                    context.packageManager.getPackageArchiveInfo(file.path, 0)?.applicationInfo
+                        ?.takeIf { it.packageName in names }?.apply {
+                            sourceDir = file.path
+                            publicSourceDir = file.path
+                        }
+                }.getOrNull()
+            } ?: names.firstNotNullOfOrNull { name ->
+                runCatching { context.packageManager.getApplicationInfo(name, 0) }.getOrNull()
+            } ?: error("AM++ glass resources unavailable")
+        val resources = context.packageManager.getResourcesForApplication(info)
+        CachedGlassModule(info, resources).also { glassModuleCache[hostPackage] = it }
+    }
+}
+
+internal fun prewarmSettingsGlassContext(context: Context) {
+    runCatching { resolveGlassModule(context.applicationContext ?: context) }
+}
+
 internal fun settingsGlassContext(activity: Context, dark: Boolean? = null): Context {
-    val names = settingsGlassModuleNames(activity.packageName)
-    // Prefer the loaded module archive: an installed ordinary module may be a different build.
-    val info = PluginContext::class.java.classLoader!!.getResources("AndroidManifest.xml").asSequence()
-        .firstNotNullOfOrNull { resource ->
-            runCatching {
-                val jar = resource.openConnection() as? JarURLConnection ?: return@runCatching null
-                val file = File(jar.jarFileURL.toURI())
-                activity.packageManager.getPackageArchiveInfo(file.path, 0)?.applicationInfo
-                    ?.takeIf { it.packageName in names }?.apply {
-                        sourceDir = file.path
-                        publicSourceDir = file.path
-                    }
-            }.getOrNull()
-        } ?: names.firstNotNullOfOrNull { name ->
-            runCatching { activity.packageManager.getApplicationInfo(name, 0) }.getOrNull()
-        } ?: error("AM++ glass resources unavailable")
-    val resources = activity.packageManager.getResourcesForApplication(info)
-    val config = Configuration(activity.resources.configuration).apply {
-        if (dark != null) {
-            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
-                if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+    val module = resolveGlassModule(activity)
+    val hostConfig = activity.resources.configuration
+    val key = GlassThemeKey(
+        hostPackage = activity.packageName,
+        dark = dark,
+        uiMode = hostConfig.uiMode,
+        densityDpi = hostConfig.densityDpi,
+        fontScale = hostConfig.fontScale,
+    )
+    val cached = glassThemeCache[key] ?: run {
+        val config = Configuration(hostConfig).apply {
+            if (dark != null) {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                    if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+            }
+        }
+        @Suppress("DEPRECATION")
+        val isolated = Resources(module.resources.assets, activity.resources.displayMetrics, config)
+        val fallbackTheme = if (dark == true) android.R.style.Theme_Material_NoActionBar
+        else android.R.style.Theme_Material_Light_NoActionBar
+        val theme = isolated.newTheme().apply {
+            applyStyle(module.info.theme.takeIf { it != 0 } ?: fallbackTheme, true)
+        }
+        CachedGlassResources(isolated, theme).also { prev ->
+            glassThemeCache.putIfAbsent(key, prev)
         }
     }
-    @Suppress("DEPRECATION")
-    val isolated = Resources(resources.assets, activity.resources.displayMetrics, config)
-    val fallbackTheme = if (dark == true) android.R.style.Theme_Material_NoActionBar
-    else android.R.style.Theme_Material_Light_NoActionBar
-    val theme = isolated.newTheme().apply {
-        applyStyle(info.theme.takeIf { it != 0 } ?: fallbackTheme, true)
-    }
+    val isolated = cached.resources
+    val theme = cached.theme
     return object : ContextWrapper(activity) {
         override fun getResources() = isolated
         override fun getAssets() = isolated.assets

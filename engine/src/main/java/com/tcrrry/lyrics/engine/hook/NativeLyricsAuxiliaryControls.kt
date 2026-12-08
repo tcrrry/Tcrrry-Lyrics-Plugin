@@ -11,8 +11,8 @@ import java.util.WeakHashMap
 /** Availability means actual TTML text the plugin can render, not a language match alone. */
 internal object NativeLyricsAuxiliaryControls {
     private val nativeRows = WeakHashMap<LinearLayout, List<View>>()
-    private val PRONUNCIATION = "tcrrry_auxiliary_pronunciation"
-    private val TRANSLATION = "tcrrry_auxiliary_translation"
+    internal const val PRONUNCIATION = "tcrrry_auxiliary_pronunciation"
+    internal const val TRANSLATION = "tcrrry_auxiliary_translation"
     private val emptyLookup = NativeSubtitleLookup("<tt/>")
     private data class CachedLookup(val ttml: String, val lookup: NativeSubtitleLookup)
     @Volatile private var cachedPageLookup: CachedLookup? = null
@@ -38,16 +38,26 @@ internal object NativeLyricsAuxiliaryControls {
     internal fun predicateMethodNames(host1629: Boolean = isHost1629()): List<Pair<String, Boolean>> =
         if (host1629) listOf("r2" to true, "s2" to false) else listOf("t2" to true, "u2" to false)
 
+    private val pointerFieldByPageClass = java.util.concurrent.ConcurrentHashMap<Class<*>, java.lang.reflect.Field>()
+    private val modelFieldByPageClass = java.util.concurrent.ConcurrentHashMap<Class<*>, java.lang.reflect.Field>()
+    private val liveMethodCache = java.util.concurrent.ConcurrentHashMap<Pair<Class<*>, String>, java.lang.reflect.Method>()
+
     internal fun availabilityEvaluatorName(host1629: Boolean = isHost1629()): String =
         if (host1629) "G2" else "F2"
 
     internal class State(private val model: Any, val lookup: NativeSubtitleLookup, private val context: Context? = null) {
         private fun live(pronunciation: Boolean, available: Boolean): Any {
             val name = "get${if (pronunciation) "Pronunciation" else "Translation"}${if (available) "Available" else "Selected"}LiveResult"
-            return requireNotNull(model.javaClass.getMethod(name).invoke(model))
+            val getter = liveMethodCache.computeIfAbsent(model.javaClass to name) { (cls, methodName) ->
+                cls.getMethod(methodName)
+            }
+            return requireNotNull(getter.invoke(model))
         }
-        fun selected(pronunciation: Boolean): Boolean = live(pronunciation, false).let {
-            val native = it.javaClass.getMethod("getValue").invoke(it) == true
+        fun selected(pronunciation: Boolean): Boolean = live(pronunciation, false).let { value ->
+            val getVal = liveMethodCache.computeIfAbsent(value.javaClass to "getValue") { (cls, methodName) ->
+                cls.getMethod(methodName)
+            }
+            val native = getVal.invoke(value) == true
             if (pronunciation && context != null) NativeLyricsEmphasisVisibility.effective(context, native) else native
         }
         private fun write(value: Any, selected: Boolean) {
@@ -86,8 +96,10 @@ internal object NativeLyricsAuxiliaryControls {
 
     internal fun state(page: Any, pointerOverride: Any? = null, nativeMenu: Boolean = false): State? = runCatching {
         val type = page.javaClass
-        val pointer = pointerOverride ?: type.declaredFields.single { it.type.name == "com.apple.android.music.ttml.javanative.model.SongInfo\$SongInfoPtr" }
-            .apply { isAccessible = true }.get(page)
+        val pointer = pointerOverride ?: pointerFieldByPageClass.computeIfAbsent(type) {
+            type.declaredFields.single { it.type.name == "com.apple.android.music.ttml.javanative.model.SongInfo\$SongInfoPtr" }
+                .apply { isAccessible = true }
+        }.get(page)
         var lookup = pageDocument?.invoke(page)?.let(::pageLookupFor)
             ?: NativeLyricsPronunciationSubtitle.subtitleLookup(pointer)
         if (lookup == null && pointer != null) {
@@ -97,8 +109,10 @@ internal object NativeLyricsAuxiliaryControls {
             }
         }
         val resolvedLookup = lookup ?: if (nativeMenu) emptyLookup else return null
-        val model = type.declaredFields.single { it.type.name == "com.apple.android.music.player.viewmodel.PlayerLyricsViewModel" }
-            .apply { isAccessible = true }.get(page) ?: return null
+        val model = modelFieldByPageClass.computeIfAbsent(type) {
+            type.declaredFields.single { it.type.name == "com.apple.android.music.player.viewmodel.PlayerLyricsViewModel" }
+                .apply { isAccessible = true }
+        }.get(page) ?: return null
         State(model, resolvedLookup, if (PluginLifetime.alive) PluginLifetime.context.application else null)
     }.getOrNull()
 
@@ -197,9 +211,11 @@ internal object NativeLyricsAuxiliaryControls {
                 minimumWidth = (176 * resources.displayMetrics.density).toInt()
                 tag = if (pronunciation) PRONUNCIATION else TRANSLATION
                 isEnabled = available
-                alpha = if (available) 1f else .35f
-                isClickable = true
-                isFocusable = true
+                setDimmed(!available)
+                alpha = if (available) 1f else 0.34f
+                visibility = if (available) View.VISIBLE else View.GONE
+                isClickable = available
+                isFocusable = available
                 setOnClickListener {
                     if (!PluginLifetime.alive || !available || id == null || id != currentId()) return@setOnClickListener
                     val refreshEmphasis = state.select(pronunciation, !state.selected(pronunciation))

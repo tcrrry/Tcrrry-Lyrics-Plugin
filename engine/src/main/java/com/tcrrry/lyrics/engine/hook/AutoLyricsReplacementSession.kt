@@ -100,9 +100,20 @@ internal fun createAutoLyricsRuntime(
         })
         options.put(com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty().joinToString(">"))
         options.put(com.tcrrry.lyrics.engine.lyrics.LyricsPreference.hideOpeningCredits(application))
+        options.put(AuxiliarySourcePreference.translationSource(application, id).orEmpty())
+        options.put(AuxiliarySourcePreference.pronunciationSource(application, id).orEmpty())
+        options.put(AuxiliarySourcePreference.autoCrossSourceSupplement(application))
+        val qqOv = AuxiliarySourcePreference.platformOverride(application, id, AuxiliarySourcePreference.QQ)
+        val neOv = AuxiliarySourcePreference.platformOverride(application, id, AuxiliarySourcePreference.NETEASE)
+        val kgOv = AuxiliarySourcePreference.platformOverride(application, id, AuxiliarySourcePreference.KUGOU)
+        options.put("${qqOv.recordId.orEmpty()}:${qqOv.offsetMs}:${qqOv.forceAlign}")
+        options.put("${neOv.recordId.orEmpty()}:${neOv.offsetMs}:${neOv.forceAlign}")
+        options.put("${kgOv.recordId.orEmpty()}:${kgOv.offsetMs}:${kgOv.forceAlign}")
+        options.put(SavedSongTranslationStore.read(application, id)?.updatedAtMs ?: 0L)
         options.put("opening-credits-raw-text-2")
         options.put("qq-completeness-1")
         options.put("ampp-final-delivery-1")
+        options.put("aux-origin-ampp-v1")
         if (includeHanComparisonTag) options.put("han-auxiliary-comparison-3")
         if (includeEstimatedTimelineTag) options.put("estimated-desktop-timeline-1")
         return AutoLyricsCachePolicy(
@@ -199,13 +210,18 @@ internal fun createAutoLyricsRuntime(
         }
     }
     val executor = com.tcrrry.lyrics.plugin.PluginExecutors.pool(
-        2,
-        2,
-        0L,
-        TimeUnit.MILLISECONDS,
+        4,
+        6,
+        30L,
+        TimeUnit.SECONDS,
         // Song changes must not wait for the previous song's fallback network requests.
-        ArrayBlockingQueue(4),
-        { runnable -> Thread(runnable, "ampp-auto-lyrics-desktop-v14-japanese-r1").apply { isDaemon = true } },
+        ArrayBlockingQueue(8),
+        { runnable ->
+            Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                runnable.run()
+            }, "ampp-auto-lyrics-desktop-v14-japanese-r1").apply { isDaemon = true }
+        },
         // Rejection is handled by ensureRequested, which clears its pending marker.
         ThreadPoolExecutor.AbortPolicy(),
     )
@@ -405,7 +421,6 @@ class FileAutoLyricsCache(
             FileOutputStream(pending).use { output ->
                 output.write(bytes)
                 output.flush()
-                output.fd.sync()
             }
             try {
                 Files.move(
@@ -665,8 +680,7 @@ class AutoLyricsReplacementSession(
                 val restoredSource = AutoLyricsCachePolicy.readSource(cached) ?: CustomLyricsSources.AUTO_CACHE
                 val candidate = AutoLyricsCandidate(restoredSource, cached)
                 logger(
-                    "automatic lyrics cache parse begin id=$appleMusicId source=$restoredSource bytes=${cached.length} " +
-                        "translatedRows=${TtmlSubtitleTrack.subtitleValues(cached).size}",
+                    "automatic lyrics cache parse begin id=$appleMusicId source=$restoredSource bytes=${cached.length}",
                 )
                 preparedPointer = preparePointer(
                     candidate.ttml,

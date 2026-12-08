@@ -4,9 +4,9 @@
   "id": "com.tcrrry.lyrics",
   "name": "Tcrrry 歌词增强",
   "author": "Tcrrry",
-  "versionName": "1.4.6",
-  "versionCode": 165,
+  "versionName": "1.4.7",
+  "versionCode": 181,
   "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
   "minAndroidApi": 31,
-  "description": "合并 AM++ 歌词来源并支持接收宿主自定义 TTML；新增歌词排版自定义顺序（正文、发音、平假名、翻译）并优化平假名滚动流畅度；玻璃来源菜单固定宽度与超宽滚动，支持主流耳机型号图标。"
+  "description": "全面优化切歌与歌词滚动流畅度，修复假名注音与匹配卡顿；细化 AM++ 宿主来源与译音标识，支持宿主自定义 TTML；增强日文/跨语言歌手与歌名自动匹配准确度。"
 }

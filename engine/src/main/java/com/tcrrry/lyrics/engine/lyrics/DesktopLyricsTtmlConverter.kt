@@ -13,6 +13,19 @@ internal object DesktopLyricsTtmlConverter {
     private val wordLine = Regex("^\\[(\\d+),(\\d+)\\](.*)$")
     private val wordToken = Regex("\\((\\d+),(\\d+)(?:,\\d+)?\\)")
     private val lrcStamp = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?\\]")
+    private val lrcKeyRegex = Regex("[\\p{P}\\p{S}\\s]+")
+    private val tagOnlyLineRegex = Regex("^\\[[^]]+]$")
+    private fun hasJapaneseOrHan(text: CharSequence): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c in '\u3041'..'\u3096' || c in '\u30A1'..'\u30FA') return true
+            val cp = Character.codePointAt(text, i)
+            if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
 
     internal fun estimatedLines(result: DirectLyricsRepository.Result, expectedDurationMs: Long): List<TimedText> {
         if (parseLrc(result.lyrics).isNotEmpty() || parseWords(result.wordLyrics).isNotEmpty()) return emptyList()
@@ -21,7 +34,7 @@ internal object DesktopLyricsTtmlConverter {
 
     private fun estimatePlainLines(result: DirectLyricsRepository.Result, expectedDurationMs: Long): List<TimedText> {
         val plain = result.lyrics.lineSequence().map(String::trim)
-            .filter { it.isNotBlank() && !it.matches(Regex("^\\[[^]]+]$")) }
+            .filter { it.isNotBlank() && !it.matches(tagOnlyLineRegex) }
             .take(200).toList()
         val duration = expectedDurationMs.takeIf { it > 0L } ?: result.durationMs
         val interval = if (plain.isNotEmpty() && duration > 0L)
@@ -65,12 +78,32 @@ internal object DesktopLyricsTtmlConverter {
             .associate { it.value to "L${it.index + 1}" }
         val translations = parseLrc(result.translatedLyrics)
             .filter { !estimated || it.start in result.supplementalTranslationStarts }
+        fun normalizeBridgeKey(text: String): String = ChineseTextKey.of(
+            java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC)
+                .lowercase(Locale.ROOT)
+                .replace(lrcKeyRegex, ""),
+        )
+        val lrcByKey = if (words.isNotEmpty() && timed.isNotEmpty() && !estimated) {
+            timed.groupBy { normalizeBridgeKey(it.text) }.filterKeys { it.length >= 2 }
+        } else emptyMap()
+        fun bridgedLrcStart(line: Line): Long? {
+            if (lrcByKey.isEmpty()) return null
+            val key = normalizeBridgeKey(line.sourceText)
+            val candidates = lrcByKey[key].orEmpty()
+            return candidates.minByOrNull { kotlin.math.abs(it.start - line.start) }
+                ?.takeIf { kotlin.math.abs(it.start - line.start) <= 5_000L }
+                ?.start
+        }
         val chineseSong = ChineseSubtitlePolicy.isChineseSong(lines.filterIndexed { index, _ -> index !in hidden }
             .map { it.words.joinToString("") { word -> word.text } })
         val selectedTranslations = lines.mapIndexed { index, line ->
             if (index in hidden) return@mapIndexed null
             val closest = translations.minByOrNull { kotlin.math.abs(it.start - line.start) }
                 ?.takeIf { kotlin.math.abs(it.start - line.start) <= 1_200L }
+                ?: bridgedLrcStart(line)?.let { bridgeStart ->
+                    translations.minByOrNull { kotlin.math.abs(it.start - bridgeStart) }
+                        ?.takeIf { kotlin.math.abs(it.start - bridgeStart) <= 1_200L }
+                }
             val text = if (chineseSong) null else ChineseSubtitlePolicy.usable(
                 line.words.joinToString("") { it.text }, closest?.text)
             closest?.takeIf { text != null }?.copy(text = requireNotNull(text))
@@ -81,15 +114,22 @@ internal object DesktopLyricsTtmlConverter {
             .filter { !estimated || it.start in result.supplementalPronunciationStarts }
         val selectedPronunciation = lines.mapIndexed { index, line ->
             if (index in hidden) return@mapIndexed null
-            romanized.minByOrNull { kotlin.math.abs(it.start - line.start) }
+            val direct = romanized.minByOrNull { kotlin.math.abs(it.start - line.start) }
                 ?.takeIf { candidate ->
                     val distance = kotlin.math.abs(candidate.start - line.start)
                     distance <= 1_200L && distance == lines.minOf { other -> kotlin.math.abs(candidate.start - other.start) }
                 }
-                ?.let { candidate ->
-                    PronunciationSubtitlePolicy.usable(line.words.joinToString("") { word -> word.text }, candidate.text)
-                        ?.let { candidate.copy(text = it) }
-                }
+            val matched = direct ?: bridgedLrcStart(line)?.let { bridgeStart ->
+                romanized.minByOrNull { kotlin.math.abs(it.start - bridgeStart) }
+                    ?.takeIf { candidate ->
+                        val distance = kotlin.math.abs(candidate.start - bridgeStart)
+                        distance <= 1_200L && distance == timed.minOf { other -> kotlin.math.abs(candidate.start - other.start) }
+                    }
+            }
+            matched?.let { candidate ->
+                PronunciationSubtitlePolicy.usable(line.words.joinToString("") { word -> word.text }, candidate.text)
+                    ?.let { candidate.copy(text = it) }
+            }
         }
         val pronunciation = selectedPronunciation.map { it?.text }
         val hasPronunciation = pronunciation.any { !it.isNullOrBlank() }
@@ -123,7 +163,7 @@ internal object DesktopLyricsTtmlConverter {
         } else pronunciation
         val usedSupplement = selectedTranslations.filterNotNull().any { it.start in result.supplementalTranslationStarts }
         val presentation = DesktopLyricsPresentation(
-            source = result.source.takeIf { it in setOf("QQ音乐", "网易云音乐", "LRCLIB") } ?: "未知",
+            source = result.source.takeIf { it in setOf("QQ音乐", "网易云音乐", "酷狗音乐") } ?: "未知",
             wordTimed = displayedWordTimed,
             estimatedTiming = estimated,
             platformTranslation = selectedTranslations.filterNotNull().any { it.start !in result.supplementalTranslationStarts },
@@ -264,11 +304,10 @@ internal object DesktopLyricsTtmlConverter {
                 if (korean != null) {
                     korean
                 } else {
-                    if (!Regex("[ぁ-ゖァ-ヺ\\p{IsHan}]").containsMatchIn(original)) return null
+                    if (!hasJapaneseOrHan(original)) return null
                     LanguagePronunciationSupplement.alignedCantoneseUnits(original, pronunciation)?.map {
                         JapanesePronunciationSupplement.ReadingUnit(it.start, it.end, it.text)
-                    } ?: JapanesePronunciationSupplement.alignedUnits(original, pronunciation, spatialVariants = true)
-                        ?: return null
+                    } ?: return null
                 }
             }
         }
@@ -339,7 +378,7 @@ internal object DesktopLyricsTtmlConverter {
         val timed = if (words.isNotEmpty()) words.map { TimedText(it.start, it.sourceText) }
             else parseLrc(result.lyrics)
         val texts = if (timed.isNotEmpty()) timed.map { it.text } else result.lyrics.lineSequence()
-            .map(String::trim).filter { it.isNotBlank() && !it.matches(Regex("^\\[[^]]+]$")) }.toList()
+            .map(String::trim).filter { it.isNotBlank() && !it.matches(tagOnlyLineRegex) }.toList()
         val hidden = OpeningCreditsPolicy.hiddenIndices(result.source, texts, hideOpeningCredits,
             result.title, result.artist, timed.map { it.start })
         return texts.withIndex().filterNot { it.index in hidden }.take(maxLines).joinToString("\n") { (index, text) ->

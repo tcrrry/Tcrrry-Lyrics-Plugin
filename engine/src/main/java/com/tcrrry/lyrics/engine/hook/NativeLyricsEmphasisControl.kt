@@ -18,7 +18,10 @@ internal object NativeLyricsEmphasisControl {
             val primary = enabled && display.getBoolean("primary", false)
             (row.getChildAt(0) as TextView).text = if (primary) "突出：发音" else "突出：歌词"
             row.isEnabled = enabled
-            row.alpha = if (enabled) 1f else .35f
+            row.isClickable = enabled
+            row.isFocusable = enabled
+            row.alpha = if (enabled) 1f else 0.34f
+            (row as? NativeLyricsMenuRowLayout)?.setDimmed(!enabled)
             row.contentDescription = "${if (primary) "突出发音" else "突出歌词"}，点击切换"
         }
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> row.post { update() } }

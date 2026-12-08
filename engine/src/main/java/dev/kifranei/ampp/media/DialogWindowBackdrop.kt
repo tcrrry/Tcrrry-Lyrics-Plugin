@@ -31,7 +31,7 @@ class DialogWindowBackdrop(
     private val sourceHeight = source.height.also { check(it > 0) }
     // Blur does not need a full-resolution background. Two buffers keep PixelCopy
     // from writing into the bitmap currently presented by Compose.
-    private val scale = if (live) minOf(1f, 1440f / maxOf(sourceWidth, sourceHeight)) else 1f
+    private val scale = if (live) minOf(1f, 720f / maxOf(sourceWidth, sourceHeight)) else 1f
     private val bitmaps = Array(if (live) 2 else 1) {
         Bitmap.createBitmap((sourceWidth * scale).toInt().coerceAtLeast(1),
             (sourceHeight * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
@@ -90,7 +90,7 @@ class DialogWindowBackdrop(
     private fun schedule() {
         if (!live || closed || copying || !consumer.isAttachedToWindow) return
         main.removeCallbacks(frame)
-        main.postDelayed(frame, 66L)
+        main.postDelayed(frame, 100L)
     }
 
     private fun requestCopy(ready: (Boolean) -> Unit) {

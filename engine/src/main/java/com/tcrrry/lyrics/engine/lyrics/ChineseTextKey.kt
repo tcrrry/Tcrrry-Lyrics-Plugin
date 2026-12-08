@@ -9,7 +9,7 @@ internal object ChineseTextKey {
     @RequiresApi(29)
     private object Converter { val value:Transliterator=Transliterator.getInstance("Traditional-Simplified") }
     @Synchronized fun of(text:String):String {
-        if(Build.VERSION.SDK_INT<29 || Regex("[ぁ-ゖァ-ヺ가-힣]").containsMatchIn(text)) return text
+        if(Build.VERSION.SDK_INT<29 || text.any { it in '\u3041'..'\u3096' || it in '\u30A1'..'\u30FA' || it in '\uAC00'..'\uD7A3' }) return text
         return Converter.value.transliterate(text)
     }
 }

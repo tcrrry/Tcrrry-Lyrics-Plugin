@@ -502,9 +502,9 @@ internal object LyricsCacheInspector {
         }
         return when {
             rawSource == "APPLE_NATIVE" -> "Apple Music 原生"
-            rawSource == CustomLyricsSources.AM_LYRICS -> "AM++ 作者整理库"
+            rawSource == CustomLyricsSources.AM_LYRICS -> "AM++ · AM-Lyrics"
             rawSource == CustomLyricsSources.AMLL -> "AMLL 词库"
-            rawSource == CustomLyricsSources.LUNABEAT -> "LunaBeat"
+            rawSource == CustomLyricsSources.LUNABEAT -> "Lunabeat"
             rawSource?.startsWith("${CustomLyricsSources.DESKTOP_LYRICS}:") == true ->
                 rawSource.substringAfter(':')
             !rawSource.isNullOrBlank() -> rawSource

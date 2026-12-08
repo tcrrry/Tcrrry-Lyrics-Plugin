@@ -5,16 +5,32 @@ import com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter
 
 /** Keep the first credible display unless the completed search actually improves it. */
 internal object DesktopLyricsUpdatePolicy {
+    private fun sameContent(a: DirectLyricsRepository.Result?, b: DirectLyricsRepository.Result?): Boolean {
+        if (a === b) return true
+        if (a == null || b == null) return false
+        return a.source == b.source &&
+            a.recordId == b.recordId &&
+            a.lyrics == b.lyrics &&
+            a.wordLyrics == b.wordLyrics &&
+            a.translatedLyrics == b.translatedLyrics &&
+            a.romanizedLyrics == b.romanizedLyrics &&
+            a.romanizedWordLyrics == b.romanizedWordLyrics &&
+            a.supplementalTranslationKind == b.supplementalTranslationKind &&
+            a.supplementalTranslationStarts == b.supplementalTranslationStarts &&
+            a.supplementalPronunciationStarts == b.supplementalPronunciationStarts
+    }
+
     fun choose(first: DirectLyricsRepository.Result?, final: DirectLyricsRepository.Result,
                durationMs: Long, wordFirst: Boolean = false, sourceOrder: List<String> = emptyList()): DirectLyricsRepository.Result {
         if (first == null || first.lyrics.isBlank()) return final
         if (final.lyrics.isBlank()) return first
-        val before = DesktopLyricsTtmlConverter.convert(first, durationMs)
-        val after = DesktopLyricsTtmlConverter.convert(final, durationMs)
-        if (before == after) return first
+        if (sameContent(first, final)) return first
         if (first.score >= 95 && final.score < 95) return first
         if (wordFirst || sourceOrder.isNotEmpty()) return if (DirectLyricsRepository.qualityRank(final, wordFirst, sourceOrder) >
             DirectLyricsRepository.qualityRank(first, wordFirst, sourceOrder)) final else first
+        val before = DesktopLyricsTtmlConverter.convert(first, durationMs)
+        val after = DesktopLyricsTtmlConverter.convert(final, durationMs)
+        if (before == after) return first
         val confidenceUpgrade = (final.score >= 95 && first.score < 95) || final.score >= first.score + 20
         val wordUpgrade = first.wordLyrics.isBlank() && final.wordLyrics.isNotBlank()
         val translationUpgrade = before?.contains("<translations>") != true &&
@@ -29,7 +45,9 @@ internal object DesktopLyricsUpdatePolicy {
         return if (confidenceUpgrade || wordUpgrade || translationUpgrade || pronunciationUpgrade || sameRecording) final else first
     }
     fun changed(before: DirectLyricsRepository.Result?, after: DirectLyricsRepository.Result,
-                durationMs: Long): Boolean = after.lyrics.isNotBlank() &&
-        DesktopLyricsTtmlConverter.convert(before ?: DirectLyricsRepository.Result(), durationMs) !=
+                durationMs: Long): Boolean {
+        if (after.lyrics.isBlank() || sameContent(before, after)) return false
+        return DesktopLyricsTtmlConverter.convert(before ?: DirectLyricsRepository.Result(), durationMs) !=
             DesktopLyricsTtmlConverter.convert(after, durationMs)
+    }
 }

@@ -62,7 +62,9 @@ internal object NativeLyricsPreferencePolicy {
         hasCustomLyrics: Boolean,
         sourceOrder: List<String>,
     ): Boolean {
-        if (selectedSource != null || hasCustomLyrics || nativeTtml == null || !hasContent(nativeTtml)) return false
+        if (nativeTtml == null || !hasContent(nativeTtml)) return false
+        if (LyricsSourceMenuPolicy.normalize(selectedSource) == LyricsSourceMenuPolicy.AMPP) return true
+        if (selectedSource != null || hasCustomLyrics) return false
         if (candidateTtml == null) return true
         if (TtmlTimingPolicy.isExplicitlyUntimed(nativeTtml) && !TtmlTimingPolicy.isExplicitlyUntimed(candidateTtml)) {
             return false

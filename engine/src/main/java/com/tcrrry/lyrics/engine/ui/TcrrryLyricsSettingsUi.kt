@@ -56,7 +56,7 @@ internal object TcrrryLyricsSettingsUi {
         parent.addView(card(activity).apply {
             addView(title(activity, song?.title ?: "暂无播放歌曲", 19f))
             addView(label(activity, song?.artist.orEmpty(), 13f, SettingsUiTheme.colors(activity).secondary))
-            addView(sourceStatusLabel(activity, { CurrentLyricsSourceStatus.description(activity, id) }) {
+            addView(sourceStatusLabel(activity, { CurrentLyricsSourceStatus.description(activity, id) }, songId = id) {
                 showSourceSettings(activity, id, song, refreshPage)
             }, fullMargin(activity, 12))
             addView(action(activity, "查看当前匹配信息") {
@@ -86,96 +86,731 @@ internal object TcrrryLyricsSettingsUi {
 
     private fun showSourceSettings(activity: Activity, id: Long, song: CurrentSongDetails?, refreshPage: () -> Unit) {
         val body = card(activity)
+        val browseWorker = com.tcrrry.lyrics.plugin.PluginExecutors.newSingleThreadExecutor()
+        val uiHandler = com.tcrrry.lyrics.plugin.PluginHandler()
         val dialog = bubbleDialog(activity, body)
+        val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
+        var currentId = id
+        var currentSong = song
+        var discoveredBySource = emptyMap<String, List<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>>()
+        var loadingSources = false
+        var browseTriggered = false
+        var browseError: String? = null
+        var pendingSelection: Pair<String, String>? = null
+        var pendingSelectionToken = 0L
+        var activeTabSource = (if (currentId > 0L) {
+            CurrentLyricsSourceStatus.selectedSource(activity, currentId)
+                ?: LyricsSourceMenuPolicy.provider(CurrentLyricsSourceStatus.appliedSource(activity, currentId))
+        } else null) ?: policy.sourceOrder(activity).first()
+        val expandedTabs = mutableSetOf<String>()
+        val maxCollapsedCandidates = 3
+
+        val topBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val tabSlot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val sourcesContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val bottomBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(topBox)
+        body.addView(tabSlot, fullMargin(activity, 10))
+        body.addView(sourcesContainer, fullMargin(activity, 8))
+        body.addView(bottomBox)
+
+        var renderedTabOrder: List<String>? = null
+        var tabControl: SettingsSegmentedControl? = null
+        var refreshBtnRef: TextView? = null
+
+        fun shortTabLabel(source: String): String = when (source) {
+            "网易云音乐" -> "网易云"
+            "QQ音乐" -> "QQ"
+            "酷狗音乐" -> "酷狗"
+            else -> source
+        }
+
+        fun mergeCandidates(
+            source: String,
+            history: List<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>,
+            discovered: List<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>,
+        ): List<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result> {
+            val byId = LinkedHashMap<String, com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>()
+            history.asReversed().forEach { item ->
+                if (item.source == source && item.recordId.isNotBlank() && item.lyrics.isNotBlank()) {
+                    byId.putIfAbsent(item.recordId, item)
+                }
+            }
+            discovered.forEach { item ->
+                if (item.source == source && item.recordId.isNotBlank() && item.lyrics.isNotBlank()) {
+                    byId.putIfAbsent(item.recordId, item)
+                }
+            }
+            return byId.values.toList()
+        }
+
+        fun formatDuration(ms: Long): String {
+            if (ms <= 0L) return ""
+            val sec = ms / 1000L
+            return String.format(Locale.US, "%d:%02d", sec / 60L, sec % 60L)
+        }
+
+        fun badgePill(text: String, accent: Boolean, muted: Boolean = false): TextView {
+            val colors = SettingsUiTheme.colors(activity)
+            val textColor = when {
+                accent -> colors.primary
+                muted -> colors.muted
+                else -> colors.secondary
+            }
+            val bgColor = when {
+                accent -> (colors.primary and 0x00FFFFFF) or (0x22 shl 24)
+                colors.dark -> 0x1AFFFFFF
+                else -> 0x10000000
+            }
+            val strokeColor = when {
+                accent -> (colors.primary and 0x00FFFFFF) or (0x4D shl 24)
+                else -> colors.outline
+            }
+            return TextView(activity).apply {
+                this.text = text
+                textSize = 10.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(textColor)
+                setPadding(dp(activity, 7), dp(activity, 2), dp(activity, 7), dp(activity, 2))
+                background = shape(activity, bgColor, 7, strokeColor)
+            }
+        }
+
+        fun compactTagButton(caption: String, accent: Boolean, enabled: Boolean, onClick: () -> Unit): TextView {
+            val colors = SettingsUiTheme.colors(activity)
+            val fill = when {
+                accent -> colors.filledAccent
+                colors.dark -> 0x22FFFFFF
+                else -> colors.raised
+            }
+            val stroke = if (accent) colors.filledAccent else colors.outline
+            val textColor = if (accent) colors.onPrimary else colors.text
+            return TextView(activity).apply {
+                text = caption
+                textSize = 12f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER
+                setTextColor(textColor)
+                setPadding(dp(activity, 10), dp(activity, 5), dp(activity, 10), dp(activity, 5))
+                minimumHeight = dp(activity, 32)
+                background = android.graphics.drawable.RippleDrawable(
+                    ColorStateList.valueOf(if (accent) 0x33FFFFFF else (colors.primary and 0x00FFFFFF) or (0x24 shl 24)),
+                    shape(activity, fill, 10, stroke),
+                    shape(activity, android.graphics.Color.WHITE, 10, android.graphics.Color.WHITE),
+                )
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = accent, filled = accent)
+                isClickable = true
+                isFocusable = true
+                isEnabled = enabled
+                alpha = if (enabled) 1f else .45f
+                setOnClickListener { if (isEnabled) onClick() }
+            }
+        }
+
         lateinit var redraw: () -> Unit
         val changed = { refreshPage(); redraw() }
+
+        fun beginPendingSwitch(source: String, recordId: String) {
+            pendingSelection = source to recordId
+            val token = ++pendingSelectionToken
+            uiHandler.postDelayed({
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@postDelayed
+                if (pendingSelectionToken == token && pendingSelection == (source to recordId)) {
+                    pendingSelection = null
+                    redraw()
+                }
+            }, 8_000L)
+        }
+
+        fun selectThirdPartyCandidate(result: com.tcrrry.lyrics.sources.DirectLyricsRepository.Result): Boolean {
+            if (currentId <= 0L) return false
+            val hostSnapshots = CurrentLyricsSourceStatus.availableHostSourcesProvider?.invoke(currentId).orEmpty()
+            if (hostSnapshots.any { it.explicit }) {
+                toast(activity, "AM++ 宿主已手动锁定自定义歌词，请先在 AM++ 中取消手动指定")
+                return false
+            }
+            TcrrryLyricsHistory.remember(activity, currentId, result)
+            TcrrryLyricsHistory.select(activity, currentId, result)
+            val started = CurrentLyricsSourceStatus.refreshImmediately(currentId)
+            if (started) {
+                beginPendingSwitch(result.source, result.recordId)
+            } else {
+                pendingSelection = null
+            }
+            toast(
+                activity,
+                if (started) "正在切换：${result.source}"
+                else "请重新打开歌词页后生效",
+            )
+            changed()
+            return true
+        }
+
+        fun showCandidatePreviewDialog(
+            result: com.tcrrry.lyrics.sources.DirectLyricsRepository.Result,
+        ) {
+            val colors = SettingsUiTheme.colors(activity)
+            val preview = com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.preview(
+                result,
+                policy.hideOpeningCredits(activity),
+            )
+            val detail = card(activity).apply {
+                addView(title(activity, result.title.ifBlank { currentSong?.title.orEmpty() }, 19f))
+                val meta = listOfNotNull(
+                    result.source,
+                    result.artist.takeIf(String::isNotBlank),
+                    result.album.takeIf(String::isNotBlank),
+                    formatDuration(result.durationMs).takeIf(String::isNotBlank),
+                    if (com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.hasWordTiming(result)) "逐字" else "逐行",
+                    if (result.romanizedLyrics.isNotBlank() || result.romanizedWordLyrics.isNotBlank()) "自带发音" else "无发音",
+                    if (result.translatedLyrics.isNotBlank()) "自带译文" else "无译文",
+                ).joinToString(" · ")
+                addView(label(activity, meta, 12f, colors.secondary), fullMargin(activity, 4))
+                addView(label(activity, preview.ifBlank { "（暂无可预览正文）" }, 13f, colors.text).apply {
+                    setTextIsSelectable(true)
+                }, fullMargin(activity, 12))
+            }
+            val detailDialog = bubbleDialog(activity, detail)
+            detail.addView(action(activity, "选用此版本", emphasized = true) {
+                if (selectThirdPartyCandidate(result)) {
+                    detailDialog.dismiss()
+                }
+            }, fullMargin(activity, 12))
+            detail.addView(action(activity, "关闭") { detailDialog.dismiss() }, fullMargin(activity, 8))
+            detailDialog.show()
+        }
+
+        fun renderSourcesContainer(controlsActive: Boolean, selected: String?) {
+            val colors = SettingsUiTheme.colors(activity)
+            sourcesContainer.removeAllViews()
+            if (currentId <= 0L) {
+                sourcesContainer.addView(
+                    label(activity, "暂无正在播放的歌曲", 13f, colors.secondary),
+                    fullMargin(activity, 4),
+                )
+                return
+            }
+            val historyEntries = TcrrryLyricsHistory.entries(activity, currentId)
+            val hostSnapshots = CurrentLyricsSourceStatus.availableHostSourcesProvider?.invoke(currentId).orEmpty()
+            val appliedSource = CurrentLyricsSourceStatus.appliedSource(activity, currentId)
+            val appliedProvider = LyricsSourceMenuPolicy.provider(appliedSource)
+            val sourcePrefs = activity.pluginPreferences("ampp-current-lyrics-source", Context.MODE_PRIVATE)
+            val appliedRecord = CurrentLyricsSourceStatus.appliedRecordId(activity, currentId)
+                ?: appliedProvider?.let { sourcePrefs.getString("record_${currentId}_$it", null) }
+            val hideCredits = policy.hideOpeningCredits(activity)
+
+            val sourceName = activeTabSource
+            val isAmpp = sourceName == LyricsSourceMenuPolicy.AMPP
+            val thirdPartyItems = if (isAmpp) emptyList()
+            else mergeCandidates(sourceName, historyEntries, discoveredBySource[sourceName].orEmpty())
+            val itemCount = if (isAmpp) hostSnapshots.size else thirdPartyItems.size
+
+            val statusRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    label(
+                        activity,
+                        when {
+                            itemCount > 0 -> "$sourceName · $itemCount 条"
+                            loadingSources && !isAmpp -> "$sourceName · 检索中…"
+                            else -> "$sourceName · 暂无"
+                        },
+                        12f,
+                        colors.secondary,
+                    ),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+            }
+            sourcesContainer.addView(statusRow, fullMargin(activity, 2))
+
+            fun appendExpandToggle(totalCount: Int, isExpanded: Boolean) {
+                if (totalCount <= maxCollapsedCandidates) return
+                val caption = if (isExpanded) {
+                    "收起 ⌃"
+                } else {
+                    "展开更多（还有 ${totalCount - maxCollapsedCandidates} 条） ⌄"
+                }
+                val toggleBtn = action(activity, caption) {
+                    if (isExpanded) expandedTabs.remove(sourceName) else expandedTabs.add(sourceName)
+                    renderSourcesContainer(controlsActive, selected)
+                }.apply {
+                    minimumHeight = dp(activity, 38)
+                }
+                sourcesContainer.addView(toggleBtn, fullMargin(activity, 6))
+            }
+
+            if (isAmpp) {
+                if (hostSnapshots.isEmpty()) {
+                    sourcesContainer.addView(
+                        label(activity, "当前歌曲暂未收到 Apple Music / AM++ 歌词文档", 12.5f, colors.muted),
+                        fullMargin(activity, 6),
+                    )
+                } else {
+                    val isExpanded = sourceName in expandedTabs
+                    val visibleSnapshots = if (isExpanded || hostSnapshots.size <= maxCollapsedCandidates) {
+                        hostSnapshots
+                    } else {
+                        hostSnapshots.take(maxCollapsedCandidates)
+                    }
+                    val activeHostIndex = visibleSnapshots.indexOfFirst { it.active }.takeIf { it >= 0 }
+                        ?: if (selected == LyricsSourceMenuPolicy.AMPP && visibleSnapshots.isNotEmpty() && hostSnapshots.none { it.active }) 0 else -1
+                    visibleSnapshots.forEachIndexed { snapIdx, snap ->
+                        val isActive = snapIdx == activeHostIndex
+                        val isPending = !isActive && selected == LyricsSourceMenuPolicy.AMPP && hostSnapshots.none { it.active }
+                        val highlighted = isActive || isPending
+                        val fill = when {
+                            highlighted && colors.dark -> 0x36E8345C
+                            highlighted -> colors.selected
+                            colors.dark -> 0x1EFFFFFF
+                            else -> colors.raised
+                        }
+                        val stroke = if (highlighted) colors.primary else colors.outline
+                        val rowCard = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
+                            background = shape(activity, fill, 13, stroke)
+                            SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = highlighted)
+                            isClickable = true
+                            isFocusable = true
+                            isEnabled = controlsActive || !policy.lyricsReplacementEnabled(activity)
+                            val topLine = LinearLayout(activity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                addView(
+                                    title(activity, snap.label, 14f).apply {
+                                        setTextColor(if (highlighted) colors.primary else colors.text)
+                                        maxLines = 1
+                                        ellipsize = android.text.TextUtils.TruncateAt.END
+                                    },
+                                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                                )
+                                if (isActive) {
+                                    addView(badgePill("当前使用", accent = true))
+                                } else if (isPending && snapIdx == 0) {
+                                    addView(badgePill("切换中…", accent = true))
+                                }
+                            }
+                            addView(topLine)
+                            val badges = LinearLayout(activity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                val timingText = when {
+                                    snap.isUntimed -> "无时间轴"
+                                    snap.isWordTimed -> "逐字"
+                                    else -> "逐行"
+                                }
+                                addView(badgePill(timingText, accent = snap.isWordTimed))
+                                addView(
+                                    badgePill(
+                                        if (snap.hasOwnPronunciation) "自带发音" else "无发音",
+                                        accent = snap.hasOwnPronunciation,
+                                        muted = !snap.hasOwnPronunciation,
+                                    ),
+                                    LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 6) },
+                                )
+                                addView(
+                                    badgePill(
+                                        if (snap.hasOwnTranslation) "自带译文" else "无译文",
+                                        accent = snap.hasOwnTranslation,
+                                        muted = !snap.hasOwnTranslation,
+                                    ),
+                                    LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 6) },
+                                )
+                            }
+                            addView(badges, fullMargin(activity, 6))
+                            if (snap.previewLine.isNotBlank()) {
+                                addView(
+                                    label(activity, snap.previewLine, 11.5f, colors.muted).apply {
+                                        maxLines = 1
+                                        ellipsize = android.text.TextUtils.TruncateAt.END
+                                    },
+                                    fullMargin(activity, 5),
+                                )
+                            }
+                            setOnClickListener {
+                                if (!controlsActive) {
+                                    toast(activity, "已关闭插件歌词源修改，当前默认跟随宿主歌词")
+                                    return@setOnClickListener
+                                }
+                                CurrentLyricsSourceStatus.selectSource(activity, currentId, LyricsSourceMenuPolicy.AMPP)
+                                val started = CurrentLyricsSourceStatus.refreshImmediately(currentId)
+                                if (started) {
+                                    beginPendingSwitch(LyricsSourceMenuPolicy.AMPP, "")
+                                } else {
+                                    pendingSelection = null
+                                }
+                                toast(activity, if (started) "正在切换为 AM++ 歌词" else "请重新打开歌词页后生效")
+                                changed()
+                            }
+                        }
+                        sourcesContainer.addView(rowCard, fullMargin(activity, 6))
+                    }
+                    appendExpandToggle(hostSnapshots.size, isExpanded)
+                }
+            } else {
+                if (thirdPartyItems.isEmpty() && !loadingSources) {
+                    sourcesContainer.addView(
+                        label(
+                            activity,
+                            browseError ?: "暂未搜到 $sourceName 可用歌词",
+                            12.5f,
+                            colors.muted,
+                        ),
+                        fullMargin(activity, 6),
+                    )
+                }
+                val isExpanded = sourceName in expandedTabs
+                val visibleItems = if (isExpanded || thirdPartyItems.size <= maxCollapsedCandidates) {
+                    thirdPartyItems
+                } else {
+                    thirdPartyItems.take(maxCollapsedCandidates)
+                }
+                val appliedActiveId = if (appliedProvider == sourceName) {
+                    appliedRecord?.takeIf(String::isNotBlank)
+                } else if (appliedProvider == null && pendingSelection == null && selected == sourceName &&
+                    CurrentLyricsSourceStatus.candidateSource(activity, currentId) == "desktop-lyrics:$sourceName"
+                ) {
+                    sourcePrefs.getString("record_${currentId}_$sourceName", null)?.takeIf(String::isNotBlank)
+                } else null
+                visibleItems.forEach { result ->
+                    val isActive = appliedActiveId != null && result.recordId == appliedActiveId
+                    val isPending = !isActive && pendingSelection == (result.source to result.recordId)
+                    val highlighted = isActive || isPending
+                    val fill = when {
+                        highlighted && colors.dark -> 0x36E8345C
+                        highlighted -> colors.selected
+                        colors.dark -> 0x1EFFFFFF
+                        else -> colors.raised
+                    }
+                    val stroke = if (highlighted) colors.primary else colors.outline
+                    val hasWord = com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.hasWordTiming(result)
+                    val hasPron = result.romanizedLyrics.isNotBlank() || result.romanizedWordLyrics.isNotBlank()
+                    val hasTrans = result.translatedLyrics.isNotBlank()
+                    val snippet = com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.preview(result, hideCredits)
+                        .lineSequence().map(String::trim).firstOrNull { it.isNotBlank() }.orEmpty()
+
+                    val rowCard = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
+                        background = shape(activity, fill, 13, stroke)
+                        SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = highlighted)
+                        isClickable = true
+                        isFocusable = true
+                        isEnabled = controlsActive
+                        alpha = if (controlsActive) 1f else .45f
+                        val topLine = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            addView(
+                                title(activity, result.title.ifBlank { currentSong?.title.orEmpty() }, 14f).apply {
+                                    setTextColor(if (highlighted) colors.primary else colors.text)
+                                    maxLines = 1
+                                    ellipsize = android.text.TextUtils.TruncateAt.END
+                                },
+                                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                            )
+                            formatDuration(result.durationMs).takeIf(String::isNotBlank)?.let { dur ->
+                                addView(
+                                    label(activity, dur, 11.5f, colors.secondary).apply {
+                                        setPadding(dp(activity, 6), 0, dp(activity, if (highlighted) 6 else 0), 0)
+                                    },
+                                )
+                            }
+                            if (isActive) {
+                                addView(badgePill("当前使用", accent = true))
+                            } else if (isPending) {
+                                addView(badgePill("切换中…", accent = true))
+                            }
+                        }
+                        addView(topLine)
+                        val subMeta = listOfNotNull(
+                            result.artist.takeIf(String::isNotBlank),
+                            result.album.takeIf(String::isNotBlank),
+                        ).joinToString(" · ")
+                        if (subMeta.isNotBlank()) {
+                            addView(
+                                label(activity, subMeta, 12f, colors.secondary).apply {
+                                    maxLines = 1
+                                    ellipsize = android.text.TextUtils.TruncateAt.END
+                                },
+                                fullMargin(activity, 2),
+                            )
+                        }
+                        val badges = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            addView(badgePill(if (hasWord) "逐字" else "逐行", accent = hasWord))
+                            addView(
+                                badgePill(
+                                    if (hasPron) "自带发音" else "无发音",
+                                    accent = hasPron,
+                                    muted = !hasPron,
+                                ),
+                                LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 6) },
+                            )
+                            addView(
+                                badgePill(
+                                    if (hasTrans) "自带译文" else "无译文",
+                                    accent = hasTrans,
+                                    muted = !hasTrans,
+                                ),
+                                LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 6) },
+                            )
+                        }
+                        addView(badges, fullMargin(activity, 6))
+                        if (snippet.isNotBlank()) {
+                            addView(
+                                label(activity, snippet, 11.5f, colors.muted).apply {
+                                    maxLines = 1
+                                    ellipsize = android.text.TextUtils.TruncateAt.END
+                                },
+                                fullMargin(activity, 5),
+                            )
+                        }
+                        setOnClickListener {
+                            if (!isEnabled) return@setOnClickListener
+                            selectThirdPartyCandidate(result)
+                        }
+                        setOnLongClickListener {
+                            showCandidatePreviewDialog(result)
+                            true
+                        }
+                    }
+                    sourcesContainer.addView(rowCard, fullMargin(activity, 6))
+                }
+                appendExpandToggle(thirdPartyItems.size, isExpanded)
+            }
+        }
+
+        fun loadCandidates(forceRefresh: Boolean) {
+            val reqId = currentId
+            if (reqId <= 0L) return
+            val track = CurrentLyricsSourceStatus.currentTrackProvider?.invoke(reqId)
+            val queryTitle = track?.title?.takeIf(String::isNotBlank) ?: currentSong?.title.orEmpty()
+            val queryArtist = track?.artist?.takeIf(String::isNotBlank) ?: currentSong?.artist.orEmpty()
+            if (queryTitle.isBlank()) return
+            loadingSources = true
+            browseError = null
+            val controlsActive = policy.lyricsReplacementEnabled(activity) && reqId > 0L
+            refreshBtnRef?.let { btn ->
+                btn.text = "刷新中"
+                btn.isEnabled = false
+                btn.alpha = .45f
+            }
+            renderSourcesContainer(controlsActive, CurrentLyricsSourceStatus.selectedSource(activity, reqId))
+            browseWorker.execute {
+                val repo = com.tcrrry.lyrics.sources.DirectLyricsRepository()
+                val outcome = runCatching {
+                    repo.browseAllSources(
+                        track = queryTitle,
+                        artist = queryArtist,
+                        album = track?.album.orEmpty(),
+                        expectedDurationMs = track?.durationMs ?: 0L,
+                        limitPerSource = 5,
+                        forceRefresh = forceRefresh,
+                        onSourceReady = { source, list ->
+                            uiHandler.post {
+                                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed || currentId != reqId) return@post
+                                discoveredBySource = discoveredBySource + (source to list)
+                                if (source == activeTabSource) {
+                                    renderSourcesContainer(
+                                        policy.lyricsReplacementEnabled(activity) && currentId > 0L,
+                                        CurrentLyricsSourceStatus.selectedSource(activity, currentId),
+                                    )
+                                }
+                            }
+                        },
+                    )
+                }
+                uiHandler.post {
+                    if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed || currentId != reqId) return@post
+                    loadingSources = false
+                    outcome.onSuccess { all ->
+                        discoveredBySource = all
+                    }.onFailure { err ->
+                        browseError = err.message?.take(80) ?: "检索失败"
+                    }
+                    val nowActive = policy.lyricsReplacementEnabled(activity) && currentId > 0L
+                    refreshBtnRef?.let { btn ->
+                        btn.text = "刷新"
+                        btn.isEnabled = nowActive
+                        btn.alpha = if (nowActive) 1f else .45f
+                    }
+                    renderSourcesContainer(nowActive, CurrentLyricsSourceStatus.selectedSource(activity, currentId))
+                }
+            }
+        }
+
+        fun ensureTabBar(order: List<String>) {
+            if (activeTabSource !in order) activeTabSource = order.first()
+            val selectedIdx = order.indexOf(activeTabSource).coerceAtLeast(0)
+            if (renderedTabOrder != order || tabControl == null) {
+                renderedTabOrder = order
+                tabSlot.removeAllViews()
+                tabControl = SettingsSegmentedControl(
+                    activity,
+                    "歌词源切换",
+                    order.map(::shortTabLabel),
+                    selectedIdx,
+                ) { idx ->
+                    activeTabSource = order[idx]
+                    val nowActive = policy.lyricsReplacementEnabled(activity) && currentId > 0L
+                    renderSourcesContainer(nowActive, CurrentLyricsSourceStatus.selectedSource(activity, currentId))
+                }.apply { inlineGlass = true }
+                tabSlot.addView(tabControl, fullMargin(activity, 0))
+            } else {
+                tabControl?.select(selectedIdx)
+            }
+            tabSlot.visibility = if (currentId > 0L) View.VISIBLE else View.GONE
+        }
+
         redraw = {
             val colors = SettingsUiTheme.colors(activity)
-            val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
             val replacementEnabled = policy.lyricsReplacementEnabled(activity)
-            val controlsActive = replacementEnabled && id > 0L
-            val selected = if (id > 0L) CurrentLyricsSourceStatus.selectedSource(activity, id) else null
-            val provider = if (id > 0L) LyricsSourceMenuPolicy.provider(CurrentLyricsSourceStatus.appliedSource(activity, id)) ?: selected else null
-            body.removeAllViews()
-            body.addView(title(activity, "当前歌曲歌词源", 20f))
-            body.addView(label(activity, if (id > 0L) "${song?.title.orEmpty()} · ${song?.artist.orEmpty()}" else "暂无播放歌曲", 13f,
-                colors.secondary), fullMargin(activity, 5))
-            body.addView(sourceStatusLabel(activity, { CurrentLyricsSourceStatus.description(activity, id) }, expanded = true), fullMargin(activity, 14))
-            body.addView(menuRow(activity, "选择歌词源", when {
-                !replacementEnabled -> "已关闭插件歌词源修改"
-                id <= 0L -> "暂无正在播放的歌曲"
-                else -> selected ?: "自动匹配"
-            }) {
-                showSourcePicker(activity, id, selected, changed)
-            }.apply {
+            val controlsActive = replacementEnabled && currentId > 0L
+            val selected = if (currentId > 0L) CurrentLyricsSourceStatus.selectedSource(activity, currentId) else null
+            val appliedSrc = if (currentId > 0L) CurrentLyricsSourceStatus.appliedSource(activity, currentId) else null
+            val candSrc = if (currentId > 0L) CurrentLyricsSourceStatus.candidateSource(activity, currentId) else null
+            val appliedProvider = if (currentId > 0L) LyricsSourceMenuPolicy.provider(appliedSrc) else null
+            val candProvider = if (currentId > 0L) LyricsSourceMenuPolicy.provider(candSrc) else null
+            val provider = appliedProvider ?: selected
+            val appliedRec = if (currentId > 0L) CurrentLyricsSourceStatus.appliedRecordId(activity, currentId) else null
+            val sourcePrefs = activity.pluginPreferences("ampp-current-lyrics-source", Context.MODE_PRIVATE)
+            pendingSelection?.let { (pSrc, pRec) ->
+                val preparedRec = (appliedProvider ?: candProvider)?.let { sourcePrefs.getString("record_${currentId}_$it", null) }
+                val appliedMatched = appliedProvider == pSrc && (pRec.isBlank() || appliedRec == null || appliedRec == pRec)
+                val candMatched = appliedProvider == null && candProvider == pSrc && (pRec.isBlank() || preparedRec == pRec)
+                if (appliedMatched || candMatched) {
+                    pendingSelection = null
+                }
+            }
+            val order = policy.sourceOrder(activity)
+
+            topBox.removeAllViews()
+            topBox.addView(
+                title(
+                    activity,
+                    if (currentId > 0L) "${currentSong?.title.orEmpty()} · ${currentSong?.artist.orEmpty()}" else "暂无播放歌曲",
+                    15.5f,
+                ).apply {
+                    setTextColor(colors.text)
+                },
+                fullMargin(activity, 2),
+            )
+            topBox.addView(
+                sourceStatusLabel(activity, { CurrentLyricsSourceStatus.description(activity, currentId) }, songId = currentId),
+                fullMargin(activity, 10),
+            )
+
+            if (!replacementEnabled) {
+                topBox.addView(
+                    label(activity, "已关闭插件歌词源修改（当前跟随 AM++ 宿主选择的歌词）", 12.5f, colors.secondary),
+                    fullMargin(activity, 12),
+                )
+            }
+            val isAutoSource = selected == null
+            val autoSelectButton = TextView(activity).apply {
+                text = "自动选择"
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER
+                minimumHeight = dp(activity, 38)
+                setPadding(dp(activity, 8), dp(activity, 5), dp(activity, 8), dp(activity, 5))
+                val autoFill = when {
+                    isAutoSource && colors.dark -> 0x36E8345C
+                    isAutoSource -> colors.selected
+                    colors.dark -> 0x22FFFFFF
+                    else -> colors.raised
+                }
+                val autoStroke = if (isAutoSource) colors.primary else colors.outline
+                setTextColor(if (isAutoSource) colors.primary else colors.text)
+                isSelected = isAutoSource
+                background = android.graphics.drawable.RippleDrawable(
+                    ColorStateList.valueOf((colors.primary and 0x00FFFFFF) or (0x24 shl 24)),
+                    shape(activity, autoFill, 10, autoStroke),
+                    shape(activity, android.graphics.Color.WHITE, 10, android.graphics.Color.WHITE),
+                )
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = isAutoSource)
+                isClickable = true
+                isFocusable = true
                 isEnabled = controlsActive
                 alpha = if (controlsActive) 1f else .45f
-            }, fullMargin(activity, 16))
-            body.addView(menuRow(activity, "自动匹配来源顺序",
-                policy.sourceOrder(activity).joinToString(" › ")) {
-                showSourceOrderEditor(activity, id, changed)
-            }.apply {
-                isEnabled = replacementEnabled
-                alpha = if (replacementEnabled) 1f else .45f
-            }, fullMargin(activity, 10))
-            val nextSource = action(activity, "下一个来源") {
-                val next = CurrentLyricsSourceStatus.beginSourceCycle(activity, id)
-                if (next != null) {
-                    val started = CurrentLyricsSourceStatus.refresh(id)
-                    if (!started) CurrentLyricsSourceStatus.cancelSourceCycle(id)
-                    toast(activity, if (started) "正在尝试$next" else "请重新打开歌词页后生效")
+                setOnClickListener {
+                    if (!isEnabled) return@setOnClickListener
+                    if (CurrentLyricsSourceStatus.selectedSource(activity, currentId) == null) {
+                        toast(activity, "当前已是自动选择模式")
+                        return@setOnClickListener
+                    }
+                    CurrentLyricsSourceStatus.resetMatching(activity, currentId)
+                    pendingSelection = null
+                    CurrentLyricsSourceStatus.refreshImmediately(currentId)
+                    toast(activity, "已切回自动选择歌词源")
+                    changed()
                 }
-                changed()
-            }.apply { isEnabled = controlsActive; alpha = if (isEnabled) 1f else .45f }
-            val nextVersion = action(activity, "同源下一版") {
-                if (CurrentLyricsSourceStatus.excludeCurrentRecord(activity, id)) {
-                    toast(activity, if (CurrentLyricsSourceStatus.refresh(id)) "正在寻找下一个匹配版本" else "请重新打开歌词页后生效")
-                } else toast(activity, "请先装入选中的第三方歌词，再换匹配版本")
-                changed()
-            }.apply { isEnabled = controlsActive; alpha = if (isEnabled) 1f else .45f }
-            body.addView(pairedActions(activity, nextSource, nextVersion), fullMargin(activity, 10))
-            val best = action(activity, "当前源最佳") {
-                CurrentLyricsSourceStatus.retryCurrentSource(activity, id)
-                toast(activity, if (CurrentLyricsSourceStatus.refresh(id)) "正在选用当前来源最佳记录" else "请重新打开歌词页后生效")
-                changed()
-            }.apply { isEnabled = controlsActive && (selected != null || provider != null); alpha = if (isEnabled) 1f else .45f }
-            val automatic = action(activity, "自动选择源") {
-                CurrentLyricsSourceStatus.resetMatching(activity, id)
-                CurrentLyricsSourceStatus.refresh(id)
-                changed()
-            }.apply { isEnabled = controlsActive; alpha = if (isEnabled) 1f else .45f }
-            body.addView(pairedActions(activity, best, automatic), fullMargin(activity, 10))
-            body.addView(menuRow(activity, "匹配记录与预览", "查看历史结果，或手动选用歌词") {
-                showHistory(activity, id, song, changed)
-            }.apply { isEnabled = controlsActive; alpha = if (isEnabled) 1f else .45f }, fullMargin(activity, 12))
-            val offsetValue = label(activity, formatOffset(provider?.let { CurrentLyricsSourceStatus.offsetMs(activity, id, it) } ?: 0),
+            }
+            val sourceOrderButton = compactTagButton("来源顺序", accent = false, enabled = replacementEnabled) {
+                showSourceOrderEditor(activity, currentId, changed)
+            }.apply {
+                textSize = 13f
+                minimumHeight = dp(activity, 38)
+            }
+            val refreshButton = compactTagButton(if (loadingSources) "刷新中" else "刷新", accent = false, enabled = controlsActive && !loadingSources) {
+                loadCandidates(forceRefresh = true)
+            }.apply {
+                textSize = 13f
+                minimumHeight = dp(activity, 38)
+            }
+            refreshBtnRef = refreshButton
+            val headerActionsRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                isBaselineAligned = false
+                addView(autoSelectButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(activity, 6)
+                })
+                addView(sourceOrderButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(activity, 6)
+                })
+                addView(refreshButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            topBox.addView(headerActionsRow, fullMargin(activity, 12))
+
+            ensureTabBar(order)
+            renderSourcesContainer(controlsActive, selected)
+
+            bottomBox.removeAllViews()
+            val offsetValue = label(activity, formatOffset(provider?.let { CurrentLyricsSourceStatus.offsetMs(activity, currentId, it) } ?: 0),
                 14f, colors.text)
-            body.addView(LinearLayout(activity).apply {
+            bottomBox.addView(LinearLayout(activity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(title(activity, "歌词偏移", 16f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 addView(offsetValue)
-            }, fullMargin(activity, 20))
-            val slider = offsetSlider(activity, id, provider, offsetValue).apply {
+            }, fullMargin(activity, 14))
+            val slider = offsetSlider(activity, currentId, provider, offsetValue).apply {
                 if (!controlsActive) {
                     isEnabled = false
                     alpha = .45f
                 }
             }
-            body.addView(slider, fullMargin(activity, 10))
-            body.addView(action(activity, "重置偏移") {
+            bottomBox.addView(slider, fullMargin(activity, 10))
+            bottomBox.addView(action(activity, "重置偏移") {
                 if (provider != null) {
-                    CurrentLyricsSourceStatus.setOffsetMs(activity, id, provider, 0)
+                    CurrentLyricsSourceStatus.setOffsetMs(activity, currentId, provider, 0)
                     slider.progress = 50
-                    CurrentLyricsSourceStatus.refreshSilently(id)
+                    CurrentLyricsSourceStatus.refreshSilently(currentId)
                 }
             }.apply { isEnabled = slider.isEnabled; alpha = if (isEnabled) 1f else .45f }, fullMargin(activity, 8))
-            body.addView(checkLyricsSourcesAction(activity), fullMargin(activity, 14))
-            body.addView(reloadAuxiliariesAction(activity, id, changed).apply {
-                if (!controlsActive) {
-                    isEnabled = false
-                    alpha = .45f
-                }
-            }, fullMargin(activity, 10))
+
+            bottomBox.addView(menuRow(activity, "翻译与发音",
+                com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.menuSummary(activity, currentId)) {
+                showAuxiliarySourceAdjustDialog(activity, currentId, currentSong, changed)
+            }.apply {
+                isEnabled = currentId > 0L
+                alpha = if (currentId > 0L) 1f else .45f
+            }, fullMargin(activity, 14))
+
+            bottomBox.addView(
+                checkLyricsSourcesAction(activity),
+                fullMargin(activity, 14),
+            )
             val masterFill = when {
                 replacementEnabled && colors.dark -> 0x34E8345C
                 replacementEnabled -> 0xD6FCE8EC.toInt()
@@ -188,28 +823,80 @@ internal object TcrrryLyricsSettingsUi {
                 colors.dark -> 0x38FFFFFF
                 else -> 0x22000000
             }
-            body.addView(LinearLayout(activity).apply {
+            bottomBox.addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(activity, 12), dp(activity, 12), dp(activity, 12), dp(activity, 12))
                 background = shape(activity, masterFill, 16, masterStroke)
                 SettingsGlassMaterial.mark(this, SettingsGlassKind.Card, accent = replacementEnabled)
                 addView(binaryChoice(activity, "插件歌词源修改", replacementEnabled) { enabled ->
                     policy.updateLyricsReplacementEnabled(activity, enabled)
-                    if (id > 0L) CurrentLyricsSourceStatus.refresh(id)
+                    if (currentId > 0L) CurrentLyricsSourceStatus.refresh(currentId)
                     toast(activity, if (enabled) "已开启插件歌词源修改" else "已关闭插件歌词源修改，将跟随 AM++ 宿主选择的歌词")
                     changed()
                 })
                 addView(label(
                     activity,
-                    if (replacementEnabled) "开启后可自动匹配与切换第三方歌词源；关闭后将跟随 AM++ 宿主选择的歌词，其余增强功能不受影响"
-                    else "当前已关闭，插件不再自动匹配或替换歌词，跟随 AM++ 宿主选择的歌词，其余增强功能正常使用",
+                    if (replacementEnabled) "开启时自动匹配与切换第三方歌词源"
+                    else "已关闭，跟随 AM++ 宿主歌词",
                     12f,
                     if (replacementEnabled) colors.text else colors.secondary,
                 ), fullMargin(activity, 8))
             }, fullMargin(activity, 18))
         }
+        val songSub = CurrentLyricsSourceStatus.subscribeSongChanges { nextSong ->
+            uiHandler.post {
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
+                val nextId = nextSong?.appleMusicId ?: 0L
+                if (nextId != currentId || nextSong?.title != currentSong?.title) {
+                    currentId = nextId
+                    currentSong = nextSong
+                    discoveredBySource = emptyMap()
+                    expandedTabs.clear()
+                    browseError = null
+                    loadingSources = false
+                    pendingSelection = null
+                    activeTabSource = (if (currentId > 0L) {
+                        CurrentLyricsSourceStatus.selectedSource(activity, currentId)
+                            ?: LyricsSourceMenuPolicy.provider(CurrentLyricsSourceStatus.appliedSource(activity, currentId))
+                    } else null) ?: policy.sourceOrder(activity).first()
+                    redraw()
+                    if (currentId > 0L && policy.lyricsReplacementEnabled(activity)) {
+                        loadCandidates(forceRefresh = false)
+                    }
+                    refreshPage()
+                }
+            }
+        }
+        val appliedSub = CurrentLyricsSourceStatus.subscribeAppliedChanges { appliedId ->
+            uiHandler.post {
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
+                if (appliedId == currentId) redraw()
+            }
+        }
+        val outcomeSub = CurrentLyricsSourceStatus.subscribeRefreshOutcomes { outId, success ->
+            uiHandler.post {
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
+                if (outId == currentId) {
+                    pendingSelection = null
+                    redraw()
+                    if (!success) {
+                        toast(activity, "切换未生效，请重试或换其他版本")
+                    }
+                }
+            }
+        }
+        dialog.setOnDismissListener {
+            songSub.close()
+            appliedSub.close()
+            outcomeSub.close()
+            browseWorker.shutdownNow()
+        }
         redraw()
         dialog.show()
+        if (!browseTriggered && currentId > 0L && policy.lyricsReplacementEnabled(activity)) {
+            browseTriggered = true
+            loadCandidates(forceRefresh = false)
+        }
     }
 
     private fun showLyricsPreferences(activity: Activity, id: Long, refreshPage: () -> Unit) {
@@ -385,8 +1072,6 @@ internal object TcrrryLyricsSettingsUi {
                 prefs.edit().putBoolean("cantonese_$id", enabled).apply()
                 CurrentLyricsSourceStatus.refreshSilently(id); refreshPage()
             }, fullMargin(activity, 10))
-            body.addView(checkLyricsSourcesAction(activity), fullMargin(activity, 14))
-            body.addView(reloadAuxiliariesAction(activity, id, refreshPage), fullMargin(activity, 10))
         }
         redraw()
         dialog.show()
@@ -3243,28 +3928,349 @@ internal object TcrrryLyricsSettingsUi {
         }
     }
 
-    /** Keep the complete source visible through marquee, with a fixed navigation cue. */
-    internal fun sourceStatusLabel(activity: Activity, description: () -> String, expanded: Boolean = false,
-        open: (() -> Unit)? = null): View = LinearLayout(activity).apply {
+    internal data class HomeSourceCardSummary(
+        val sourceName: String,
+        val isWordTimed: Boolean,
+        val translations: List<String>,
+        val pronunciations: List<String>,
+    )
+
+    internal fun resolveHomeSourceCardSummary(
+        context: Context,
+        songId: Long,
+        desc: String,
+    ): HomeSourceCardSummary {
+        if (songId <= 0L) {
+            return HomeSourceCardSummary("暂无播放歌曲", false, emptyList(), emptyList())
+        }
+        val applied = CurrentLyricsSourceStatus.appliedSource(context, songId)
+        val primaryPlatform = applied?.takeIf { it.startsWith("desktop-lyrics:") }
+            ?.substringAfter(':')
+            ?.takeIf { it in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES }
+        val sourceName = when {
+            applied?.startsWith("desktop-lyrics:") == true -> applied.substringAfter(':')
+            applied != null -> LyricsSourceMenuPolicy.caption(applied)
+            else -> desc.ifBlank { "尚未装入" }
+        }
+        val rawDoc = CurrentLyricsSourceStatus.activeDocument(songId)
+        val normDoc = rawDoc?.let(com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins::normalizeForAuxiliaryPipeline)
+        val isWordTimed = desc.contains("逐字") ||
+            (normDoc != null && com.tcrrry.lyrics.engine.hook.TtmlTimingPolicy.isWord(normDoc))
+        val presentation = rawDoc?.let(com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation::fromTtml)
+        val rawOrigins = rawDoc?.let(com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins::read)
+            ?: normDoc?.let(com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins::read)
+        val order = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.sourceOrder(context)
+
+        val appliedCaption = applied?.takeIf {
+            LyricsSourceMenuPolicy.provider(it) == LyricsSourceMenuPolicy.AMPP
+        }?.let(LyricsSourceMenuPolicy::caption) ?: LyricsSourceMenuPolicy.AMPP
+        fun amppLabelForTag(tag: String): String =
+            com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins.amppOriginCaption(tag, applied) ?: appliedCaption
+        fun addDescAmppLabels(target: MutableSet<String>, suffix: String) {
+            if ("原生$suffix" in desc) target += "AM++ · 原生"
+            if ("AM-Lyrics $suffix" in desc || "AM-Lyrics$suffix" in desc) target += "AM++ · AM-Lyrics"
+            if ("AMLL TTML 库 $suffix" in desc || "AMLL TTML 库$suffix" in desc) target += "AM++ · AMLL TTML 库"
+            if ("Lunabeat $suffix" in desc || "Lunabeat$suffix" in desc) target += "AM++ · Lunabeat"
+            if ("歌词库$suffix" in desc || "AM++ $suffix" in desc) {
+                if (target.none { it.startsWith("AM++") }) {
+                    target += appliedCaption
+                }
+            }
+        }
+
+        val transItems = linkedSetOf<String>()
+        val hasDocTrans = normDoc != null &&
+            com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(normDoc, pronunciation = false)
+                .values.any { it.isNotBlank() }
+        if (hasDocTrans) {
+            val transTags = rawOrigins?.translation.orEmpty()
+            if (transTags.isNotEmpty()) {
+                transTags.forEach { tag ->
+                    when {
+                        tag in setOf("native", "author", "custom", LyricsSourceMenuPolicy.AMPP) || tag.startsWith("ampp:") ->
+                            transItems += amppLabelForTag(tag)
+                        tag in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES ->
+                            transItems += tag
+                        tag == "source" ->
+                            transItems += (presentation?.source?.takeIf {
+                                it in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES
+                            } ?: primaryPlatform ?: appliedCaption)
+                        tag == "api" -> transItems += "API"
+                        tag == "offline" -> transItems += "机翻"
+                    }
+                }
+            } else if (presentation != null) {
+                val ownOwner = presentation.source.takeIf {
+                    it in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES
+                } ?: primaryPlatform ?: appliedCaption
+                if (presentation.platformTranslation) transItems += ownOwner
+                if (presentation.apiTranslation) transItems += "API"
+                if (presentation.offlineTranslation) transItems += "机翻"
+            } else {
+                transItems += (primaryPlatform ?: appliedCaption)
+            }
+        }
+        for (plat in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES) {
+            if ("$plat 译文" in desc) transItems += plat
+        }
+        addDescAmppLabels(transItems, "译文")
+        if ("自带译文" in desc || "来源自带译文" in desc) {
+            transItems += (primaryPlatform ?: appliedCaption)
+        }
+        if ("API 译文" in desc || "api译" in desc) transItems += "API"
+        if ("机翻译文" in desc || "离线机翻" in desc) transItems += "机翻"
+
+        val orderedTrans = transItems.sortedBy { item ->
+            val orderKey = if (item.startsWith("AM++")) LyricsSourceMenuPolicy.AMPP else item
+            when (orderKey) {
+                in order -> order.indexOf(orderKey)
+                "API" -> 100
+                "机翻" -> 200
+                else -> 50
+            }
+        }
+
+        val pronItems = linkedSetOf<String>()
+        val hasDocPron = normDoc != null &&
+            com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(normDoc, pronunciation = true)
+                .values.any { it.isNotBlank() }
+        if (hasDocPron) {
+            val pronTags = rawOrigins?.pronunciation.orEmpty()
+            if (pronTags.isNotEmpty()) {
+                pronTags.forEach { tag ->
+                    when {
+                        tag in setOf("native", "author", "custom", LyricsSourceMenuPolicy.AMPP) || tag.startsWith("ampp:") ->
+                            pronItems += amppLabelForTag(tag)
+                        tag in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES ->
+                            pronItems += tag
+                        tag == "source" ->
+                            pronItems += (presentation?.source?.takeIf {
+                                it in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES
+                            } ?: primaryPlatform ?: appliedCaption)
+                        tag == "dictionary" -> pronItems += "离线注音"
+                    }
+                }
+            } else if (presentation != null) {
+                val ownOwner = presentation.source.takeIf {
+                    it in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES
+                } ?: primaryPlatform ?: appliedCaption
+                if (presentation.nativePronunciation) pronItems += ownOwner
+                if (presentation.offlinePronunciation) pronItems += "离线注音"
+                if (!presentation.nativePronunciation && !presentation.offlinePronunciation && presentation.pronunciation) {
+                    pronItems += ownOwner
+                }
+            } else {
+                pronItems += (primaryPlatform ?: appliedCaption)
+            }
+        }
+        for (plat in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES) {
+            if ("$plat 发音" in desc) pronItems += plat
+        }
+        addDescAmppLabels(pronItems, "发音")
+        if ("自带发音" in desc || "来源自带发音" in desc) {
+            pronItems += (primaryPlatform ?: appliedCaption)
+        }
+        if ("离线注音" in desc || "机翻发音" in desc) pronItems += "离线注音"
+
+        val orderedPron = pronItems.sortedBy { item ->
+            val orderKey = if (item.startsWith("AM++")) LyricsSourceMenuPolicy.AMPP else item
+            when (orderKey) {
+                in order -> order.indexOf(orderKey)
+                "离线注音" -> 200
+                else -> 50
+            }
+        }
+
+        return HomeSourceCardSummary(
+            sourceName = sourceName,
+            isWordTimed = isWordTimed,
+            translations = orderedTrans,
+            pronunciations = orderedPron,
+        )
+    }
+
+    /** Keep the complete source visible through framed tags ([源]/[译]/[音]), or wrap when expanded. */
+    internal fun sourceStatusLabel(
+        activity: Activity,
+        description: () -> String,
+        expanded: Boolean = false,
+        songId: Long = 0L,
+        open: (() -> Unit)? = null,
+    ): View = LinearLayout(activity).apply {
+            val colors = SettingsUiTheme.colors(activity)
+            val initialDesc = description()
+            if (expanded) {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(activity, 48)
+                setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                background = android.graphics.drawable.RippleDrawable(
+                    ColorStateList.valueOf(colors.outline),
+                    shape(activity, colors.selected, 12, colors.primary),
+                    shape(activity, android.graphics.Color.WHITE, 12, android.graphics.Color.WHITE),
+                )
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = true)
+                val fullText = label(activity, initialDesc, 14f, colors.primary).apply {
+                    setSingleLine(false)
+                    ellipsize = null
+                    setLineSpacing(dp(activity, 3).toFloat(), 1f)
+                }
+                addView(fullText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                val arrow = label(activity, "›", 24f, colors.primary).apply { gravity = Gravity.CENTER }
+                if (open != null) addView(arrow, LinearLayout.LayoutParams(dp(activity, 28), dp(activity, 32)))
+                contentDescription = initialDesc
+                isClickable = open != null
+                isLongClickable = false
+                isFocusable = open != null
+                isSoundEffectsEnabled = false
+                isHapticFeedbackEnabled = false
+                if (open != null) setOnClickListener { SettingsDialogMotion.from(it, open) }
+                val container = this
+                val update = object : Runnable {
+                    override fun run() {
+                        if (!container.isAttachedToWindow) return
+                        val next = description()
+                        if (fullText.text.toString() != next) {
+                            fullText.text = next
+                            container.contentDescription = next
+                        }
+                        container.postDelayed(this, 500L)
+                    }
+                }
+                addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) {
+                        container.post(update)
+                    }
+                    override fun onViewDetachedFromWindow(v: View) {
+                        container.removeCallbacks(update)
+                    }
+                })
+                return@apply
+            }
+
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(activity, 48)
-            setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 10), dp(activity, 8))
-            val colors = SettingsUiTheme.colors(activity)
-            background = android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(colors.outline),
-                shape(activity, colors.selected, 12, colors.primary),
-                shape(activity, android.graphics.Color.WHITE, 12, android.graphics.Color.WHITE))
-            SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = true)
-            val ticker = if (expanded) null else SmoothSourceTicker(activity, colors.primary).apply { display(description()) }
-            val fullText = if (!expanded) null else label(activity, description(), 14f, colors.primary).apply {
-                setSingleLine(false)
-                ellipsize = null
-                setLineSpacing(dp(activity, 3).toFloat(), 1f)
+            minimumHeight = dp(activity, if (open != null) 88 else 78)
+            setPadding(dp(activity, 14), dp(activity, 12), dp(activity, if (open != null) 10 else 14), dp(activity, 12))
+            val entryFill = if (colors.dark) 0x2EE8345C else colors.selected
+            background = android.graphics.drawable.RippleDrawable(
+                ColorStateList.valueOf(colors.outline),
+                shape(activity, entryFill, 16, colors.primary),
+                shape(activity, android.graphics.Color.WHITE, 16, android.graphics.Color.WHITE),
+            )
+            SettingsGlassMaterial.mark(
+                this,
+                if (open != null) SettingsGlassKind.Button else SettingsGlassKind.Card,
+                accent = true,
+            )
+
+            fun framedTag(caption: String, accent: Boolean): TextView {
+                val tc = if (accent) colors.primary else colors.secondary
+                val bg = if (accent) {
+                    (colors.primary and 0x00FFFFFF) or (0x22 shl 24)
+                } else if (colors.dark) 0x22FFFFFF else 0x10000000
+                val st = if (accent) {
+                    (colors.primary and 0x00FFFFFF) or (0x7A shl 24)
+                } else if (colors.dark) 0x48FFFFFF else 0x33000000
+                return TextView(activity).apply {
+                    this.text = caption
+                    textSize = 11f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    gravity = Gravity.CENTER
+                    minWidth = dp(activity, 24)
+                    setTextColor(tc)
+                    setPadding(dp(activity, 6), dp(activity, 2), dp(activity, 6), dp(activity, 2))
+                    background = shape(activity, bg, 6, st)
+                }
             }
-            addView(ticker ?: fullText!!, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            val rowsBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            fun renderStructuredRows(summary: HomeSourceCardSummary) {
+                rowsBox.removeAllViews()
+                val row1 = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(framedTag("源", accent = false))
+                    addView(
+                        TextView(activity).apply {
+                            text = summary.sourceName
+                            textSize = 14.5f
+                            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                            setTextColor(colors.text)
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        },
+                        LinearLayout.LayoutParams(
+                            if (summary.isWordTimed) ViewGroup.LayoutParams.WRAP_CONTENT else 0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            if (summary.isWordTimed) 0f else 1f,
+                        ).apply {
+                            marginStart = dp(activity, 8)
+                        },
+                    )
+                    if (summary.isWordTimed) {
+                        addView(
+                            framedTag("逐字", accent = true),
+                            LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(activity, 6) },
+                        )
+                    }
+                }
+                rowsBox.addView(row1)
+
+                val transText = summary.translations.joinToString(" · ").ifEmpty { "无" }
+                val row2 = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(framedTag("译", accent = false))
+                    addView(
+                        TextView(activity).apply {
+                            text = transText
+                            textSize = 12.5f
+                            setTextColor(if (summary.translations.isNotEmpty()) colors.text else colors.muted)
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        },
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = dp(activity, 8)
+                        },
+                    )
+                }
+                rowsBox.addView(row2, fullMargin(activity, 7))
+
+                val pronText = summary.pronunciations.joinToString(" · ").ifEmpty { "无" }
+                val row3 = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(framedTag("音", accent = false))
+                    addView(
+                        TextView(activity).apply {
+                            text = pronText
+                            textSize = 12.5f
+                            setTextColor(if (summary.pronunciations.isNotEmpty()) colors.text else colors.muted)
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        },
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = dp(activity, 8)
+                        },
+                    )
+                }
+                rowsBox.addView(row3, fullMargin(activity, 6))
+            }
+
+            var lastDesc = initialDesc
+            var lastDocHash = CurrentLyricsSourceStatus.activeDocument(songId)?.hashCode() ?: 0
+            var lastOrderKey = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.sourceOrder(activity).joinToString(">")
+            var lastSummary = resolveHomeSourceCardSummary(activity, songId, initialDesc)
+            renderStructuredRows(lastSummary)
+            addView(rowsBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             val arrow = label(activity, "›", 24f, colors.primary).apply { gravity = Gravity.CENTER }
-            if (open != null) addView(arrow, LinearLayout.LayoutParams(dp(activity, 28), dp(activity, 32)))
-            contentDescription = description()
+            if (open != null) {
+                addView(arrow, LinearLayout.LayoutParams(dp(activity, 26), dp(activity, 32)).apply {
+                    marginStart = dp(activity, 4)
+                })
+            }
+            contentDescription = initialDesc
             isClickable = open != null
             isLongClickable = false
             isFocusable = open != null
@@ -3275,10 +4281,19 @@ internal object TcrrryLyricsSettingsUi {
             val update = object : Runnable {
                 override fun run() {
                     if (!label.isAttachedToWindow) return
-                    val next = description()
-                    if ((ticker?.label ?: fullText!!).text.toString() != next) {
-                        if (ticker != null) ticker.display(next) else fullText!!.text = next
-                        label.contentDescription = next
+                    val nextDesc = description()
+                    val nextDocHash = CurrentLyricsSourceStatus.activeDocument(songId)?.hashCode() ?: 0
+                    val nextOrderKey = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.sourceOrder(activity).joinToString(">")
+                    if (nextDesc != lastDesc || nextDocHash != lastDocHash || nextOrderKey != lastOrderKey) {
+                        lastDesc = nextDesc
+                        lastDocHash = nextDocHash
+                        lastOrderKey = nextOrderKey
+                        val nextSummary = resolveHomeSourceCardSummary(activity, songId, nextDesc)
+                        if (nextSummary != lastSummary) {
+                            lastSummary = nextSummary
+                            renderStructuredRows(nextSummary)
+                        }
+                        label.contentDescription = nextDesc
                     }
                     label.postDelayed(this, 500L)
                 }
@@ -4483,33 +5498,1694 @@ internal object TcrrryLyricsSettingsUi {
         }
     }
 
-    private fun reloadAuxiliariesAction(activity: Activity, id: Long, refreshPage: () -> Unit): TextView =
-        action(activity, "重新装载译文和发音") {
-            val started = CurrentLyricsSourceStatus.reloadAuxiliaries(id)
-            toast(activity, if (started) "正在重新装载当前歌曲的译文和发音" else "请先播放歌曲后重试")
-            refreshPage()
-        }.apply {
-            isEnabled = id > 0L
-            alpha = if (isEnabled) 1f else .45f
+    private data class AuxChoiceOption(
+        val value: String,
+        val title: String,
+        val badgeText: String,
+        val badgeColor: Int,
+        val badgeBg: Int,
+        val detail: String,
+        val keepPickerOpenAndRun: ((redrawPicker: () -> Unit) -> Unit)? = null,
+    )
+
+    private fun statusPill(
+        activity: Activity,
+        text: String,
+        color: Int,
+        bg: Int,
+    ): TextView = TextView(activity).apply {
+        this.text = text
+        textSize = 11.5f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(color)
+        setPadding(dp(activity, 8), dp(activity, 3), dp(activity, 8), dp(activity, 3))
+        background = shape(activity, bg, 10, color and 0x00FFFFFF or (0x44 shl 24))
+    }
+
+    private fun showAuxiliaryChoicePicker(
+        activity: Activity,
+        heading: String,
+        isPronunciation: Boolean,
+        songTitle: String,
+        selectedProvider: () -> String?,
+        effectiveProvider: () -> String?,
+        optionsProvider: () -> List<AuxChoiceOption>,
+        effectiveLabelOverride: ((String) -> String)? = null,
+        registerLiveUpdate: ((() -> Unit)?) -> Unit = {},
+        onToggleAuto: (Boolean) -> Unit,
+        onPickManual: (String) -> Unit,
+    ) {
+        val colors = SettingsUiTheme.colors(activity)
+        val body = card(activity)
+        body.addView(title(activity, heading, 20f))
+        if (songTitle.isNotBlank()) {
+            body.addView(label(activity, songTitle, 12.5f, colors.secondary), fullMargin(activity, 4))
+        }
+        val autoSlot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(autoSlot, fullMargin(activity, 10))
+        val modeHint = label(activity, "", 12f, colors.secondary)
+        body.addView(modeHint, fullMargin(activity, 6))
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(listBox, fullMargin(activity, 10))
+        val closeBtn = action(activity, "关闭", emphasized = true) {}
+        val footer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 18), dp(activity, 10), dp(activity, 18), dp(activity, 16))
+            addView(closeBtn)
+        }
+        val pickerDialog = bubbleDialog(activity, body, footer = footer, compact = true)
+        closeBtn.setOnClickListener { pickerDialog.dismiss() }
+
+        lateinit var drawOptions: () -> Unit
+        drawOptions = {
+            if (pickerDialog.isShowing || listBox.childCount == 0) {
+                val selected = selectedProvider()
+                val isAuto = selected == null
+                val effective = effectiveProvider()
+                val options = optionsProvider()
+
+                autoSlot.removeAllViews()
+                autoSlot.addView(
+                    binaryChoice(activity, "自动选择", isAuto) { enabled ->
+                        onToggleAuto(enabled)
+                        drawOptions()
+                    },
+                )
+
+                modeHint.text = if (isAuto) {
+                    if (effective != null) {
+                        val effectiveName = effectiveLabelOverride?.invoke(effective)
+                            ?: com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(effective, isPronunciation)
+                        "自动 · 本次：$effectiveName"
+                    } else {
+                        "自动 · 暂无可用"
+                    }
+                } else {
+                    val manualName = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(selected, isPronunciation)
+                    "手动 · $manualName"
+                }
+
+                listBox.removeAllViews()
+                options.forEachIndexed { index, opt ->
+                    val isHighlighted = if (isAuto) opt.value == effective else opt.value == selected
+                    val showAutoUsedTag = isAuto && isHighlighted
+                    val fill = when {
+                        isHighlighted && colors.dark -> 0x36E8345C
+                        isHighlighted -> colors.selected
+                        colors.dark -> 0x22FFFFFF
+                        else -> 0xB8FFFFFF.toInt()
+                    }
+                    val stroke = if (isHighlighted) colors.primary else if (colors.dark) 0x36FFFFFF else 0x1F000000
+                    val optionCard = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                        background = shape(activity, fill, 14, stroke)
+                        SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = isHighlighted)
+                        isClickable = true
+                        isFocusable = true
+                        val header = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            addView(
+                                label(activity, if (isHighlighted) "◉" else "○", 16f, if (isHighlighted) colors.primary else colors.muted).apply {
+                                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                                    setPadding(0, 0, dp(activity, 8), 0)
+                                },
+                            )
+                            addView(
+                                title(activity, opt.title, 14.5f).apply {
+                                    setTextColor(if (isHighlighted) colors.primary else colors.text)
+                                },
+                                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                            )
+                            if (showAutoUsedTag) {
+                                addView(
+                                    statusPill(
+                                        activity,
+                                        "本次使用",
+                                        colors.primary,
+                                        (colors.primary and 0x00FFFFFF) or (0x24 shl 24),
+                                    ),
+                                    LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(activity, 6) },
+                                )
+                            }
+                            addView(statusPill(activity, opt.badgeText, opt.badgeColor, opt.badgeBg))
+                        }
+                        addView(header)
+                        if (opt.detail.isNotBlank()) {
+                            addView(label(activity, opt.detail, 12f, colors.secondary), fullMargin(activity, 4))
+                        }
+                        setOnClickListener {
+                            val customAction = opt.keepPickerOpenAndRun
+                            if (customAction != null) {
+                                customAction(drawOptions)
+                            } else {
+                                pickerDialog.dismiss()
+                                onPickManual(opt.value)
+                            }
+                        }
+                    }
+                    listBox.addView(optionCard, fullMargin(activity, if (index == 0) 0 else 8))
+                }
+            }
         }
 
-    private fun showSourcePicker(activity: Activity, id: Long, selected: String?, refreshPage: () -> Unit) {
+        registerLiveUpdate { if (pickerDialog.isShowing) drawOptions() }
+        pickerDialog.setOnDismissListener { registerLiveUpdate(null) }
+        drawOptions()
+        pickerDialog.show()
+    }
+
+    private fun showApiTranslationDetailDialog(
+        activity: Activity,
+        id: Long,
+        song: CurrentSongDetails?,
+        onChanged: () -> Unit,
+    ) {
+        val colors = SettingsUiTheme.colors(activity)
+        val uiHandler = com.tcrrry.lyrics.plugin.PluginHandler()
         val body = card(activity)
-        body.addView(title(activity, "选择歌词源", 20f))
-        body.addView(label(activity, "只记住当前歌曲的选择；自动匹配将按来源顺序查找", 12f, SettingsUiTheme.colors(activity).secondary))
-        val dialog = bubbleDialog(activity, body, compact = true)
-        val sources = listOf<String?>(null) + com.tcrrry.lyrics.engine.lyrics.LyricsPreference.sourceOrder(activity)
-        sources.forEach { source ->
-            val name = source ?: "自动匹配"
-            body.addView(action(activity, name, emphasized = source == selected) {
-                CurrentLyricsSourceStatus.selectSource(activity, id, source)
-                val started = CurrentLyricsSourceStatus.refresh(id)
-                dialog.dismiss()
-                toast(activity, if (started) "正在从$name 查找歌词" else "请重新打开歌词页后生效")
-                refreshPage()
-            }, fullMargin(activity, 9))
+        val headerRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(title(activity, "API 整首翻译", 20f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
+        val headerBadgeSlot = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        headerRow.addView(headerBadgeSlot)
+        body.addView(headerRow)
+        body.addView(
+            label(activity, "${song?.title.orEmpty()} · ${song?.artist.orEmpty()}", 12.5f, colors.secondary),
+            fullMargin(activity, 6),
+        )
+        val cardsBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutTransition = android.animation.LayoutTransition()
+        }
+        body.addView(cardsBox, fullMargin(activity, 12))
+
+        val closeBtn = action(activity, "关闭", emphasized = true) {}
+        val footer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 18), dp(activity, 10), dp(activity, 18), dp(activity, 16))
+            addView(closeBtn)
+        }
+        val dialog = bubbleDialog(activity, body, footer = footer, compact = true)
+        closeBtn.setOnClickListener { dialog.dismiss() }
+
+        var generating = false
+        var progressMessage = ""
+        val dateFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+
+        lateinit var redraw: () -> Unit
+
+        fun applyApiSelection() {
+            CurrentLyricsSourceStatus.reloadAuxiliaries(id, activity) { result ->
+                activity.runOnUiThread {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        toast(activity, result.message)
+                        onChanged()
+                        if (dialog.isShowing) redraw()
+                    }
+                }
+            }
+            onChanged()
+            redraw()
+        }
+
+        fun triggerOneClickApiTranslation(forceRefresh: Boolean) {
+            if (id <= 0L || generating) return
+            val rawDoc = CurrentLyricsSourceStatus.activeDocument(id)
+            if (rawDoc.isNullOrBlank()) {
+                progressMessage = "当前歌曲尚未加载歌词，请先打开歌词页后重试"
+                toast(activity, progressMessage)
+                redraw()
+                return
+            }
+            val normalized = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(rawDoc)
+            val lines = com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.lines(normalized)
+            if (lines.isEmpty() || com.tcrrry.lyrics.engine.lyrics.ChineseSubtitlePolicy.isChineseSong(lines)) {
+                progressMessage = "当前歌曲为中文或暂无可翻译歌词"
+                toast(activity, progressMessage)
+                redraw()
+                return
+            }
+            val translatableIndices = lines.indices.filter {
+                com.tcrrry.lyrics.engine.lyrics.ChineseSubtitlePolicy.needsChineseTranslation(lines[it])
+            }
+            if (translatableIndices.isEmpty()) {
+                progressMessage = "当前歌词行无需补充中文翻译"
+                toast(activity, progressMessage)
+                redraw()
+                return
+            }
+            val transPrefs = activity.pluginPreferences("supplement_translation", Context.MODE_PRIVATE)
+            val profile = TranslationApiProfiles.find(activity, transPrefs.getString("active_api_profile", null))
+            val modelName = transPrefs.getString(TranslationApiProfiles.modelKey(profile.id), profile.defaultModel).orEmpty()
+            val payload = org.json.JSONArray().apply {
+                translatableIndices.forEach { idx ->
+                    put(org.json.JSONObject().put("id", idx).put("text", lines[idx]))
+                }
+            }.toString()
+
+            generating = true
+            progressMessage = "正在连接 ${profile.label} 生成整首译文（共 ${translatableIndices.size} 句）…"
+            redraw()
+
+            val apiWorker = com.tcrrry.lyrics.plugin.PluginExecutors.newSingleThreadExecutor()
+            apiWorker.execute {
+                val appCtx = activity.applicationContext
+                val collected = java.util.concurrent.ConcurrentHashMap<Int, String>()
+                val outcome = runCatching {
+                    kotlinx.coroutines.runBlocking {
+                        SupplementTranslation(appCtx).translateWithApi(
+                            payload = payload,
+                            profileId = profile.id,
+                            forceRefresh = forceRefresh,
+                            onProgress = { done, total ->
+                                uiHandler.post {
+                                    if (!activity.isFinishing && !activity.isDestroyed && dialog.isShowing) {
+                                        progressMessage = "正在生成译文（${profile.label}）… $done / $total 句"
+                                        redraw()
+                                    }
+                                }
+                            },
+                        ) { row ->
+                            val rowId = row.optInt("id", -1)
+                            val rowText = row.optString("text").trim()
+                            if (rowId in lines.indices) {
+                                com.tcrrry.lyrics.engine.lyrics.ChineseSubtitlePolicy.usable(lines[rowId], rowText)?.let {
+                                    collected[rowId] = it
+                                }
+                            }
+                        }
+                    }
+                }
+                val savedLines = translatableIndices.mapNotNull { idx ->
+                    collected[idx]?.let { com.tcrrry.lyrics.engine.hook.SavedLine(idx, lines[idx], it) }
+                }
+                val savedOk = if (savedLines.isNotEmpty()) {
+                    com.tcrrry.lyrics.engine.hook.SavedSongTranslationStore.save(
+                        appCtx,
+                        com.tcrrry.lyrics.engine.hook.SavedSongTranslation(
+                            songId = id,
+                            title = song?.title.orEmpty(),
+                            artist = song?.artist.orEmpty(),
+                            providerLabel = profile.label,
+                            model = modelName,
+                            updatedAtMs = System.currentTimeMillis(),
+                            entries = savedLines,
+                        ),
+                    )
+                } else false
+                if (savedOk) {
+                    com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setTranslationSource(
+                        appCtx,
+                        id,
+                        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED,
+                    )
+                }
+                uiHandler.post {
+                    generating = false
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        outcome.onSuccess {
+                            progressMessage = if (savedOk) {
+                                "已生成并保存 ${savedLines.size}/${translatableIndices.size} 句译文"
+                            } else {
+                                "模型未返回有效中文译文"
+                            }
+                        }.onFailure { err ->
+                            val partialNote = if (savedOk) "（已保存已完成部分 ${savedLines.size} 句）" else ""
+                            progressMessage = "生成失败：${err.message?.take(120) ?: err.javaClass.simpleName}$partialNote"
+                        }
+                        if (savedOk) {
+                            applyApiSelection()
+                        } else {
+                            toast(activity, progressMessage)
+                            if (dialog.isShowing) redraw()
+                        }
+                    }
+                }
+                apiWorker.shutdown()
+            }
+        }
+
+        redraw = {
+            val transPref = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.translationSource(activity, id)
+            val saved = com.tcrrry.lyrics.engine.hook.SavedSongTranslationStore.read(activity, id)
+            val transPrefs = activity.pluginPreferences("supplement_translation", Context.MODE_PRIVATE)
+            val profile = TranslationApiProfiles.find(activity, transPrefs.getString("active_api_profile", null))
+            val modelName = transPrefs.getString(TranslationApiProfiles.modelKey(profile.id), profile.defaultModel).orEmpty()
+            val endpoint = transPrefs.getString(TranslationApiProfiles.endpointKey(profile.id), profile.defaultEndpoint).orEmpty()
+            val hasApiKey = SecretStorage(activity, profile.id).read().isNotBlank()
+            val apiReady = endpoint.startsWith("https://") && modelName.isNotBlank() && hasApiKey
+
+            val (topBadgeText, topBadgeColor, topBadgeBg) = when {
+                generating -> Triple("生成中", 0xFF0A84FF.toInt(), 0x260A84FF)
+                saved != null -> Triple("已保存 ${saved.entries.size} 句", 0xFF30D158.toInt(), 0x2630D158)
+                !hasApiKey -> Triple("未填密钥", 0xFFFF9F0A.toInt(), 0x26FF9F0A)
+                !endpoint.startsWith("https://") || modelName.isBlank() -> Triple("配置不全", 0xFFFF9F0A.toInt(), 0x26FF9F0A)
+                else -> Triple("已配置·未生成", 0xFF0A84FF.toInt(), 0x260A84FF)
+            }
+            headerBadgeSlot.removeAllViews()
+            headerBadgeSlot.addView(statusPill(activity, topBadgeText, topBadgeColor, topBadgeBg))
+
+            cardsBox.removeAllViews()
+            val glassFill = if (colors.dark) 0x22FFFFFF else 0xB8FFFFFF.toInt()
+            val glassStroke = if (colors.dark) 0x36FFFFFF else 0x1F000000
+
+            // Card 1: API 服务配置
+            val configCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                background = shape(activity, glassFill, 14, glassStroke)
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(title(activity, "API 服务配置", 14.5f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(
+                        statusPill(
+                            activity,
+                            when {
+                                !hasApiKey -> "未填密钥"
+                                !apiReady -> "配置不全"
+                                else -> "已配置"
+                            },
+                            if (apiReady) 0xFF30D158.toInt() else 0xFFFF9F0A.toInt(),
+                            if (apiReady) 0x2630D158 else 0x26FF9F0A,
+                        ),
+                    )
+                })
+                val configInfo = buildList {
+                    add("服务：${profile.label}")
+                    add("模型：${modelName.ifBlank { "未填写" }}")
+                    add("密钥：${if (hasApiKey) "已保存" else "未填写 API Key"}")
+                }.joinToString(" · ")
+                addView(label(activity, configInfo, 12.5f, colors.secondary), fullMargin(activity, 5))
+                val switchBtn = action(activity, "切换 API") {
+                    showApiProfilePicker(activity, id) { redraw() }
+                }.apply {
+                    minimumHeight = dp(activity, 40)
+                    isEnabled = !generating
+                    alpha = if (isEnabled) 1f else .45f
+                }
+                val editConfigBtn = action(activity, "配置密钥与地址", emphasized = !apiReady) {
+                    showLanguageSettings(activity, id) { redraw() }
+                }.apply {
+                    minimumHeight = dp(activity, 40)
+                    isEnabled = !generating
+                    alpha = if (isEnabled) 1f else .45f
+                }
+                addView(pairedActions(activity, switchBtn, editConfigBtn), fullMargin(activity, 8))
+            }
+            cardsBox.addView(configCard, fullMargin(activity, 0))
+
+            // Card 2: 本曲生成与保存
+            val genCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                background = shape(activity, glassFill, 14, glassStroke)
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(title(activity, "本曲生成与保存", 14.5f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(
+                        statusPill(
+                            activity,
+                            when {
+                                generating -> "生成中"
+                                saved != null && transPref == com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED -> "已启用"
+                                saved != null -> "已保存"
+                                else -> "未生成"
+                            },
+                            when {
+                                generating -> 0xFF0A84FF.toInt()
+                                saved != null -> 0xFF30D158.toInt()
+                                else -> 0xFF8E8E93.toInt()
+                            },
+                            when {
+                                generating -> 0x260A84FF
+                                saved != null -> 0x2630D158
+                                else -> 0x268E8E93
+                            },
+                        ),
+                    )
+                })
+                val bodyText = if (saved != null) {
+                    "已保存 ${saved.entries.size} 句 · ${saved.providerLabel} · ${dateFormat.format(Date(saved.updatedAtMs))}\n切换当前歌曲的歌词源或版本时会自动匹配"
+                } else {
+                    "无需开启全局机翻，一键调用 API 生成整首译文并永久保存"
+                }
+                addView(label(activity, bodyText, 12.5f, colors.secondary), fullMargin(activity, 5))
+                if (progressMessage.isNotBlank()) {
+                    addView(
+                        label(
+                            activity,
+                            progressMessage,
+                            12f,
+                            if (progressMessage.startsWith("生成失败")) 0xFFFF453A.toInt() else colors.primary,
+                        ),
+                        fullMargin(activity, 5),
+                    )
+                }
+                if (saved != null) {
+                    val useSavedBtn = action(
+                        activity,
+                        if (transPref == com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED) "当前已启用" else "启用已保存译文",
+                        emphasized = transPref != com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED,
+                    ) {
+                        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setTranslationSource(
+                            activity,
+                            id,
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED,
+                        )
+                        toast(activity, "译文已设为：API")
+                        applyApiSelection()
+                    }.apply {
+                        minimumHeight = dp(activity, 40)
+                        isEnabled = !generating && transPref != com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED
+                        alpha = if (isEnabled) 1f else .55f
+                    }
+                    val deleteBtn = action(activity, "删除已保存") {
+                        com.tcrrry.lyrics.engine.hook.SavedSongTranslationStore.delete(activity, id)
+                        if (transPref == com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED) {
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setTranslationSource(activity, id, null)
+                        }
+                        progressMessage = "已删除本曲保存的 API 译文"
+                        toast(activity, progressMessage)
+                        applyApiSelection()
+                    }.apply {
+                        minimumHeight = dp(activity, 40)
+                        isEnabled = !generating
+                        alpha = if (isEnabled) 1f else .45f
+                    }
+                    addView(pairedActions(activity, useSavedBtn, deleteBtn), fullMargin(activity, 8))
+                }
+                val generateCaption = when {
+                    generating -> "正在生成整首译文…"
+                    saved != null -> "重新使用 API 生成整首译文并覆盖保存"
+                    else -> "一键使用 API 生成整首译文并保存"
+                }
+                addView(
+                    action(activity, generateCaption, emphasized = true) {
+                        triggerOneClickApiTranslation(forceRefresh = saved != null)
+                    }.apply {
+                        minimumHeight = dp(activity, 42)
+                        isEnabled = !generating && id > 0L
+                        alpha = if (isEnabled) 1f else .45f
+                    },
+                    fullMargin(activity, 8),
+                )
+            }
+            cardsBox.addView(genCard, fullMargin(activity, 8))
+        }
+
+        redraw()
         dialog.show()
+    }
+
+    private fun showAuxiliarySourceAdjustDialog(
+        activity: Activity,
+        id: Long,
+        song: CurrentSongDetails?,
+        onChanged: () -> Unit,
+    ) {
+        val colors = SettingsUiTheme.colors(activity)
+        val body = card(activity)
+        val browseWorker = com.tcrrry.lyrics.plugin.PluginExecutors.newSingleThreadExecutor()
+        val uiHandler = com.tcrrry.lyrics.plugin.PluginHandler()
+        body.addView(title(activity, "翻译与发音", 20f))
+        val songLine = label(activity, "", 12.5f, colors.secondary)
+        body.addView(songLine, fullMargin(activity, 6))
+        val summaryLine = label(activity, "", 13f, colors.text)
+        body.addView(summaryLine, fullMargin(activity, 10))
+        val cardsBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutTransition = android.animation.LayoutTransition()
+        }
+        body.addView(cardsBox, fullMargin(activity, 10))
+
+        val reloadBtn = action(activity, "重新装载") {}
+        val closeBtn = action(activity, "关闭", emphasized = true) {}
+        val footer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 18), dp(activity, 10), dp(activity, 18), dp(activity, 16))
+            addView(pairedActions(activity, reloadBtn, closeBtn))
+        }
+        val dialog = bubbleDialog(activity, body, footer = footer, compact = true)
+        closeBtn.setOnClickListener { dialog.dismiss() }
+
+        var currentId = id
+        var currentSong = song
+        var discovered = emptyMap<String, List<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>>()
+        val alignmentCache = HashMap<String, com.tcrrry.lyrics.engine.hook.CrossSourceAuxiliary.AlignmentAnalysis>()
+        var cachedAlignmentSongId = id
+        var probingPlatforms = false
+        var browseCompleted = false
+        var browseError: String? = null
+        var activePickerRedraw: (() -> Unit)? = null
+        var activeDetailRedraw: (() -> Unit)? = null
+
+        lateinit var redraw: () -> Unit
+
+        fun formatSignedSec(ms: Long): String {
+            val sec = kotlin.math.abs(ms) / 1000.0
+            val sign = if (ms >= 0L) "+" else "-"
+            return String.format(Locale.US, "%s%.1fs", sign, sec)
+        }
+
+        fun fetchPlatformAvailability(forceRefresh: Boolean = false) {
+            val reqId = currentId
+            if (reqId <= 0L) return
+            if (cachedAlignmentSongId != reqId) {
+                alignmentCache.clear()
+                cachedAlignmentSongId = reqId
+            }
+            val track = CurrentLyricsSourceStatus.currentTrackProvider?.invoke(reqId)
+            val queryTitle = track?.title?.takeIf(String::isNotBlank) ?: currentSong?.title.orEmpty()
+            val queryArtist = track?.artist?.takeIf(String::isNotBlank) ?: currentSong?.artist.orEmpty()
+            if (queryTitle.isBlank()) return
+            probingPlatforms = true
+            browseError = null
+            redraw()
+            activePickerRedraw?.invoke()
+            activeDetailRedraw?.invoke()
+            browseWorker.execute {
+                val outcome = runCatching {
+                    com.tcrrry.lyrics.sources.DirectLyricsRepository().browseAllSources(
+                        track = queryTitle,
+                        artist = queryArtist,
+                        album = track?.album.orEmpty(),
+                        expectedDurationMs = track?.durationMs ?: 0L,
+                        limitPerSource = 5,
+                        forceRefresh = forceRefresh,
+                    )
+                }
+                val precomputed = HashMap<String, com.tcrrry.lyrics.engine.hook.CrossSourceAuxiliary.AlignmentAnalysis>()
+                outcome.getOrNull()?.let { all ->
+                    all.values.flatten().forEach { item ->
+                        if (item.score >= 50 && item.lyrics.isNotBlank()) {
+                            TcrrryLyricsHistory.remember(activity, reqId, item)
+                        }
+                    }
+                    val doc = CurrentLyricsSourceStatus.activeDocument(reqId)
+                    if (!doc.isNullOrBlank()) {
+                        val docHash = doc.hashCode()
+                        for ((src, items) in all) {
+                            val ov = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference
+                                .platformOverride(activity, reqId, src)
+                            val transPick = items.firstOrNull { it.translatedLyrics.isNotBlank() }
+                            val pronPick = items.firstOrNull {
+                                it.romanizedLyrics.isNotBlank() || it.romanizedWordLyrics.isNotBlank()
+                            }
+                            for (pick in listOfNotNull(transPick, pronPick).distinctBy { it.recordId }) {
+                                val cacheKey = "$docHash|${pick.source}|${pick.recordId}|${ov.offsetMs}|${ov.forceAlign}"
+                                runCatching {
+                                    com.tcrrry.lyrics.engine.hook.CrossSourceAuxiliary.analyzeAlignment(
+                                        primary = doc,
+                                        source = pick,
+                                        manualOffsetMs = ov.offsetMs,
+                                        forceAlign = ov.forceAlign,
+                                    )
+                                }.getOrNull()?.let { precomputed[cacheKey] = it }
+                            }
+                        }
+                    }
+                }
+                uiHandler.post {
+                    if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed || currentId != reqId) return@post
+                    probingPlatforms = false
+                    browseCompleted = true
+                    outcome.onSuccess { all ->
+                        discovered = all
+                        browseError = null
+                        if (cachedAlignmentSongId == reqId) {
+                            alignmentCache.putAll(precomputed)
+                        }
+                    }.onFailure { err ->
+                        browseError = err.message?.take(60) ?: err.javaClass.simpleName
+                    }
+                    redraw()
+                    activePickerRedraw?.invoke()
+                    activeDetailRedraw?.invoke()
+                }
+            }
+        }
+
+        fun candidatesForPlatform(source: String): List<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result> {
+            val ovRec = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference
+                .platformOverride(activity, currentId, source).recordId
+            val merged = (TcrrryLyricsHistory.entries(activity, currentId).filter { it.source == source } +
+                discovered[source].orEmpty()).distinctBy { it.recordId }
+            return if (ovRec != null) {
+                merged.sortedByDescending { it.recordId == ovRec }
+            } else merged
+        }
+
+        fun hasAmppTrack(isPronunciation: Boolean): Boolean {
+            val hostHas = CurrentLyricsSourceStatus.availableHostSourcesProvider?.invoke(currentId).orEmpty().any {
+                if (isPronunciation) it.hasOwnPronunciation else it.hasOwnTranslation
+            }
+            if (hostHas) return true
+            val hostDocsHas = CurrentLyricsSourceStatus.hostDocumentsProvider?.invoke(currentId).orEmpty().any { raw ->
+                val norm = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(raw)
+                com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(norm, isPronunciation).values.any { it.isNotBlank() }
+            }
+            if (hostDocsHas) return true
+            val appliedProvider = LyricsSourceMenuPolicy.provider(CurrentLyricsSourceStatus.appliedSource(activity, currentId))
+            if (appliedProvider == LyricsSourceMenuPolicy.AMPP) {
+                val rawDoc = CurrentLyricsSourceStatus.activeDocument(currentId)
+                if (!rawDoc.isNullOrBlank()) {
+                    val origins = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins.read(rawDoc)
+                    val set = if (isPronunciation) origins?.pronunciation else origins?.translation
+                    if (set != null && set.any { it in setOf("native", "author", "custom", LyricsSourceMenuPolicy.AMPP) || it.startsWith("ampp:") }) {
+                        return true
+                    }
+                    val norm = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(rawDoc)
+                    if (com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(norm, isPronunciation).values.any { it.isNotBlank() }) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        fun applyAuxiliaryChange(msg: String?) {
+            if (currentId > 0L) {
+                reloadBtn.isEnabled = false
+                reloadBtn.alpha = .45f
+            }
+            CurrentLyricsSourceStatus.reloadAuxiliaries(currentId, activity) { result ->
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                    toast(activity, result.message)
+                    onChanged()
+                    if (dialog.isShowing) {
+                        reloadBtn.isEnabled = currentId > 0L
+                        reloadBtn.alpha = if (reloadBtn.isEnabled) 1f else .45f
+                        redraw()
+                        activePickerRedraw?.invoke()
+                        activeDetailRedraw?.invoke()
+                    }
+                }
+            }
+            if (!msg.isNullOrBlank()) {
+                toast(activity, msg)
+            }
+            onChanged()
+            redraw()
+        }
+
+        fun auxHealthBadge(
+            status: com.tcrrry.lyrics.engine.hook.AuxCheckStatus?,
+            countText: String,
+        ): Triple<String, Int, Int> = when (status) {
+            com.tcrrry.lyrics.engine.hook.AuxCheckStatus.OK ->
+                Triple("正常 $countText", 0xFF30D158.toInt(), 0x2630D158)
+            com.tcrrry.lyrics.engine.hook.AuxCheckStatus.PARTIAL ->
+                Triple("部分 $countText", 0xFFFF9F0A.toInt(), 0x26FF9F0A)
+            com.tcrrry.lyrics.engine.hook.AuxCheckStatus.FAILED ->
+                Triple(if (countText.isNotBlank()) "失败 $countText" else "失败", 0xFFFF453A.toInt(), 0x26FF453A)
+            com.tcrrry.lyrics.engine.hook.AuxCheckStatus.NOT_NEEDED ->
+                Triple("无需", 0xFF8E8E93.toInt(), 0x268E8E93)
+            com.tcrrry.lyrics.engine.hook.AuxCheckStatus.LOADING ->
+                Triple("装载中", 0xFF0A84FF.toInt(), 0x260A84FF)
+            null ->
+                Triple("未加载", 0xFF8E8E93.toInt(), 0x268E8E93)
+        }
+
+        data class PlatformStatusInfo(
+            val badgeText: String,
+            val badgeColor: Int,
+            val badgeBg: Int,
+            val detailText: String,
+        )
+
+        fun platformStatusInfo(source: String, isPronunciation: Boolean): PlatformStatusInfo {
+            val loadedCounts = com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.loadedLineCounts(
+                activity,
+                currentId,
+                isPronunciation,
+            )
+            val loaded = loadedCounts[source] ?: 0
+            val ov = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.platformOverride(activity, currentId, source)
+            val kind = if (isPronunciation) "发音" else "译文"
+            if (loaded > 0) {
+                val extra = buildList {
+                    if (ov.offsetMs != 0L) add("偏移 ${formatSignedSec(ov.offsetMs)}")
+                    if (ov.forceAlign) add("强制对齐")
+                }.joinToString(" · ")
+                return PlatformStatusInfo(
+                    badgeText = "已加载 $loaded 句",
+                    badgeColor = 0xFF30D158.toInt(),
+                    badgeBg = 0x2630D158,
+                    detailText = extra,
+                )
+            }
+            val candidates = candidatesForPlatform(source)
+            if (candidates.isEmpty()) {
+                return when {
+                    probingPlatforms -> PlatformStatusInfo(
+                        "检索中", 0xFF0A84FF.toInt(), 0x260A84FF, "",
+                    )
+                    !browseCompleted -> PlatformStatusInfo(
+                        "未检索", 0xFF8E8E93.toInt(), 0x268E8E93, "",
+                    )
+                    browseError != null -> PlatformStatusInfo(
+                        "搜索失败", 0xFFFF453A.toInt(), 0x26FF453A,
+                        "搜索失败 · 点进重试 ›",
+                    )
+                    else -> PlatformStatusInfo(
+                        "未找到", 0xFF8E8E93.toInt(), 0x268E8E93, "",
+                    )
+                }
+            }
+            val auxCandidates = candidates.filter {
+                if (isPronunciation) it.romanizedLyrics.isNotBlank() || it.romanizedWordLyrics.isNotBlank()
+                else it.translatedLyrics.isNotBlank()
+            }
+            if (auxCandidates.isEmpty()) {
+                return PlatformStatusInfo(
+                    badgeText = "无$kind",
+                    badgeColor = 0xFF8E8E93.toInt(),
+                    badgeBg = 0x268E8E93,
+                    detailText = "",
+                )
+            }
+            val rawDoc = CurrentLyricsSourceStatus.activeDocument(currentId)
+            if (rawDoc.isNullOrBlank()) {
+                return PlatformStatusInfo(
+                    badgeText = "已找到",
+                    badgeColor = 0xFF0A84FF.toInt(),
+                    badgeBg = 0x260A84FF,
+                    detailText = "",
+                )
+            }
+            val pick = auxCandidates.first()
+            if (cachedAlignmentSongId != currentId) {
+                alignmentCache.clear()
+                cachedAlignmentSongId = currentId
+            }
+            if (alignmentCache.size > 64) alignmentCache.clear()
+            val cacheKey = "${rawDoc.hashCode()}|${pick.source}|${pick.recordId}|${ov.offsetMs}|${ov.forceAlign}"
+            val analysis = alignmentCache.getOrPut(cacheKey) {
+                com.tcrrry.lyrics.engine.hook.CrossSourceAuxiliary.analyzeAlignment(
+                    primary = rawDoc,
+                    source = pick,
+                    manualOffsetMs = ov.offsetMs,
+                    forceAlign = ov.forceAlign,
+                )
+            }
+            val autoBest = maxOf(analysis.directMatched, analysis.shiftedMatched)
+            return when {
+                ov.forceAlign && analysis.forceMatched > 0 -> PlatformStatusInfo(
+                    "可强制 ${analysis.forceMatched} 句", 0xFF0A84FF.toInt(), 0x260A84FF, "",
+                )
+                analysis.shiftedMatched > analysis.directMatched && analysis.autoShiftMs != 0L -> PlatformStatusInfo(
+                    "自动微调 $autoBest 句", 0xFF30D158.toInt(), 0x2630D158, "",
+                )
+                analysis.directMatched > 0 -> PlatformStatusInfo(
+                    "可对齐 ${analysis.directMatched} 句", 0xFF0A84FF.toInt(), 0x260A84FF, "",
+                )
+                else -> {
+                    val deltaHint = analysis.medianDeltaMs?.let { "差 ${formatSignedSec(it)} · " }.orEmpty()
+                    PlatformStatusInfo(
+                        "已找到·未对齐", 0xFFFF9F0A.toInt(), 0x26FF9F0A,
+                        "${deltaHint}点进调整偏移或强制使用 ›",
+                    )
+                }
+            }
+        }
+
+        fun showPlatformAuxDetailDialog(
+            source: String,
+            isPronunciation: Boolean,
+            onPickerRedraw: () -> Unit,
+        ) {
+            val detailBody = card(activity)
+            val kindLabel = if (isPronunciation) "发音" else "译文"
+            detailBody.addView(title(activity, "$source ${kindLabel}详情", 20f))
+            val subtitleView = label(activity, "", 12.5f, colors.secondary)
+            detailBody.addView(subtitleView, fullMargin(activity, 4))
+            val contentBox = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutTransition = android.animation.LayoutTransition()
+            }
+            detailBody.addView(contentBox, fullMargin(activity, 10))
+
+            val useBtn = action(activity, "使用此来源", emphasized = true) {}
+            val closeDetailBtn = action(activity, "关闭") {}
+            val detailFooter = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(activity, 18), dp(activity, 10), dp(activity, 18), dp(activity, 16))
+                addView(pairedActions(activity, useBtn, closeDetailBtn))
+            }
+            val detailDialog = bubbleDialog(activity, detailBody, footer = detailFooter, compact = true)
+            closeDetailBtn.setOnClickListener { detailDialog.dismiss() }
+
+            var expandedList = false
+
+            fun miniStepBtn(caption: String, accent: Boolean = false, onClick: () -> Unit): TextView = TextView(activity).apply {
+                text = caption
+                textSize = 11.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER
+                setTextColor(if (accent) colors.primary else colors.text)
+                setPadding(dp(activity, 8), dp(activity, 5), dp(activity, 8), dp(activity, 5))
+                minimumHeight = dp(activity, 34)
+                val fill = if (accent) colors.selected else if (colors.dark) 0x22FFFFFF else colors.raised
+                val stroke = if (accent) colors.primary else colors.outline
+                background = shape(activity, fill, 9, stroke)
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = accent)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+
+            lateinit var redrawDetail: () -> Unit
+            redrawDetail = {
+                val ov = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.platformOverride(activity, currentId, source)
+                val activePref = if (isPronunciation) {
+                    com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.pronunciationSource(activity, currentId)
+                } else {
+                    com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.translationSource(activity, currentId)
+                }
+                val loaded = com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.loadedLineCounts(
+                    activity, currentId, isPronunciation,
+                )[source] ?: 0
+                val candidates = candidatesForPlatform(source)
+                val auxCandidates = candidates.filter {
+                    if (isPronunciation) it.romanizedLyrics.isNotBlank() || it.romanizedWordLyrics.isNotBlank()
+                    else it.translatedLyrics.isNotBlank()
+                }
+                val activeCand = ov.recordId?.let { recId -> candidates.firstOrNull { it.recordId == recId } }
+                    ?: auxCandidates.firstOrNull()
+                    ?: candidates.firstOrNull()
+                val rawDoc = CurrentLyricsSourceStatus.activeDocument(currentId)
+                val analysis = if (!rawDoc.isNullOrBlank() && activeCand != null) {
+                    com.tcrrry.lyrics.engine.hook.CrossSourceAuxiliary.analyzeAlignment(
+                        primary = rawDoc,
+                        source = activeCand,
+                        manualOffsetMs = ov.offsetMs,
+                        forceAlign = ov.forceAlign,
+                    )
+                } else null
+
+                subtitleView.text = "${currentSong?.title.orEmpty()} · " + if (loaded > 0) {
+                    "已加载 $loaded 句$kindLabel"
+                } else {
+                    platformStatusInfo(source, isPronunciation).badgeText
+                }
+
+                contentBox.removeAllViews()
+                val glassFill = if (colors.dark) 0x22FFFFFF else 0xB8FFFFFF.toInt()
+                val glassStroke = if (colors.dark) 0x36FFFFFF else 0x1F000000
+
+                // Card 1: 对齐校正与强制使用
+                val alignCard = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                    background = shape(activity, glassFill, 14, glassStroke)
+                    SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+                    addView(LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(title(activity, "对齐校正与强制使用", 14.5f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        val autoBestDetail = if (analysis == null) 0 else maxOf(analysis.directMatched, analysis.shiftedMatched)
+                        val alignBadge = when {
+                            analysis == null -> Triple("待分析", 0xFF8E8E93.toInt(), 0x268E8E93)
+                            ov.forceAlign -> Triple("强制 ${analysis.forceMatched}/${analysis.totalPrimaryLines}", 0xFF0A84FF.toInt(), 0x260A84FF)
+                            ov.offsetMs != 0L -> Triple("校正 ${analysis.shiftedMatched}/${analysis.totalPrimaryLines}", 0xFF30D158.toInt(), 0x2630D158)
+                            analysis.shiftedMatched > analysis.directMatched && analysis.autoShiftMs != 0L ->
+                                Triple("自动微调 $autoBestDetail/${analysis.totalPrimaryLines}", 0xFF30D158.toInt(), 0x2630D158)
+                            analysis.directMatched > 0 -> Triple("对齐 ${analysis.directMatched}/${analysis.totalPrimaryLines}", 0xFF30D158.toInt(), 0x2630D158)
+                            analysis.autoShiftMs != 0L -> Triple("差${formatSignedSec(analysis.autoShiftMs)}", 0xFFFF9F0A.toInt(), 0x26FF9F0A)
+                            else -> Triple("未对齐", 0xFFFF453A.toInt(), 0x26FF453A)
+                        }
+                        addView(statusPill(activity, alignBadge.first, alignBadge.second, alignBadge.third))
+                    })
+                    val alignSummary = when {
+                        rawDoc.isNullOrBlank() -> "暂无主歌词"
+                        activeCand == null -> "暂无候选歌词"
+                        analysis == null -> "正在分析…"
+                        ov.forceAlign -> "已开启强制使用：对齐 ${analysis.forceMatched}/${analysis.totalPrimaryLines} 句"
+                        ov.offsetMs != 0L -> "偏移 ${formatSignedSec(ov.offsetMs)} · 对齐 ${analysis.shiftedMatched}/${analysis.totalPrimaryLines} 句"
+                        analysis.shiftedMatched > analysis.directMatched && analysis.autoShiftMs != 0L ->
+                            "自动微调 ${formatSignedSec(analysis.autoShiftMs)} · 对齐 ${analysis.shiftedMatched}/${analysis.totalPrimaryLines} 句"
+                        analysis.directMatched >= maxOf(3, analysis.totalPrimaryLines / 3) ->
+                            "自动对齐 ${analysis.directMatched}/${analysis.totalPrimaryLines} 句"
+                        else ->
+                            "对齐 ${analysis.directMatched}/${analysis.totalPrimaryLines} 句（可调偏移或强制使用）"
+                    }
+                    addView(label(activity, alignSummary, 12f, colors.secondary), fullMargin(activity, 5))
+
+                    val offLabel = label(
+                        activity,
+                        if (ov.offsetMs == 0L) "时间轴偏移：0.0s（自动校正）" else "时间轴偏移：${formatSignedSec(ov.offsetMs)}",
+                        12.5f,
+                        colors.text,
+                    )
+                    addView(offLabel, fullMargin(activity, 8))
+
+                    val stepRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        val steps = listOf("-1s" to -1_000L, "-0.5s" to -500L, "归零" to 0L, "+0.5s" to 500L, "+1s" to 1_000L)
+                        steps.forEachIndexed { idx, (lbl, delta) ->
+                            val btn = miniStepBtn(lbl, accent = delta == 0L && ov.offsetMs == 0L) {
+                                val nextOff = if (delta == 0L) 0L else (ov.offsetMs + delta).coerceIn(-15_000L, 15_000L)
+                                com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setPlatformOverride(
+                                    activity, currentId, source, ov.copy(offsetMs = nextOff),
+                                )
+                                redrawDetail()
+                            }
+                            addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                if (idx > 0) marginStart = dp(activity, 4)
+                            })
+                        }
+                    }
+                    addView(stepRow, fullMargin(activity, 6))
+
+                    if (analysis != null && kotlin.math.abs(analysis.autoShiftMs) >= 500L && analysis.autoShiftMs != ov.offsetMs) {
+                        addView(
+                            action(activity, "应用检测偏移（${formatSignedSec(analysis.autoShiftMs)}）") {
+                                com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setPlatformOverride(
+                                    activity, currentId, source, ov.copy(offsetMs = analysis.autoShiftMs),
+                                )
+                                redrawDetail()
+                            }.apply { minimumHeight = dp(activity, 38) },
+                            fullMargin(activity, 6),
+                        )
+                    }
+
+                    addView(
+                        binaryChoice(activity, "强制使用", ov.forceAlign) { enabled ->
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setPlatformOverride(
+                                activity, currentId, source, ov.copy(forceAlign = enabled),
+                            )
+                            redrawDetail()
+                        },
+                        fullMargin(activity, 8),
+                    )
+                }
+                contentBox.addView(alignCard, fullMargin(activity, 0))
+
+                // Card 2: 可选平台版本
+                val candCard = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                    background = shape(activity, glassFill, 14, glassStroke)
+                    SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
+                    addView(LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(
+                            title(activity, "可选${source}版本（${candidates.size}）", 14.5f),
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                        )
+                        addView(
+                            miniStepBtn(if (probingPlatforms) "搜索中" else "重新搜索", accent = false) {
+                                if (!probingPlatforms) fetchPlatformAvailability(forceRefresh = true)
+                            }.apply { isEnabled = !probingPlatforms },
+                        )
+                    })
+
+                    if (candidates.isEmpty()) {
+                        addView(
+                            label(
+                                activity,
+                                when {
+                                    probingPlatforms -> "正在搜索 $source 歌词版本…"
+                                    browseError != null -> "搜索失败：$browseError"
+                                    else -> "未搜到 $source 歌词版本，可点右上角「重新搜索」"
+                                },
+                                12f,
+                                colors.secondary,
+                            ),
+                            fullMargin(activity, 6),
+                        )
+                    } else {
+                        val visible = if (expandedList || candidates.size <= 3) candidates else candidates.take(3)
+                        visible.forEachIndexed { idx, cand ->
+                            val hasKind = if (isPronunciation) {
+                                cand.romanizedLyrics.isNotBlank() || cand.romanizedWordLyrics.isNotBlank()
+                            } else cand.translatedLyrics.isNotBlank()
+                            val selectedThis = cand.recordId == activeCand?.recordId
+                            val cAnalysis = if (hasKind && !rawDoc.isNullOrBlank()) {
+                                com.tcrrry.lyrics.engine.hook.CrossSourceAuxiliary.analyzeAlignment(
+                                    rawDoc, cand, manualOffsetMs = ov.offsetMs, forceAlign = ov.forceAlign,
+                                )
+                            } else null
+                            val (cb, cc, cbg) = when {
+                                !hasKind -> Triple("无$kindLabel", 0xFF8E8E93.toInt(), 0x268E8E93)
+                                cAnalysis == null -> Triple("含$kindLabel", 0xFF0A84FF.toInt(), 0x260A84FF)
+                                ov.forceAlign && cAnalysis.forceMatched > 0 -> Triple("强制 ${cAnalysis.forceMatched}句", 0xFF0A84FF.toInt(), 0x260A84FF)
+                                cAnalysis.shiftedMatched > cAnalysis.directMatched && cAnalysis.autoShiftMs != 0L ->
+                                    Triple("微调 ${cAnalysis.shiftedMatched}句", 0xFF30D158.toInt(), 0x2630D158)
+                                cAnalysis.directMatched > 0 -> Triple("可对齐 ${cAnalysis.directMatched}句", 0xFF30D158.toInt(), 0x2630D158)
+                                else -> Triple("仅强制 ${cAnalysis.forceMatched}句", 0xFFFF9F0A.toInt(), 0x26FF9F0A)
+                            }
+                            val cFill = if (selectedThis) colors.selected else if (colors.dark) 0x1AFFFFFF else 0x88FFFFFF.toInt()
+                            val cStroke = if (selectedThis) colors.primary else colors.outline
+                            val candItem = LinearLayout(activity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(dp(activity, 11), dp(activity, 9), dp(activity, 11), dp(activity, 9))
+                                background = shape(activity, cFill, 12, cStroke)
+                                SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = selectedThis)
+                                isClickable = true
+                                isFocusable = true
+                                addView(LinearLayout(activity).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.CENTER_VERTICAL
+                                    addView(label(activity, if (selectedThis) "◉" else "○", 14f, if (selectedThis) colors.primary else colors.muted).apply {
+                                        setPadding(0, 0, dp(activity, 6), 0)
+                                    })
+                                    addView(
+                                        title(activity, cand.title.ifBlank { currentSong?.title.orEmpty() }, 13.5f).apply {
+                                            setTextColor(if (selectedThis) colors.primary else colors.text)
+                                            maxLines = 1
+                                            ellipsize = android.text.TextUtils.TruncateAt.END
+                                        },
+                                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                                    )
+                                    addView(statusPill(activity, cb, cc, cbg))
+                                })
+                                val meta = listOfNotNull(
+                                    cand.artist.takeIf(String::isNotBlank),
+                                    cand.album.takeIf(String::isNotBlank),
+                                ).joinToString(" · ")
+                                if (meta.isNotBlank()) {
+                                    addView(label(activity, meta, 11.5f, colors.secondary).apply {
+                                        maxLines = 1
+                                        ellipsize = android.text.TextUtils.TruncateAt.END
+                                    }, fullMargin(activity, 3))
+                                }
+                                setOnClickListener {
+                                    TcrrryLyricsHistory.remember(activity, currentId, cand)
+                                    com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setPlatformOverride(
+                                        activity, currentId, source, ov.copy(recordId = cand.recordId),
+                                    )
+                                    if (isPronunciation) {
+                                        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setPronunciationSource(activity, currentId, source)
+                                    } else {
+                                        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setTranslationSource(activity, currentId, source)
+                                    }
+                                    applyAuxiliaryChange("${kindLabel}已选用 $source 指定版本，正在装载…")
+                                    redrawDetail()
+                                    onPickerRedraw()
+                                }
+                            }
+                            addView(candItem, fullMargin(activity, if (idx == 0) 8 else 6))
+                        }
+                        if (candidates.size > 3) {
+                            addView(
+                                action(
+                                    activity,
+                                    if (expandedList) "收起 ⌃" else "展开更多（还有 ${candidates.size - 3} 条） ⌄",
+                                ) {
+                                    expandedList = !expandedList
+                                    redrawDetail()
+                                }.apply { minimumHeight = dp(activity, 36) },
+                                fullMargin(activity, 6),
+                            )
+                        }
+                    }
+                }
+                contentBox.addView(candCard, fullMargin(activity, 8))
+
+                useBtn.text = if (activePref == source) "重新装载此来源" else "使用此来源"
+            }
+
+            useBtn.setOnClickListener {
+                if (currentId <= 0L) return@setOnClickListener
+                val ov = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.platformOverride(activity, currentId, source)
+                val candidates = candidatesForPlatform(source)
+                val chosenCand = ov.recordId?.let { recId -> candidates.firstOrNull { it.recordId == recId } }
+                    ?: candidates.firstOrNull {
+                        if (isPronunciation) it.romanizedLyrics.isNotBlank() || it.romanizedWordLyrics.isNotBlank()
+                        else it.translatedLyrics.isNotBlank()
+                    }
+                if (chosenCand != null) {
+                    TcrrryLyricsHistory.remember(activity, currentId, chosenCand)
+                    com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setPlatformOverride(
+                        activity, currentId, source, ov.copy(recordId = chosenCand.recordId),
+                    )
+                }
+                if (isPronunciation) {
+                    com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setPronunciationSource(activity, currentId, source)
+                } else {
+                    com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setTranslationSource(activity, currentId, source)
+                }
+                detailDialog.dismiss()
+                applyAuxiliaryChange("${kindLabel}已设为：$source")
+                onPickerRedraw()
+            }
+
+            activeDetailRedraw = { if (detailDialog.isShowing) redrawDetail() }
+            detailDialog.setOnDismissListener { activeDetailRedraw = null }
+            redrawDetail()
+            detailDialog.show()
+        }
+
+        fun buildTranslationOptions(): List<AuxChoiceOption> {
+            val saved = com.tcrrry.lyrics.engine.hook.SavedSongTranslationStore.read(activity, currentId)
+            val transPrefs = activity.pluginPreferences("supplement_translation", Context.MODE_PRIVATE)
+            val transMode = transPrefs.getString("mode", "off") ?: "off"
+            val profile = TranslationApiProfiles.find(activity, transPrefs.getString("active_api_profile", null))
+            val modelName = transPrefs.getString(TranslationApiProfiles.modelKey(profile.id), profile.defaultModel).orEmpty()
+            val endpoint = transPrefs.getString(TranslationApiProfiles.endpointKey(profile.id), profile.defaultEndpoint).orEmpty()
+            val hasApiKey = SecretStorage(activity, profile.id).read().isNotBlank()
+            val apiConfigured = endpoint.startsWith("https://") && modelName.isNotBlank() && hasApiKey
+            val offlineInstalled = com.tcrrry.lyrics.plugin.EmbeddedOfflineModels.find(activity) != null
+            val loadedCounts = com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.loadedLineCounts(activity, currentId, isPronunciation = false)
+            val hasAmpp = hasAmppTrack(isPronunciation = false)
+            val amppLoaded = loadedCounts[com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP] ?: 0
+            val qqInfo = platformStatusInfo(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.QQ, isPronunciation = false)
+            val neInfo = platformStatusInfo(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.NETEASE, isPronunciation = false)
+            val kgInfo = platformStatusInfo(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.KUGOU, isPronunciation = false)
+            val apiLoaded = loadedCounts[com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED] ?: 0
+            val offlineLoaded = loadedCounts[com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.OFFLINE] ?: 0
+
+            return listOf(
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP,
+                    title = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP,
+                    badgeText = when {
+                        amppLoaded > 0 -> "已加载 $amppLoaded 句"
+                        hasAmpp -> "有译文"
+                        else -> "无译文"
+                    },
+                    badgeColor = when {
+                        amppLoaded > 0 -> 0xFF30D158.toInt()
+                        hasAmpp -> 0xFF0A84FF.toInt()
+                        else -> 0xFF8E8E93.toInt()
+                    },
+                    badgeBg = when {
+                        amppLoaded > 0 -> 0x2630D158
+                        hasAmpp -> 0x260A84FF
+                        else -> 0x268E8E93
+                    },
+                    detail = "",
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.QQ,
+                    title = "QQ音乐",
+                    badgeText = qqInfo.badgeText,
+                    badgeColor = qqInfo.badgeColor,
+                    badgeBg = qqInfo.badgeBg,
+                    detail = qqInfo.detailText,
+                    keepPickerOpenAndRun = { redrawPicker ->
+                        showPlatformAuxDetailDialog(
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.QQ,
+                            isPronunciation = false,
+                            redrawPicker,
+                        )
+                    },
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.NETEASE,
+                    title = "网易云音乐",
+                    badgeText = neInfo.badgeText,
+                    badgeColor = neInfo.badgeColor,
+                    badgeBg = neInfo.badgeBg,
+                    detail = neInfo.detailText,
+                    keepPickerOpenAndRun = { redrawPicker ->
+                        showPlatformAuxDetailDialog(
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.NETEASE,
+                            isPronunciation = false,
+                            redrawPicker,
+                        )
+                    },
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.KUGOU,
+                    title = "酷狗音乐",
+                    badgeText = kgInfo.badgeText,
+                    badgeColor = kgInfo.badgeColor,
+                    badgeBg = kgInfo.badgeBg,
+                    detail = kgInfo.detailText,
+                    keepPickerOpenAndRun = { redrawPicker ->
+                        showPlatformAuxDetailDialog(
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.KUGOU,
+                            isPronunciation = false,
+                            redrawPicker,
+                        )
+                    },
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED,
+                    title = "API",
+                    badgeText = when {
+                        apiLoaded > 0 -> "已加载 $apiLoaded 句"
+                        saved != null -> "已保存 ${saved.entries.size} 句"
+                        !hasApiKey -> "未填密钥"
+                        !apiConfigured -> "配置不全"
+                        else -> "已配置·未生成"
+                    },
+                    badgeColor = when {
+                        apiLoaded > 0 -> 0xFF30D158.toInt()
+                        saved != null || apiConfigured -> 0xFF0A84FF.toInt()
+                        else -> 0xFFFF9F0A.toInt()
+                    },
+                    badgeBg = when {
+                        apiLoaded > 0 -> 0x2630D158
+                        saved != null || apiConfigured -> 0x260A84FF
+                        else -> 0x26FF9F0A
+                    },
+                    detail = when {
+                        !hasApiKey -> "点进填写密钥 ›"
+                        !apiConfigured -> "点进补全配置 ›"
+                        else -> ""
+                    },
+                    keepPickerOpenAndRun = { redrawPicker ->
+                        showApiTranslationDetailDialog(activity, currentId, currentSong) {
+                            onChanged()
+                            redraw()
+                            redrawPicker()
+                        }
+                    },
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.OFFLINE,
+                    title = "机翻",
+                    badgeText = when {
+                        offlineLoaded > 0 -> "已补 $offlineLoaded 句"
+                        !offlineInstalled -> "未安装"
+                        transMode == "off" -> "可用·未开启"
+                        else -> "可用·未触发"
+                    },
+                    badgeColor = when {
+                        offlineLoaded > 0 -> 0xFF30D158.toInt()
+                        !offlineInstalled -> 0xFFFF9F0A.toInt()
+                        transMode == "off" -> 0xFF8E8E93.toInt()
+                        else -> 0xFF0A84FF.toInt()
+                    },
+                    badgeBg = when {
+                        offlineLoaded > 0 -> 0x2630D158
+                        !offlineInstalled -> 0x26FF9F0A
+                        transMode == "off" -> 0x268E8E93
+                        else -> 0x260A84FF
+                    },
+                    detail = if (offlineInstalled) "" else "需先安装「Tcrrry 离线翻译」插件",
+                ),
+            )
+        }
+
+        fun buildPronunciationOptions(): List<AuxChoiceOption> {
+            val pronPrefs = activity.pluginPreferences("japanese_pronunciation", Context.MODE_PRIVATE)
+            val offlinePronReady = pronPrefs.getBoolean("enabled", true) ||
+                pronPrefs.getBoolean("korean_enabled", true) ||
+                pronPrefs.getBoolean("cantonese_$currentId", false)
+            val loadedCounts = com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.loadedLineCounts(activity, currentId, isPronunciation = true)
+            val hasAmpp = hasAmppTrack(isPronunciation = true)
+            val amppLoaded = loadedCounts[com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP] ?: 0
+            val qqInfo = platformStatusInfo(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.QQ, isPronunciation = true)
+            val neInfo = platformStatusInfo(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.NETEASE, isPronunciation = true)
+            val kgInfo = platformStatusInfo(com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.KUGOU, isPronunciation = true)
+            val offlineLoaded = loadedCounts[com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.OFFLINE] ?: 0
+
+            return listOf(
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP,
+                    title = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP,
+                    badgeText = when {
+                        amppLoaded > 0 -> "已加载 $amppLoaded 句"
+                        hasAmpp -> "有发音"
+                        else -> "无发音"
+                    },
+                    badgeColor = when {
+                        amppLoaded > 0 -> 0xFF30D158.toInt()
+                        hasAmpp -> 0xFF0A84FF.toInt()
+                        else -> 0xFF8E8E93.toInt()
+                    },
+                    badgeBg = when {
+                        amppLoaded > 0 -> 0x2630D158
+                        hasAmpp -> 0x260A84FF
+                        else -> 0x268E8E93
+                    },
+                    detail = "",
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.QQ,
+                    title = "QQ音乐",
+                    badgeText = qqInfo.badgeText,
+                    badgeColor = qqInfo.badgeColor,
+                    badgeBg = qqInfo.badgeBg,
+                    detail = qqInfo.detailText,
+                    keepPickerOpenAndRun = { redrawPicker ->
+                        showPlatformAuxDetailDialog(
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.QQ,
+                            isPronunciation = true,
+                            redrawPicker,
+                        )
+                    },
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.NETEASE,
+                    title = "网易云音乐",
+                    badgeText = neInfo.badgeText,
+                    badgeColor = neInfo.badgeColor,
+                    badgeBg = neInfo.badgeBg,
+                    detail = neInfo.detailText,
+                    keepPickerOpenAndRun = { redrawPicker ->
+                        showPlatformAuxDetailDialog(
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.NETEASE,
+                            isPronunciation = true,
+                            redrawPicker,
+                        )
+                    },
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.KUGOU,
+                    title = "酷狗音乐",
+                    badgeText = kgInfo.badgeText,
+                    badgeColor = kgInfo.badgeColor,
+                    badgeBg = kgInfo.badgeBg,
+                    detail = kgInfo.detailText,
+                    keepPickerOpenAndRun = { redrawPicker ->
+                        showPlatformAuxDetailDialog(
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.KUGOU,
+                            isPronunciation = true,
+                            redrawPicker,
+                        )
+                    },
+                ),
+                AuxChoiceOption(
+                    value = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.OFFLINE,
+                    title = "机翻",
+                    badgeText = when {
+                        offlineLoaded > 0 -> "已补 $offlineLoaded 句"
+                        !offlinePronReady -> "未开启"
+                        else -> "可用·未触发"
+                    },
+                    badgeColor = when {
+                        offlineLoaded > 0 -> 0xFF30D158.toInt()
+                        !offlinePronReady -> 0xFFFF9F0A.toInt()
+                        else -> 0xFF0A84FF.toInt()
+                    },
+                    badgeBg = when {
+                        offlineLoaded > 0 -> 0x2630D158
+                        !offlinePronReady -> 0x26FF9F0A
+                        else -> 0x260A84FF
+                    },
+                    detail = if (offlinePronReady) "" else "本地注音开关均已关闭",
+                ),
+            )
+        }
+
+        redraw = {
+            val transPref = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.translationSource(activity, currentId)
+            val pronPref = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.pronunciationSource(activity, currentId)
+            val effectiveTrans = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.resolveEffectiveTranslationSource(activity, currentId)
+            val effectivePron = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.resolveEffectivePronunciationSource(activity, currentId)
+            val saved = com.tcrrry.lyrics.engine.hook.SavedSongTranslationStore.read(activity, currentId)
+            val snapshot = com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.inspect(activity, currentId)
+            val transItem = snapshot.items.firstOrNull { it.title == "译文装载" }
+            val pronItem = snapshot.items.firstOrNull { it.title == "发音装载" }
+
+            songLine.text = "${currentSong?.title.orEmpty()} · ${currentSong?.artist.orEmpty()}\n${snapshot.sourceDescription}"
+            summaryLine.text = snapshot.summaryLine()
+            summaryLine.setTextColor(
+                if (snapshot.failureReasons.isNotEmpty() && snapshot.needsTranslationLines > 0 && snapshot.translatedLines == 0) {
+                    0xFFFF453A.toInt()
+                } else {
+                    colors.text
+                },
+            )
+            reloadBtn.isEnabled = currentId > 0L
+            reloadBtn.alpha = if (reloadBtn.isEnabled) 1f else .45f
+
+            val autoCrossSource = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.autoCrossSourceSupplement(activity)
+
+            cardsBox.removeAllViews()
+            val glassFill = if (colors.dark) 0x22FFFFFF else 0xB8FFFFFF.toInt()
+            val glassStroke = if (colors.dark) 0x36FFFFFF else 0x1F000000
+
+            // Card 1: 译文（合并装载检测 + 来源调整）
+            val transCount = if (snapshot.hasDocument && snapshot.needsTranslationLines > 0) {
+                "${snapshot.translatedLines}/${snapshot.needsTranslationLines}"
+            } else ""
+            val (transBadgeText, transBadgeColor, transBadgeBg) = auxHealthBadge(transItem?.status, transCount)
+            val transStrategyText = if (transPref == null) {
+                val activeLabel = effectiveTrans?.let {
+                    if (it == com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP) {
+                        com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.detailedAmppLabel(activity, currentId, isPronunciation = false)
+                    } else {
+                        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(it, false)
+                    }
+                } ?: "未命中"
+                "自动 · $activeLabel"
+            } else {
+                val manualLabel = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(transPref, false)
+                val savedNote = if (transPref == com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.API_SAVED && saved != null) {
+                    " · ${saved.entries.size} 句"
+                } else ""
+                "手动 · $manualLabel$savedNote"
+            }
+            val transDetailText = if (!snapshot.hasDocument ||
+                transItem?.status == com.tcrrry.lyrics.engine.hook.AuxCheckStatus.FAILED ||
+                transItem?.status == com.tcrrry.lyrics.engine.hook.AuxCheckStatus.PARTIAL
+            ) {
+                transItem?.detail ?: "尚未检测到译文"
+            } else ""
+
+            val transCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                background = shape(activity, glassFill, 14, glassStroke)
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Button)
+                isClickable = true
+                isFocusable = true
+                isEnabled = currentId > 0L
+                alpha = if (isEnabled) 1f else .5f
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(title(activity, "译文", 15f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(statusPill(activity, transBadgeText, transBadgeColor, transBadgeBg))
+                    addView(
+                        label(activity, "›", 20f, colors.muted).apply {
+                            gravity = Gravity.CENTER
+                        },
+                        LinearLayout.LayoutParams(dp(activity, 20), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginStart = dp(activity, 6)
+                        },
+                    )
+                })
+                addView(label(activity, transStrategyText, 12.5f, colors.text), fullMargin(activity, 4))
+                if (transDetailText.isNotBlank()) {
+                    addView(label(activity, transDetailText, 12f, colors.secondary), fullMargin(activity, 4))
+                }
+                setOnClickListener {
+                    if (!isEnabled) return@setOnClickListener
+                    showAuxiliaryChoicePicker(
+                        activity = activity,
+                        heading = "选择译文来源",
+                        isPronunciation = false,
+                        songTitle = currentSong?.title.orEmpty(),
+                        selectedProvider = { com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.translationSource(activity, currentId) },
+                        effectiveProvider = {
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.resolveEffectiveTranslationSource(activity, currentId)
+                        },
+                        optionsProvider = ::buildTranslationOptions,
+                        effectiveLabelOverride = { eff ->
+                            if (eff == com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP) {
+                                com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.detailedAmppLabel(activity, currentId, isPronunciation = false)
+                            } else com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(eff, false)
+                        },
+                        registerLiveUpdate = { listener -> activePickerRedraw = listener },
+                        onToggleAuto = { auto ->
+                            val currentEffective = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.resolveEffectiveTranslationSource(activity, currentId)
+                            val res = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setAutoTranslation(activity, currentId, auto, currentEffective)
+                            val msg = if (auto) {
+                                "译文已设为：自动"
+                            } else {
+                                "译文已设为手动：${com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(res, false)}"
+                            }
+                            applyAuxiliaryChange(msg)
+                        },
+                        onPickManual = { chosen ->
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setTranslationSource(activity, currentId, chosen)
+                            applyAuxiliaryChange(
+                                "译文已设为：${com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(chosen, false)}",
+                            )
+                        },
+                    )
+                }
+            }
+            cardsBox.addView(transCard, fullMargin(activity, 0))
+
+            // Card 2: 发音（合并装载检测 + 来源调整）
+            val pronCount = if (snapshot.hasDocument && snapshot.totalLines > 0) {
+                "${snapshot.pronunciationLines}/${snapshot.totalLines}"
+            } else ""
+            val (pronBadgeText, pronBadgeColor, pronBadgeBg) = auxHealthBadge(pronItem?.status, pronCount)
+            val pronStrategyText = if (pronPref == null) {
+                val activeLabel = effectivePron?.let {
+                    if (it == com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP) {
+                        com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.detailedAmppLabel(activity, currentId, isPronunciation = true)
+                    } else {
+                        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(it, true)
+                    }
+                } ?: "未命中"
+                "自动 · $activeLabel"
+            } else {
+                val manualLabel = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(pronPref, true)
+                "手动 · $manualLabel"
+            }
+            val pronDetailText = if (!snapshot.hasDocument ||
+                pronItem?.status == com.tcrrry.lyrics.engine.hook.AuxCheckStatus.FAILED ||
+                pronItem?.status == com.tcrrry.lyrics.engine.hook.AuxCheckStatus.PARTIAL
+            ) {
+                pronItem?.detail ?: "尚未检测到发音"
+            } else ""
+
+            val pronCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(activity, 13), dp(activity, 11), dp(activity, 13), dp(activity, 11))
+                background = shape(activity, glassFill, 14, glassStroke)
+                SettingsGlassMaterial.mark(this, SettingsGlassKind.Button)
+                isClickable = true
+                isFocusable = true
+                isEnabled = currentId > 0L
+                alpha = if (isEnabled) 1f else .5f
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(title(activity, "发音", 15f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(statusPill(activity, pronBadgeText, pronBadgeColor, pronBadgeBg))
+                    addView(
+                        label(activity, "›", 20f, colors.muted).apply {
+                            gravity = Gravity.CENTER
+                        },
+                        LinearLayout.LayoutParams(dp(activity, 20), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginStart = dp(activity, 6)
+                        },
+                    )
+                })
+                addView(label(activity, pronStrategyText, 12.5f, colors.text), fullMargin(activity, 4))
+                if (pronDetailText.isNotBlank()) {
+                    addView(label(activity, pronDetailText, 12f, colors.secondary), fullMargin(activity, 4))
+                }
+                setOnClickListener {
+                    if (!isEnabled) return@setOnClickListener
+                    showAuxiliaryChoicePicker(
+                        activity = activity,
+                        heading = "选择发音来源",
+                        isPronunciation = true,
+                        songTitle = currentSong?.title.orEmpty(),
+                        selectedProvider = { com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.pronunciationSource(activity, currentId) },
+                        effectiveProvider = {
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.resolveEffectivePronunciationSource(activity, currentId)
+                        },
+                        optionsProvider = ::buildPronunciationOptions,
+                        effectiveLabelOverride = { eff ->
+                            if (eff == com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.AMPP) {
+                                com.tcrrry.lyrics.engine.hook.AuxiliaryLoadDiagnostics.detailedAmppLabel(activity, currentId, isPronunciation = true)
+                            } else com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(eff, true)
+                        },
+                        registerLiveUpdate = { listener -> activePickerRedraw = listener },
+                        onToggleAuto = { auto ->
+                            val currentEffective = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.resolveEffectivePronunciationSource(activity, currentId)
+                            val res = com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setAutoPronunciation(activity, currentId, auto, currentEffective)
+                            val msg = if (auto) {
+                                "发音已设为：自动"
+                            } else {
+                                "发音已设为手动：${com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(res, true)}"
+                            }
+                            applyAuxiliaryChange(msg)
+                        },
+                        onPickManual = { chosen ->
+                            com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setPronunciationSource(activity, currentId, chosen)
+                            applyAuxiliaryChange(
+                                "发音已设为：${com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.label(chosen, true)}",
+                            )
+                        },
+                    )
+                }
+            }
+            cardsBox.addView(pronCard, fullMargin(activity, 8))
+
+            // Bottom compact toggle: 自动用其他源补齐
+            val autoCrossRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(
+                    binaryChoice(activity, "自动用其他源补齐", autoCrossSource) { enabled ->
+                        com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.setAutoCrossSourceSupplement(activity, enabled)
+                        applyAuxiliaryChange(
+                            if (enabled) "已开启自动用其他源补齐"
+                            else "已关闭自动用其他源补齐",
+                        )
+                    }.apply {
+                        textSize = 13f
+                        minimumHeight = dp(activity, 38)
+                        setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 10), dp(activity, 7))
+                    },
+                )
+                addView(
+                    label(
+                        activity,
+                        if (autoCrossSource) "AM++ / QQ / 网易云 / 酷狗 → API → 机翻"
+                        else "仅用当前或手动来源",
+                        11f,
+                        colors.muted,
+                    ).apply {
+                        setPadding(dp(activity, 4), 0, dp(activity, 4), 0)
+                    },
+                    fullMargin(activity, 3),
+                )
+            }
+            cardsBox.addView(autoCrossRow, fullMargin(activity, 10))
+        }
+
+        reloadBtn.setOnClickListener {
+            if (currentId <= 0L) {
+                toast(activity, "请先播放歌曲后重试")
+                return@setOnClickListener
+            }
+            summaryLine.text = "正在重新装载当前歌曲的译文和发音…"
+            summaryLine.setTextColor(colors.secondary)
+            applyAuxiliaryChange(msg = null)
+        }
+
+        val songSub = CurrentLyricsSourceStatus.subscribeSongChanges { nextSong ->
+            uiHandler.post {
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
+                val nextId = nextSong?.appleMusicId ?: 0L
+                if (nextId != currentId || nextSong?.title != currentSong?.title) {
+                    currentId = nextId
+                    currentSong = nextSong
+                    discovered = emptyMap()
+                    browseCompleted = false
+                    browseError = null
+                    probingPlatforms = false
+                    redraw()
+                    activePickerRedraw?.invoke()
+                    activeDetailRedraw?.invoke()
+                    if (currentId > 0L) fetchPlatformAvailability()
+                }
+            }
+        }
+        val appliedSub = CurrentLyricsSourceStatus.subscribeAppliedChanges { appliedId ->
+            uiHandler.post {
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
+                if (appliedId == currentId) {
+                    redraw()
+                    activePickerRedraw?.invoke()
+                    activeDetailRedraw?.invoke()
+                }
+            }
+        }
+
+        dialog.setOnDismissListener {
+            songSub.close()
+            appliedSub.close()
+            browseWorker.shutdownNow()
+        }
+        redraw()
+        dialog.show()
+        fetchPlatformAvailability()
     }
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -4759,41 +7435,6 @@ internal object TcrrryLyricsSettingsUi {
             onChanged()
         }
         body.addView(pairedActions(activity, reset, save), fullMargin(activity, 12))
-        dialog.show()
-    }
-
-    private fun showHistory(activity: Activity, id: Long, song: CurrentSongDetails?, refreshPage: () -> Unit) {
-        val history = TcrrryLyricsHistory.entries(activity, id).asReversed()
-        if (history.isEmpty()) { toast(activity, "还没有匹配历史"); return }
-        val body = card(activity).apply {
-            addView(title(activity, "匹配历史", 20f))
-            addView(label(activity, "${song?.title.orEmpty()} · 选择版本可查看歌词预览", 12f, SettingsUiTheme.colors(activity).secondary))
-        }
-        val dialog = bubbleDialog(activity, body, compact = true)
-        history.forEach { result ->
-            body.addView(action(activity, "${result.source} · ${result.title.ifBlank { song?.title.orEmpty() }}") {
-                dialog.dismiss()
-                val preview = com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.preview(result,
-                    com.tcrrry.lyrics.engine.lyrics.LyricsPreference.hideOpeningCredits(activity))
-                val detail = card(activity).apply {
-                    addView(title(activity, result.title.ifBlank { song?.title.orEmpty() }, 19f))
-                    addView(label(activity,
-                        "${result.artist} · ${result.durationMs / 1000} 秒 · " +
-                            (if (com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.hasWordTiming(result)) "逐字" else "逐行") +
-                            (if (result.translatedLyrics.isNotBlank()) " · 含平台译文" else "") +
-                            (if (result.romanizedLyrics.isNotBlank()) " · 含发音" else ""), 12f, SettingsUiTheme.colors(activity).secondary))
-                    addView(label(activity, preview, 13f, SettingsUiTheme.colors(activity).text), fullMargin(activity, 12))
-                }
-                val detailDialog = bubbleDialog(activity, detail)
-                detail.addView(action(activity, "选用此版本", emphasized = true) {
-                    TcrrryLyricsHistory.select(activity, id, result)
-                    CurrentLyricsSourceStatus.refresh(id)
-                    detailDialog.dismiss()
-                    refreshPage()
-                }, fullMargin(activity, 12))
-                detailDialog.show()
-            }, fullMargin(activity, 8))
-        }
         dialog.show()
     }
 

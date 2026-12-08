@@ -119,4 +119,14 @@ class NativeLyricsPreferencePolicyTest {
             true, null, untimedNative, false, "desktop-lyrics:QQ音乐", TtmlTimingMode.NON_WORD, false, nativeFirstOrder))
     }
 
+    @Test fun explicitAmppSelectionAllowsNativeToBeatCandidate() {
+        val line = "<tt><body><p>君</p></body></tt>"
+        val word = """<tt itunes:timing="Word"><body><p><span begin="1s" end="2s">君</span></p></body></tt>"""
+        val order = listOf("网易云音乐", "QQ音乐", LyricsSourceMenuPolicy.AMPP)
+        assertTrue(NativeLyricsPreferencePolicy.nativeBeatsCandidate(
+            true, LyricsSourceMenuPolicy.AMPP, line, "desktop-lyrics:网易云音乐", word, false, order))
+        assertTrue(NativeLyricsPreferencePolicy.nativeBeatsCandidate(
+            false, LyricsSourceMenuPolicy.NATIVE, line, "desktop-lyrics:QQ音乐", word, false, order))
+    }
+
 }

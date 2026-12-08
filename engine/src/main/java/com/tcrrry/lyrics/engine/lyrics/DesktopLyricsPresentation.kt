@@ -29,7 +29,7 @@ internal data class DesktopLyricsPresentation(
     }.joinToString(" · ")
 
     companion object {
-        private val marker = Regex("""<!--tcrrry-lyrics-v1 source=(QQ音乐|网易云音乐|LRCLIB|未知) word=(true|false) platform=(true|false) api=(true|false) offline=(true|false) roma=(true|false)(?: nativeRoma=(true|false) offlineRoma=(true|false)(?: primaryRoma=(true|false))?)?(?: romaLangs=([a-z,]*))?(?: estimated=(true|false))?-->""")
+        private val marker = Regex("""<!--tcrrry-lyrics-v1 source=(QQ音乐|网易云音乐|酷狗音乐|LRCLIB|未知) word=(true|false) platform=(true|false) api=(true|false) offline=(true|false) roma=(true|false)(?: nativeRoma=(true|false) offlineRoma=(true|false)(?: primaryRoma=(true|false))?)?(?: romaLangs=([a-z,]*))?(?: estimated=(true|false))?-->""")
 
         fun fromTtml(ttml: String): DesktopLyricsPresentation? {
             val values = marker.find(ttml.take(2048))?.groupValues ?: return null

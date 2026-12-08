@@ -37,11 +37,13 @@ internal object LyricsCacheStorage {
     }
     fun clear(context: Context): Long = synchronized(lock) {
         revision.incrementAndGet()
+        TcrrryLyricsHistory.clearMemory(context)
         evict(files(context), 0L)
     }
     fun deleteSong(context: Context, appleMusicId: Long): Long = synchronized(lock) {
         if (appleMusicId > 0L) {
             revision.incrementAndGet()
+            TcrrryLyricsHistory.clearMemory(context, appleMusicId)
             FileAutoLyricsCache(automaticDirectory(context)).delete(appleMusicId)
             File(context.pluginFilesDir, "tcrrry-lyrics-history/$appleMusicId.json").delete()
         }

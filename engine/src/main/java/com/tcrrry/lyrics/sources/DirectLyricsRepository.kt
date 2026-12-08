@@ -102,32 +102,30 @@ class DirectLyricsRepository @JvmOverloads constructor(
         val items: List<SourceProbeItem>,
         val checkedAtMs: Long,
     )
-    private val identityCache = ConcurrentHashMap<String, ResolvedIdentity>()
-    private val artistAliasCache = ConcurrentHashMap<String, Set<String>>()
-    private val providerCooldown = ConcurrentHashMap<String, Long>()
     private val excludedRecords = ThreadLocal<Set<String>>()
 
     fun rematch(source: String, track: String, artist: String, album: String,
                 durationMs: Long, excluded: Set<String>): Result? {
         excludedRecords.set(excluded.toSet())
         try {
-            fun query(title: String, singer: String): Result? = when (source) {
-                "QQ音乐" -> queryQqMusic(title, singer, true, durationMs)
-                "网易云音乐" -> queryNetEase(title, singer, true, durationMs)
-                "LRCLIB" -> queryLrcLib(title, singer, durationMs)
+            fun query(title: String, singer: String, albumName: String): Result? = when (source) {
+                "QQ音乐" -> queryQqMusic(title, singer, true, durationMs, album = albumName)
+                "网易云音乐" -> queryNetEase(title, singer, true, durationMs, album = albumName)
+                "酷狗音乐" -> queryKugou(title, singer, durationMs)
                 else -> null
             }
-            val direct = query(track, artist)
+            val direct = query(track, artist, album)
             if (direct != null && direct.score >= MIN_ACCEPTABLE_SCORE) return direct
             val identity = resolveLocalizedIdentity(track, artist, album, durationMs) ?: return null
-            return query(identity.track, identity.artist)?.takeIf { it.score >= MIN_ACCEPTABLE_SCORE }
+            return query(identity.track, identity.artist, identity.album.ifBlank { album })
+                ?.takeIf { it.score >= MIN_ACCEPTABLE_SCORE }
         } finally { excludedRecords.remove() }
     }
 
     private fun providerKey(url: String): String = when {
         URL(url).host.endsWith("music.163.com") -> "netease"
         URL(url).host.endsWith("qq.com") -> "qq"
-        URL(url).host == "lrclib.net" -> "lrclib"
+        URL(url).host.endsWith("kugou.com") -> "kugou"
         else -> URL(url).host
     }
 
@@ -145,7 +143,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         }
     }
 
-    private val executor = com.tcrrry.lyrics.plugin.PluginExecutors.newFixedThreadPool(6) { runnable ->
+    private val executor = com.tcrrry.lyrics.plugin.PluginExecutors.newFixedThreadPool(8) { runnable ->
         Thread(runnable, "direct-lyrics").apply { isDaemon = true }
     }
 
@@ -156,7 +154,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         expectedDurationMs: Long = 0L,
         onPartial: (Result) -> Unit = {}
     ): Result {
-        val direct = resolveFromProviders(track, artist, expectedDurationMs, onCandidate = onPartial)
+        val direct = resolveFromProviders(track, artist, expectedDurationMs, album = album, onCandidate = onPartial)
         val current = (listOf(direct) + direct.alternatives).filter { isUsableLyrics(it.lyrics) }
         // A usable lyric is not proof that all providers found the correct identity.
         val incomplete = current.size < 3 || current.any(::needsEnrichment)
@@ -181,11 +179,17 @@ class DirectLyricsRepository @JvmOverloads constructor(
             "Lyrics identity bridge ${track.take(40)} / ${artist.take(32)} -> " +
                 "${identity.track.take(40)} / ${identity.artist.take(32)}"
         )
-        val retrySources = setOf("网易云音乐", "QQ音乐", "LRCLIB").filter { source ->
+        val retrySources = setOf("网易云音乐", "QQ音乐", "酷狗音乐").filter { source ->
             current.none { it.source == source } || current.any { it.source == source && needsEnrichment(it) }
         }.toSet()
-        val retried = resolveFromProviders(identity.track, identity.artist, expectedDurationMs,
-            retrySources, onCandidate = onPartial)
+        val retried = resolveFromProviders(
+            identity.track,
+            identity.artist,
+            expectedDurationMs,
+            retrySources,
+            album = identity.album.ifBlank { album },
+            onCandidate = onPartial,
+        )
         val combined = (current + retried + retried.alternatives)
             .filter { isUsableLyrics(it.lyrics) }
             .sortedByDescending(::rank).distinctBy { it.source }
@@ -194,7 +198,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
     }
 
     private fun resolveFromProviders(track: String, artist: String, expectedDurationMs: Long,
-                                     sources: Set<String> = setOf("网易云音乐", "QQ音乐", "LRCLIB"),
+                                     sources: Set<String> = setOf("网易云音乐", "QQ音乐", "酷狗音乐"),
+                                     album: String = "",
                                      onCandidate: (Result) -> Unit = {}): Result {
         val available = ConcurrentHashMap<String, Result>()
         val remember: (Result) -> Unit = { result ->
@@ -210,18 +215,20 @@ class DirectLyricsRepository @JvmOverloads constructor(
         val completion = ExecutorCompletionService<Result?>(executor)
         val futures = listOfNotNull(
             runCatching { completion.submit(Callable {
-                if ("LRCLIB" in sources) querySource("LRCLIB", track) { queryLrcLib(track, artist, expectedDurationMs) } else null
-            }) }.getOrNull(),
-            runCatching { completion.submit(Callable {
                 if ("QQ音乐" in sources) querySource("QQ", track) {
-                    queryQqMusic(track, artist, includeLyrics = true, expectedDurationMs, remember)
+                    queryQqMusic(track, artist, includeLyrics = true, expectedDurationMs, remember, album = album)
                 } else null
             }) }.getOrNull(),
             runCatching { completion.submit(Callable {
                 if ("网易云音乐" in sources) querySource("NetEase", track) {
-                    queryNetEase(track, artist, includeLyrics = true, expectedDurationMs, remember)
+                    queryNetEase(track, artist, includeLyrics = true, expectedDurationMs, remember, album = album)
                 } else null
-            }) }.getOrNull()
+            }) }.getOrNull(),
+            runCatching { completion.submit(Callable {
+                if ("酷狗音乐" in sources) querySource("Kugou", track) {
+                    queryKugou(track, artist, expectedDurationMs, remember)
+                } else null
+            }) }.getOrNull(),
         )
         if (futures.isEmpty()) return Result()
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(LYRICS_DEADLINE_MS)
@@ -294,6 +301,546 @@ class DirectLyricsRepository @JvmOverloads constructor(
         return best?.cover.orEmpty()
     }
 
+    fun fetchBestFromSource(
+        source: String,
+        track: String,
+        artist: String,
+        album: String = "",
+        expectedDurationMs: Long = 0L,
+    ): Result? {
+        if (track.isBlank()) return null
+        return runCatching {
+            rematch(source, track, artist, album, expectedDurationMs, emptySet())
+        }.getOrNull()
+    }
+
+    fun browseAllSources(
+        track: String,
+        artist: String,
+        album: String = "",
+        expectedDurationMs: Long = 0L,
+        limitPerSource: Int = 5,
+        forceRefresh: Boolean = false,
+        onSourceReady: (String, List<Result>) -> Unit = { _, _ -> },
+    ): Map<String, List<Result>> {
+        if (track.isBlank()) return emptyMap()
+        val cacheKey = "${normalize(track)}|${normalize(artist)}|${expectedDurationMs / 2_000L}"
+        val nowMs = System.currentTimeMillis()
+        if (!forceRefresh) {
+            browseCache[cacheKey]?.takeIf { nowMs - it.cachedAtMs <= BROWSE_CACHE_TTL_MS }?.let { cached ->
+                cached.results.forEach { (source, list) ->
+                    runCatching { onSourceReady(source, list) }
+                }
+                return cached.results
+            }
+        }
+        val collected = ConcurrentHashMap<String, List<Result>>()
+        val pool = Executors.newFixedThreadPool(3) { runnable ->
+            Thread(runnable, "browse-sources").apply { isDaemon = true }
+        }
+        try {
+            val futures = listOf(
+                pool.submit(Callable {
+                    val list = runCatching {
+                        browseQqCandidates(track, artist, album, expectedDurationMs, limitPerSource)
+                    }.getOrDefault(emptyList())
+                    collected["QQ音乐"] = list
+                    runCatching { onSourceReady("QQ音乐", list) }
+                }),
+                pool.submit(Callable {
+                    val list = runCatching {
+                        browseNetEaseCandidates(track, artist, album, expectedDurationMs, limitPerSource)
+                    }.getOrDefault(emptyList())
+                    collected["网易云音乐"] = list
+                    runCatching { onSourceReady("网易云音乐", list) }
+                }),
+                pool.submit(Callable {
+                    val list = runCatching {
+                        browseKugouCandidates(track, artist, expectedDurationMs, limitPerSource)
+                    }.getOrDefault(emptyList())
+                    collected["酷狗音乐"] = list
+                    runCatching { onSourceReady("酷狗音乐", list) }
+                }),
+            )
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12L)
+            futures.forEach { future ->
+                val remaining = deadline - System.nanoTime()
+                if (remaining > 0L) {
+                    runCatching { future.get(remaining, TimeUnit.NANOSECONDS) }
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        val snapshot = mapOf(
+            "QQ音乐" to collected["QQ音乐"].orEmpty(),
+            "网易云音乐" to collected["网易云音乐"].orEmpty(),
+            "酷狗音乐" to collected["酷狗音乐"].orEmpty(),
+        )
+        if (browseCache.size >= 24) {
+            browseCache.keys.firstOrNull()?.let(browseCache::remove)
+        }
+        browseCache[cacheKey] = CachedBrowse(nowMs, snapshot)
+        return snapshot
+    }
+
+    private fun browseQqCandidates(
+        track: String,
+        artist: String,
+        album: String,
+        expectedDurationMs: Long,
+        limit: Int,
+    ): List<Result> {
+        val headers = mapOf(
+            "Accept" to "application/json",
+            "Referer" to "https://y.qq.com/",
+            "User-Agent" to USER_AGENT,
+        )
+        val rawItems = mutableListOf<Pair<String, JSONObject>>()
+        for (plan in searchPlans(track, artist).take(2)) {
+            val (songs, _) = searchQqSongs(plan.query, maxOf(15, searchResultLimit(plan.track)), headers)
+            if (songs.length() > 0) {
+                for (i in 0 until songs.length()) songs.optJSONObject(i)?.let { rawItems += plan.track to it }
+                break
+            }
+        }
+        fun scoreQqBatch(
+            items: List<Pair<String, JSONObject>>,
+            qArtist: String,
+            qAlbum: String,
+        ): List<Pair<JSONObject, Int>> {
+            val uniqueMap = LinkedHashMap<String, Pair<String, JSONObject>>()
+            for ((chosenTrack, item) in items) {
+                val mid = item.optString("songmid")
+                val songId = item.optLong("songid", 0L)
+                if (mid.isBlank() || mid == "0" || songId <= 0L) continue
+                uniqueMap.putIfAbsent(mid, chosenTrack to item)
+            }
+            val list = uniqueMap.values.toList()
+            val albumMatches = if (expectedDurationMs > 0L && qAlbum.isNotBlank()) {
+                list.count { (_, item) ->
+                    val name = item.optString("songname").ifBlank { item.optString("songorig") }
+                    val singers = item.optJSONArray("singer").joinNames("name")
+                    val candAlbum = item.optString("albumname")
+                    val durationMs = item.optLong("interval", 0L) * 1000L
+                    versionTags(name) == versionTags(track) &&
+                        albumIdentityMatchScore(track, qArtist, qAlbum, name, singers, candAlbum,
+                            expectedDurationMs, durationMs, uniqueDurationMatch = true) > 0
+                } == 1
+            } else false
+            return list.mapIndexed { i, (chosenTrack, item) ->
+                val name = item.optString("songname").ifBlank { item.optString("songorig") }
+                val singers = item.optJSONArray("singer").joinNames("name")
+                val candAlbum = item.optString("albumname")
+                val durationMs = item.optLong("interval", 0L) * 1000L
+                val albumScore = if (versionTags(name) == versionTags(track)) {
+                    albumIdentityMatchScore(track, qArtist, qAlbum, name, singers, candAlbum,
+                        expectedDurationMs, durationMs, uniqueDurationMatch = albumMatches)
+                } else 0
+                val baseScore = maxOf(
+                    platformMatchScore(track, artist, name, singers, expectedDurationMs, durationMs),
+                    platformMatchScore(chosenTrack, artist, name, singers, expectedDurationMs, durationMs),
+                    platformMatchScore(chosenTrack, qArtist, name, singers, expectedDurationMs, durationMs),
+                    rankedSearchFallbackScore(chosenTrack, qArtist, name, singers, expectedDurationMs, durationMs, i),
+                    albumScore,
+                )
+                item to (baseScore + if (i < 5) (5 - i) else 0)
+            }
+        }
+        var activeArtist = artist
+        var activeAlbum = album
+        var scored = scoreQqBatch(rawItems, activeArtist, activeAlbum).toMutableList()
+        if ((scored.maxOfOrNull { it.second } ?: 0) < 75 && expectedDurationMs > 0L) {
+            val identity = runCatching { resolveLocalizedIdentity(track, artist, album, expectedDurationMs) }.getOrNull()
+            if (identity != null) {
+                activeArtist = identity.artist.ifBlank { artist }
+                activeAlbum = identity.album.ifBlank { album }
+                val (idSongs, _) = searchQqSongs("${identity.track} $activeArtist".trim(), 15, headers)
+                for (i in 0 until idSongs.length()) idSongs.optJSONObject(i)?.let { rawItems += identity.track to it }
+            }
+            val cleanAlbum = coreAlbum(activeAlbum)
+            val queryArtist = activeArtist.ifBlank { artist }
+            if (queryArtist.isNotBlank() && cleanAlbum.isNotBlank()) {
+                val (albSongs, _) = searchQqSongs("$queryArtist $cleanAlbum", 20, headers)
+                for (i in 0 until albSongs.length()) albSongs.optJSONObject(i)?.let { rawItems += track to it }
+            }
+            if (rawItems.isNotEmpty()) {
+                scored = scoreQqBatch(rawItems, queryArtist, activeAlbum).toMutableList()
+            }
+        }
+        if (scored.isEmpty()) return emptyList()
+        val picks = scored.distinctBy { it.first.optString("songmid") }.sortedByDescending { it.second }.take(limit)
+        if (picks.isEmpty()) return emptyList()
+        val detailPool = Executors.newFixedThreadPool(minOf(3, picks.size)) { r ->
+            Thread(r, "qq-browse-detail").apply { isDaemon = true }
+        }
+        return try {
+            val futures = picks.map { (song, score) ->
+                detailPool.submit(Callable<Result?> {
+                    val songId = song.optLong("songid", 0L)
+                    val songMid = song.optString("songmid")
+                    val albumMid = song.optString("albummid")
+                    val albumId = song.optLong("albumid", 0L)
+                    val cover = when {
+                        albumMid.isNotBlank() && !albumMid.all(Char::isDigit) ->
+                            "https://y.gtimg.cn/music/photo_new/T002R800x800M000$albumMid.jpg"
+                        albumId > 0L ->
+                            "https://y.gtimg.cn/music/photo/album_500/${albumId % 100}/500_albumpic_${albumId}_0.jpg"
+                        else -> ""
+                    }
+                    val richLyrics = runCatching { queryQqRichLyrics(songId, headers, track, song) }.getOrNull()
+                    if (richLyrics != null && isUsableLyrics(richLyrics.lineLyrics)) {
+                        completeQqLyrics(
+                            Result(
+                                lyrics = richLyrics.lineLyrics,
+                                translatedLyrics = richLyrics.translatedLyrics,
+                                wordLyrics = richLyrics.wordLyrics,
+                                romanizedLyrics = richLyrics.romanizedLyrics,
+                                romanizedWordLyrics = richLyrics.romanizedWordLyrics,
+                                durationMs = song.optLong("interval", 0L) * 1000L,
+                                cover = cover,
+                                source = "QQ音乐",
+                                recordId = songMid,
+                                title = song.optString("songname"),
+                                album = song.optString("albumname"),
+                                artist = song.optJSONArray("singer").joinNames("name"),
+                                score = score + 5,
+                            ),
+                        )
+                    } else {
+                        val lyricUrl = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg" +
+                            "?songmid=${encode(songMid)}&format=json&nobase64=1&trans=1"
+                        val lyricRoot = runCatching { parseJsonFlexible(getBytes(lyricUrl, headers)) }.getOrNull()
+                        val lyrics = lyricRoot?.optString("lyric")?.let(::unescapeHtml).orEmpty()
+                        if (!isUsableLyrics(lyrics) || isTitleOnlyLyrics(lyrics, track)) null
+                        else Result(
+                            lyrics = lyrics,
+                            translatedLyrics = unescapeHtml(lyricRoot?.optString("trans").orEmpty()),
+                            romanizedLyrics = runCatching {
+                                decodeQqRomanizedTrack(lyricRoot?.optString("roma").orEmpty())
+                            }.getOrDefault(""),
+                            durationMs = song.optLong("interval", 0L) * 1000L,
+                            cover = cover,
+                            source = "QQ音乐",
+                            recordId = songMid,
+                            title = song.optString("songname"),
+                            album = song.optString("albumname"),
+                            artist = song.optJSONArray("singer").joinNames("name"),
+                            score = score + 5,
+                        )
+                    }
+                })
+            }
+            futures.mapNotNull { runCatching { it.get(7L, TimeUnit.SECONDS) }.getOrNull() }
+                .sortedByDescending(::rank)
+        } finally {
+            detailPool.shutdownNow()
+        }
+    }
+
+    private fun browseNetEaseCandidates(
+        track: String,
+        artist: String,
+        album: String,
+        expectedDurationMs: Long,
+        limit: Int,
+    ): List<Result> {
+        val headers = mapOf(
+            "Accept" to "application/json",
+            "Referer" to "https://music.163.com/",
+            "User-Agent" to USER_AGENT,
+        )
+        val rawItems = mutableListOf<Pair<String, JSONObject>>()
+        for (plan in searchPlans(track, artist).take(2)) {
+            val root = runCatching { searchNetEase(plan.query, type = 1, limit = 15) }.getOrNull() ?: continue
+            val parsed = netEaseSongs(root)
+            if (parsed.length() > 0) {
+                for (i in 0 until parsed.length()) parsed.optJSONObject(i)?.let { rawItems += plan.track to it }
+                break
+            }
+        }
+        fun scoreNeBatch(
+            items: List<Pair<String, JSONObject>>,
+            qArtist: String,
+            qAlbum: String,
+        ): List<Pair<JSONObject, Int>> {
+            val uniqueMap = LinkedHashMap<Long, Pair<String, JSONObject>>()
+            for ((chosenTrack, item) in items) {
+                val id = item.optLong("id", 0L)
+                if (id <= 0L) continue
+                uniqueMap.putIfAbsent(id, chosenTrack to item)
+            }
+            val list = uniqueMap.values.toList()
+            val albumMatches = if (expectedDurationMs > 0L && qAlbum.isNotBlank()) {
+                list.count { (_, item) ->
+                    val name = item.optString("name")
+                    val artists = (item.optJSONArray("artists") ?: item.optJSONArray("ar")).joinNames("name")
+                    val candAlbum = (item.optJSONObject("album") ?: item.optJSONObject("al"))?.optString("name").orEmpty()
+                    val durationMs = item.optLong("duration", item.optLong("dt", 0L))
+                    versionTags(name) == versionTags(track) &&
+                        albumIdentityMatchScore(track, qArtist, qAlbum, name, artists, candAlbum,
+                            expectedDurationMs, durationMs, uniqueDurationMatch = true) > 0
+                } == 1
+            } else false
+            return list.mapIndexed { i, (chosenTrack, item) ->
+                val name = item.optString("name")
+                val artists = (item.optJSONArray("artists") ?: item.optJSONArray("ar")).joinNames("name")
+                val candAlbum = (item.optJSONObject("album") ?: item.optJSONObject("al"))?.optString("name").orEmpty()
+                val durationMs = item.optLong("duration", item.optLong("dt", 0L))
+                val albumScore = if (versionTags(name) == versionTags(track)) {
+                    albumIdentityMatchScore(track, qArtist, qAlbum, name, artists, candAlbum,
+                        expectedDurationMs, durationMs, uniqueDurationMatch = albumMatches)
+                } else 0
+                val baseScore = maxOf(
+                    platformMatchScore(track, artist, name, artists, expectedDurationMs, durationMs),
+                    platformMatchScore(chosenTrack, artist, name, artists, expectedDurationMs, durationMs),
+                    platformMatchScore(chosenTrack, qArtist, name, artists, expectedDurationMs, durationMs),
+                    rankedSearchFallbackScore(chosenTrack, qArtist, name, artists, expectedDurationMs, durationMs, i),
+                    albumScore,
+                )
+                item to (baseScore + if (i < 5) (5 - i) else 0)
+            }
+        }
+        var activeArtist = artist
+        var activeAlbum = album
+        var scored = scoreNeBatch(rawItems, activeArtist, activeAlbum).toMutableList()
+        if ((scored.maxOfOrNull { it.second } ?: 0) < 75 && expectedDurationMs > 0L) {
+            val identity = runCatching { resolveLocalizedIdentity(track, artist, album, expectedDurationMs) }.getOrNull()
+            if (identity != null) {
+                activeArtist = identity.artist.ifBlank { artist }
+                activeAlbum = identity.album.ifBlank { album }
+                val root = runCatching { searchNetEase("${identity.track} $activeArtist".trim(), type = 1, limit = 15) }.getOrNull()
+                if (root != null) {
+                    val parsed = netEaseSongs(root)
+                    for (i in 0 until parsed.length()) parsed.optJSONObject(i)?.let { rawItems += identity.track to it }
+                }
+            }
+            val cleanAlbum = coreAlbum(activeAlbum)
+            val queryArtist = activeArtist.ifBlank { artist }
+            if (queryArtist.isNotBlank() && cleanAlbum.isNotBlank()) {
+                val root = runCatching { searchNetEase("$queryArtist $cleanAlbum", type = 1, limit = 20) }.getOrNull()
+                if (root != null) {
+                    val parsed = netEaseSongs(root)
+                    for (i in 0 until parsed.length()) parsed.optJSONObject(i)?.let { rawItems += track to it }
+                }
+            }
+            if (rawItems.isNotEmpty()) {
+                scored = scoreNeBatch(rawItems, queryArtist, activeAlbum).toMutableList()
+            }
+        }
+        if (scored.isEmpty()) return emptyList()
+        val picks = scored.distinctBy { it.first.optLong("id", 0L) }.sortedByDescending { it.second }.take(limit)
+        if (picks.isEmpty()) return emptyList()
+        val detailPool = Executors.newFixedThreadPool(minOf(3, picks.size)) { r ->
+            Thread(r, "ne-browse-detail").apply { isDaemon = true }
+        }
+        return try {
+            val futures = picks.map { (song, score) ->
+                detailPool.submit(Callable<Result?> {
+                    val songId = song.optLong("id", 0L)
+                    val lyricRoot = fetchNetEaseLyricJson(songId, headers) ?: return@Callable null
+                    val wordLyrics = netEaseWordLyrics(lyricRoot)
+                    val lyrics = netEaseLineLyrics(lyricRoot, wordLyrics)
+                    if (!isUsableLyrics(lyrics)) return@Callable null
+                    val album = song.optJSONObject("album") ?: song.optJSONObject("al")
+                    Result(
+                        lyrics = lyrics,
+                        translatedLyrics = netEaseTranslatedLyrics(lyricRoot),
+                        romanizedLyrics = netEaseRomanizedLyrics(lyricRoot),
+                        romanizedWordLyrics = netEaseRomanizedWordLyrics(lyricRoot),
+                        wordLyrics = wordLyrics,
+                        durationMs = song.optLong("duration", song.optLong("dt", 0L)),
+                        cover = album?.optString("picUrl").orEmpty(),
+                        source = "网易云音乐",
+                        recordId = songId.toString(),
+                        title = song.optString("name"),
+                        album = album?.optString("name").orEmpty(),
+                        artist = (song.optJSONArray("artists") ?: song.optJSONArray("ar")).joinNames("name"),
+                        score = score + 5,
+                    )
+                })
+            }
+            futures.mapNotNull { runCatching { it.get(7L, TimeUnit.SECONDS) }.getOrNull() }
+                .sortedByDescending(::rank)
+        } finally {
+            detailPool.shutdownNow()
+        }
+    }
+
+    private fun searchKugouCandidates(
+        track: String,
+        artist: String,
+        expectedDurationMs: Long,
+    ): List<Pair<JSONObject, Int>> {
+        val headers = mapOf(
+            "Accept" to "application/json",
+            "User-Agent" to USER_AGENT,
+        )
+        val queries = buildList {
+            val variants = searchTrackVariants(track)
+            if (artist.isNotBlank()) {
+                variants.forEach { v -> add("$artist - $v") }
+                variants.forEach { v -> add("$v $artist") }
+            } else {
+                variants.forEach { v -> add(v) }
+            }
+        }.distinct().take(4)
+
+        var rawCandidates = JSONArray()
+        for (q in queries) {
+            val urls = buildList {
+                if (expectedDurationMs > 0L) {
+                    add("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encode(q)}&duration=$expectedDurationMs")
+                }
+                add("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encode(q)}")
+            }
+            for (url in urls) {
+                val list = runCatching {
+                    JSONObject(getText(url, headers)).optJSONArray("candidates")
+                }.getOrNull()
+                if (list != null && list.length() > 0) {
+                    rawCandidates = list
+                    break
+                }
+            }
+            if (rawCandidates.length() > 0) break
+        }
+        if (rawCandidates.length() == 0) return emptyList()
+
+        val seenIds = HashSet<String>()
+        val scored = mutableListOf<Pair<JSONObject, Int>>()
+        for (i in 0 until rawCandidates.length()) {
+            val item = rawCandidates.optJSONObject(i) ?: continue
+            val id = item.optString("id").trim()
+            val accesskey = item.optString("accesskey").trim()
+            if (id.isBlank() || accesskey.isBlank() || !seenIds.add(id)) continue
+            val song = item.optString("song").ifBlank { track }
+            val singer = item.optString("singer")
+            if (versionTags(song) != versionTags(track)) continue
+            val candDurationMs = item.optLong("duration", 0L)
+            val baseScore = maxOf(
+                platformMatchScore(track, artist, song, singer, expectedDurationMs, candDurationMs),
+                rankedSearchFallbackScore(track, artist, song, singer, expectedDurationMs, candDurationMs, i),
+            )
+            val wordBonus = if (item.optInt("krctype", 0) == 2) 3 else 0
+            scored += item to (baseScore + wordBonus)
+        }
+        return scored.sortedByDescending { it.second }
+    }
+
+    private fun downloadKugouResult(
+        item: JSONObject,
+        score: Int,
+        track: String,
+    ): Result? {
+        val id = item.optString("id").trim()
+        val accesskey = item.optString("accesskey").trim()
+        if (id.isBlank() || accesskey.isBlank()) return null
+        val headers = mapOf(
+            "Accept" to "application/json",
+            "User-Agent" to USER_AGENT,
+        )
+        val url = "https://lyrics.kugou.com/download?ver=1&client=pc&id=${encode(id)}" +
+            "&accesskey=${encode(accesskey)}&fmt=krc&charset=utf8"
+        val root = runCatching { JSONObject(getText(url, headers)) }.getOrNull() ?: return null
+        val content = root.optString("content").trim()
+        if (content.isBlank()) return null
+        val fmt = root.optString("fmt", "krc").lowercase(Locale.ROOT)
+        val parsed = if (fmt == "lrc") {
+            val decoded = runCatching {
+                String(java.util.Base64.getDecoder().decode(content), Charsets.UTF_8)
+            }.getOrDefault("")
+            KugouKrcDecoder.ParsedKrc(lineLyrics = decoded)
+        } else {
+            runCatching { KugouKrcDecoder.decodeAndParse(content) }.getOrElse {
+                val plain = runCatching {
+                    String(java.util.Base64.getDecoder().decode(content), Charsets.UTF_8)
+                }.getOrDefault("")
+                KugouKrcDecoder.parse(plain)
+            }
+        }
+        if (!isUsableLyrics(parsed.lineLyrics) || isTitleOnlyLyrics(parsed.lineLyrics, track)) return null
+        return Result(
+            lyrics = parsed.lineLyrics,
+            translatedLyrics = parsed.translatedLyrics,
+            wordLyrics = parsed.wordLyrics,
+            romanizedLyrics = parsed.romanizedLyrics,
+            romanizedWordLyrics = parsed.romanizedWordLyrics,
+            durationMs = item.optLong("duration", 0L),
+            source = "酷狗音乐",
+            recordId = id,
+            title = item.optString("song").ifBlank { track },
+            artist = item.optString("singer"),
+            score = score + 5,
+        )
+    }
+
+    private fun browseKugouCandidates(
+        track: String,
+        artist: String,
+        expectedDurationMs: Long,
+        limit: Int,
+    ): List<Result> {
+        val picks = searchKugouCandidates(track, artist, expectedDurationMs).take(limit)
+        if (picks.isEmpty()) return emptyList()
+        val detailPool = Executors.newFixedThreadPool(minOf(3, picks.size)) { r ->
+            Thread(r, "kg-browse-detail").apply { isDaemon = true }
+        }
+        return try {
+            val futures = picks.map { (item, score) ->
+                detailPool.submit(Callable<Result?> { downloadKugouResult(item, score, track) })
+            }
+            futures.mapNotNull { runCatching { it.get(7L, TimeUnit.SECONDS) }.getOrNull() }
+                .sortedByDescending(::rank)
+        } finally {
+            detailPool.shutdownNow()
+        }
+    }
+
+    private fun queryKugou(
+        track: String,
+        artist: String,
+        expectedDurationMs: Long = 0L,
+        onCandidate: (Result) -> Unit = {},
+    ): Result? {
+        val excluded = excludedRecords.get().orEmpty()
+        val ranked = searchKugouCandidates(track, artist, expectedDurationMs)
+            .filter { (item, score) ->
+                val id = item.optString("id").trim()
+                id.isNotBlank() && id !in excluded && score >= MIN_ACCEPTABLE_SCORE
+            }
+        if (ranked.isEmpty()) return null
+
+        var best: Result? = null
+        var firstItem: JSONObject? = null
+        var extraTried = 0
+        for ((item, score) in ranked.take(MAX_LYRIC_CANDIDATES_PER_QUERY)) {
+            if (firstItem != null) {
+                if (extraTried >= 3 || !sameRecording(
+                        firstItem.optString("song"),
+                        item.optString("song"),
+                        firstItem.optString("singer"),
+                        item.optString("singer"),
+                        firstItem.optLong("duration", 0L),
+                        item.optLong("duration", 0L),
+                        toleranceMs = 8_000L,
+                    )
+                ) {
+                    return best
+                }
+                extraTried++
+            }
+            val result = downloadKugouResult(item, score, track) ?: continue
+            onCandidate(result)
+            if (best == null || rank(result) > rank(best)) best = result
+            if (!isUsableLyrics(result.wordLyrics) || !needsEnrichment(result)) {
+                if (!needsEnrichment(result)) return best
+            }
+            if (firstItem == null) firstItem = item
+        }
+        return best
+    }
+
     fun close() {
         executor.shutdownNow()
     }
@@ -318,70 +865,143 @@ class DirectLyricsRepository @JvmOverloads constructor(
         }
     }
 
-    private fun providerArtistAliases(artist: String): Set<String> {
-        val key = normalize(artist)
-        artistAliasCache[key]?.let { return it }
-        val aliases = mutableSetOf(key)
-        return runCatching {
-            val root = searchNetEase(artist, type = 100, limit = 3)
-            val artists = root.optJSONObject("result")?.optJSONArray("artists") ?: return@runCatching aliases
-            for (index in 0 until artists.length()) {
-                val entry = artists.optJSONObject(index) ?: continue
-                // Search ranking alone must never create a new artist identity.
-                if (normalize(entry.optString("name")) != key) continue
-                val names = entry.optJSONArray("alias") ?: entry.optJSONArray("alia") ?: continue
-                for (i in 0 until names.length()) normalize(names.optString(i)).takeIf { it.isNotBlank() }?.let(aliases::add)
+    internal fun parseQqNewPlatformList(list: JSONArray): JSONArray {
+        val normalized = JSONArray()
+        fun appendItem(item: JSONObject) {
+            val rawF = item.optString("f")
+            if (rawF.isNotBlank() && !rawF.startsWith("@@")) {
+                val parts = rawF.split('|')
+                val songId = parts.getOrNull(0)?.trim()?.toLongOrNull() ?: 0L
+                val songMid = parts.getOrNull(20)?.trim().orEmpty()
+                if (songId > 0L && songMid.isNotBlank() && songMid != "0") {
+                    val songName = unescapeHtml(item.optString("fsong")).trim()
+                        .ifBlank { unescapeHtml(parts.getOrElse(1) { "" }).trim() }
+                    val songOrig = unescapeHtml(parts.getOrElse(1) { "" }).trim()
+                    val singerNames = buildList {
+                        unescapeHtml(item.optString("fsinger")).trim().takeIf(String::isNotBlank)?.let(::add)
+                        unescapeHtml(item.optString("fsinger2")).trim().takeIf(String::isNotBlank)?.let(::add)
+                        if (isEmpty()) {
+                            unescapeHtml(parts.getOrElse(3) { "" })
+                                .split(';', '/')
+                                .map(String::trim)
+                                .filter(String::isNotBlank)
+                                .forEach(::add)
+                        }
+                    }.distinct()
+                    val singers = JSONArray().apply {
+                        singerNames.forEach { name -> put(JSONObject().put("name", name)) }
+                    }
+                    val albumId = parts.getOrElse(4) { "" }.trim().toLongOrNull() ?: 0L
+                    val highlightedAlbum = unescapeHtml(
+                        item.optString("albumName_hilight").replace(HTML_TAG_REGEX, ""),
+                    ).trim()
+                    val albumName = highlightedAlbum.ifBlank {
+                        unescapeHtml(parts.getOrElse(5) { "" }).trim()
+                    }
+                    val interval = parts.getOrElse(7) { "" }.trim().toLongOrNull() ?: 0L
+                    val albumMid = parts.getOrElse(22) { "" }.trim()
+                    normalized.put(
+                        JSONObject()
+                            .put("songid", songId)
+                            .put("songmid", songMid)
+                            .put("songname", songName)
+                            .put("songorig", songOrig)
+                            .put("interval", interval)
+                            .put("albumid", albumId)
+                            .put("albummid", albumMid)
+                            .put("albumname", albumName)
+                            .put("singer", singers),
+                    )
+                }
             }
-            if (artistAliasCache.size >= 128) artistAliasCache.keys.firstOrNull()?.let(artistAliasCache::remove)
-            artistAliasCache[key] = aliases.toSet()
-            aliases.toSet()
-        }.getOrDefault(aliases)
+            val grp = item.optJSONArray("grp")
+            if (grp != null) {
+                for (j in 0 until grp.length()) {
+                    grp.optJSONObject(j)?.let(::appendItem)
+                }
+            }
+        }
+        for (i in 0 until list.length()) {
+            list.optJSONObject(i)?.let(::appendItem)
+        }
+        return normalized
     }
 
-    private fun queryLrcLib(track: String, artist: String, expectedDurationMs: Long): Result? {
-        val url = "https://lrclib.net/api/search?track_name=${encode(track)}&artist_name=${encode(artist)}"
-        var best: Result? = null
-        for (broad in listOf(false, true)) {
-        val requestUrl = if (broad) "https://lrclib.net/api/search?track_name=${encode(track)}" else url
-        val list = JSONArray(getText(requestUrl, mapOf("Accept" to "application/json", "User-Agent" to "DesktopLyrics/1.06")))
-        val aliases = if (broad && list.length() > 0) providerArtistAliases(artist) else setOf(normalize(artist))
-        for (index in 0 until list.length()) {
-            val item = list.optJSONObject(index) ?: continue
-            if (item.optLong("id").toString() in excludedRecords.get().orEmpty()) continue
-            val syncedLyrics = item.optString("syncedLyrics")
-            val plainLyrics = item.optString("plainLyrics")
-            val lyrics = if (isUsableLyrics(syncedLyrics)) syncedLyrics else plainLyrics
-            if (!isUsableLyrics(lyrics)) continue
-            val synced = isUsableLyrics(syncedLyrics)
-            val durationMs = (item.optDouble("duration", 0.0) * 1000.0).toLong()
-            val candidateArtist = item.optString("artistName")
-            val aliasMatch = normalize(candidateArtist) in aliases
-            if (broad && (!aliasMatch || titleIdentityKey(track) != titleIdentityKey(item.optString("trackName")) ||
-                    expectedDurationMs <= 0 || kotlin.math.abs(expectedDurationMs - durationMs) > 8000L ||
-                    versionTags(track) != versionTags(item.optString("trackName")))) continue
-            val score = platformMatchScore(
-                track,
-                artist,
-                item.optString("trackName"),
-                if (aliasMatch) artist else candidateArtist,
-                expectedDurationMs,
-                durationMs
-            ) + if (synced) 5 else 0
-            val result = Result(
-                lyrics = lyrics,
-                durationMs = durationMs,
-                source = "LRCLIB",
-                recordId = item.optLong("id").toString(),
-                title = item.optString("trackName"),
-                album = item.optString("albumName"),
-                artist = item.optString("artistName"),
-                score = score
+    internal fun parseQqSmartboxList(list: JSONArray): JSONArray {
+        val normalized = JSONArray()
+        for (i in 0 until list.length()) {
+            val item = list.optJSONObject(i) ?: continue
+            val songId = item.optLong("id", 0L).takeIf { it > 0L }
+                ?: item.optString("id").trim().toLongOrNull() ?: 0L
+            val songMid = item.optString("mid").trim()
+            if (songId <= 0L || songMid.isBlank() || songMid == "0") continue
+            val songName = unescapeHtml(item.optString("name")).trim()
+            val singers = JSONArray().apply {
+                unescapeHtml(item.optString("singer"))
+                    .split('/')
+                    .map(String::trim)
+                    .filter(String::isNotBlank)
+                    .forEach { put(JSONObject().put("name", it)) }
+            }
+            normalized.put(
+                JSONObject()
+                    .put("songid", songId)
+                    .put("songmid", songMid)
+                    .put("songname", songName)
+                    .put("songorig", songName)
+                    .put("interval", 0L)
+                    .put("albumid", 0L)
+                    .put("albummid", "")
+                    .put("albumname", "")
+                    .put("singer", singers),
             )
-            if (best == null || result.score > best.score) best = result
         }
-        if (best != null && best!!.score >= MIN_ACCEPTABLE_SCORE) return best
+        return normalized
+    }
+
+    private fun searchQqSongs(
+        query: String,
+        limit: Int,
+        headers: Map<String, String>,
+        throwOnFailure: Boolean = false,
+    ): Pair<JSONArray, String> {
+        var primaryError: Throwable? = null
+
+        val newPlatformUrl = "https://c.y.qq.com/soso/fcgi-bin/music_search_new_platform" +
+            "?format=json&p=1&n=$limit&w=${encode(query)}"
+        val newList = runCatching {
+            val root = JSONObject(getText(newPlatformUrl, headers))
+            val list = root.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list") ?: JSONArray()
+            parseQqNewPlatformList(list)
+        }.onFailure { if (primaryError == null) primaryError = it }.getOrNull()
+        if (newList != null && newList.length() > 0) {
+            return newList to "new_platform"
         }
-        return best
+
+        val smartboxUrl = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg" +
+            "?key=${encode(query)}&format=json"
+        val smartboxList = runCatching {
+            val root = JSONObject(getText(smartboxUrl, headers))
+            val list = root.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("itemlist") ?: JSONArray()
+            parseQqSmartboxList(list)
+        }.onFailure { if (primaryError == null) primaryError = it }.getOrNull()
+        if (smartboxList != null && smartboxList.length() > 0) {
+            return smartboxList to "smartbox"
+        }
+
+        for (ep in listOf("search_for_qq_cp", "client_search_cp")) {
+            val legacyUrl = "https://c.y.qq.com/soso/fcgi-bin/$ep?format=json&p=1&n=$limit&w=${encode(query)}"
+            val legacyList = runCatching {
+                val root = JSONObject(getText(legacyUrl, headers))
+                root.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
+            }.onFailure { if (primaryError == null) primaryError = it }.getOrNull()
+            if (legacyList != null && legacyList.length() > 0) {
+                return legacyList to "legacy"
+            }
+        }
+
+        if (throwOnFailure && primaryError != null) throw primaryError!!
+        return JSONArray() to "none"
     }
 
     private fun queryQqMusic(
@@ -389,30 +1009,82 @@ class DirectLyricsRepository @JvmOverloads constructor(
         artist: String,
         includeLyrics: Boolean,
         expectedDurationMs: Long = 0L,
-        onCandidate: (Result) -> Unit = {}
+        onCandidate: (Result) -> Unit = {},
+        album: String = "",
     ): Result? {
         val headers = mapOf(
             "Accept" to "application/json",
             "Referer" to "https://y.qq.com/",
             "User-Agent" to USER_AGENT
         )
+        fun fetchQqResult(song: JSONObject, score: Int): Result? {
+            val albumMid = song.optString("albummid")
+            val albumId = song.optLong("albumid", 0L)
+            val cover = when {
+                albumMid.isNotBlank() && !albumMid.all(Char::isDigit) ->
+                    "https://y.gtimg.cn/music/photo_new/T002R800x800M000$albumMid.jpg"
+                albumId > 0L ->
+                    "https://y.gtimg.cn/music/photo/album_500/${albumId % 100}/500_albumpic_${albumId}_0.jpg"
+                else -> ""
+            }
+            if (!includeLyrics) return Result(cover = cover, source = "QQ音乐", score = score)
+
+            val songMid = song.optString("songmid")
+            val richLyrics = song.optLong("songid", 0L).takeIf { it > 0L }?.let { songId ->
+                runCatching { queryQqRichLyrics(songId, headers, track, song) }
+                    .onFailure { error ->
+                        Log.w(
+                            LOG_TAG,
+                            "QQ QRC failed for $songId: ${error.javaClass.simpleName}: " +
+                                error.message.orEmpty().take(80)
+                        )
+                    }
+                    .getOrNull()
+            }
+            if (richLyrics != null && isUsableLyrics(richLyrics.lineLyrics)) {
+                return OptionalQqPronunciation.enrich(completeQqLyrics(Result(
+                    lyrics = richLyrics.lineLyrics,
+                    translatedLyrics = richLyrics.translatedLyrics,
+                    wordLyrics = richLyrics.wordLyrics,
+                    romanizedLyrics = richLyrics.romanizedLyrics,
+                    romanizedWordLyrics = richLyrics.romanizedWordLyrics,
+                    durationMs = song.optLong("interval", 0L) * 1000L,
+                    cover = cover,
+                    source = "QQ音乐",
+                    recordId = songMid,
+                    title = song.optString("songname"),
+                    album = song.optString("albumname"),
+                    artist = song.optJSONArray("singer").joinNames("name"),
+                    score = score + 5
+                )), { queryQqPronunciation(song.optLong("songid"), headers, song) }, onCandidate)
+            }
+
+            val lyricUrl = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg" +
+                "?songmid=${encode(songMid)}&format=json&nobase64=1&trans=1"
+            val lyricRoot = parseJsonFlexible(getBytes(lyricUrl, headers))
+            val lyrics = lyricRoot?.optString("lyric")?.let(::unescapeHtml).orEmpty()
+            if (!isUsableLyrics(lyrics) || isTitleOnlyLyrics(lyrics, track)) return null
+            return OptionalQqPronunciation.enrich(Result(
+                lyrics = lyrics,
+                translatedLyrics = unescapeHtml(lyricRoot?.optString("trans").orEmpty()),
+                romanizedLyrics = runCatching {
+                    decodeQqRomanizedTrack(lyricRoot?.optString("roma").orEmpty())
+                }.getOrDefault(""),
+                durationMs = song.optLong("interval", 0L) * 1000L,
+                cover = cover,
+                source = "QQ音乐",
+                recordId = songMid,
+                title = song.optString("songname"),
+                album = song.optString("albumname"),
+                artist = song.optJSONArray("singer").joinNames("name"),
+                score = score + 5
+            ), { queryQqPronunciation(song.optLong("songid"), headers, song) }, onCandidate)
+        }
+
         planLoop@ for (plan in searchPlans(track, artist)) {
             val searchTrack = plan.track
-            val primaryUrl = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp" +
-                "?format=json&p=1&n=${searchResultLimit(searchTrack)}&w=${encode(plan.query)}"
-            var root = runCatching { JSONObject(getText(primaryUrl, headers)) }.getOrNull()
-            var songs = root?.optJSONObject("data")
-                ?.optJSONObject("song")
-                ?.optJSONArray("list")
-            if (songs == null || songs.length() == 0) {
-                val fallbackUrl = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp" +
-                    "?format=json&p=1&n=${searchResultLimit(searchTrack)}&w=${encode(plan.query)}"
-                root = runCatching { JSONObject(getText(fallbackUrl, headers)) }.getOrNull()
-                songs = root?.optJSONObject("data")
-                    ?.optJSONObject("song")
-                    ?.optJSONArray("list")
-            }
-            if (songs == null) continue
+            val (songs, _) = searchQqSongs(plan.query, searchResultLimit(searchTrack), headers)
+            if (songs.length() == 0) continue
             val rejectedSongMids = mutableSetOf<String>()
             var best: Result? = null
             var firstSong: JSONObject? = null
@@ -426,6 +1098,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
                     allowRankFallback = plan.includesArtist,
                     expectedDurationMs = expectedDurationMs,
                     candidateDurationMs = { it.optLong("interval", 0L) * 1000L },
+                    album = album,
+                    candidateAlbum = { it.optString("albumname") },
                     isUsable = { item ->
                         val mid = item.optString("songmid")
                         mid !in rejectedSongMids && mid !in excludedRecords.get().orEmpty() &&
@@ -444,76 +1118,13 @@ class DirectLyricsRepository @JvmOverloads constructor(
                     )) return best
                     extraTried = true
                 }
-                val score = match.score
-                val albumMid = song.optString("albummid")
-                val albumId = song.optLong("albumid", 0L)
-                val cover = when {
-                    albumMid.isNotBlank() && !albumMid.all(Char::isDigit) ->
-                        "https://y.gtimg.cn/music/photo_new/T002R800x800M000$albumMid.jpg"
-                    albumId > 0L ->
-                        "https://y.gtimg.cn/music/photo/album_500/${albumId % 100}/500_albumpic_${albumId}_0.jpg"
-                    else -> ""
-                }
-                if (!includeLyrics) return Result(cover = cover, source = "QQ音乐", score = score)
-
+                val result = fetchQqResult(song, match.score)
+                if (!includeLyrics && result != null) return result
                 val songMid = song.optString("songmid")
-                val richLyrics = song.optLong("songid", 0L).takeIf { it > 0L }?.let { songId ->
-                    runCatching { queryQqRichLyrics(songId, headers, track, song) }
-                        .onFailure { error ->
-                            Log.w(
-                                LOG_TAG,
-                                "QQ QRC failed for $songId: ${error.javaClass.simpleName}: " +
-                                    error.message.orEmpty().take(80)
-                            )
-                        }
-                        .getOrNull()
-                }
-                if (richLyrics != null && isUsableLyrics(richLyrics.lineLyrics)) {
-                    val result = OptionalQqPronunciation.enrich(completeQqLyrics(Result(
-                        lyrics = richLyrics.lineLyrics,
-                        translatedLyrics = richLyrics.translatedLyrics,
-                        wordLyrics = richLyrics.wordLyrics,
-                        romanizedLyrics = richLyrics.romanizedLyrics,
-                        romanizedWordLyrics = richLyrics.romanizedWordLyrics,
-                        durationMs = song.optLong("interval", 0L) * 1000L,
-                        cover = cover,
-                        source = "QQ音乐",
-                        recordId = songMid,
-                        title = song.optString("songname"),
-                        album = song.optString("albumname"),
-                        artist = song.optJSONArray("singer").joinNames("name"),
-                        score = score + 5
-                    )), { queryQqPronunciation(song.optLong("songid"), headers, song) }, onCandidate)
-                if (best == null || rank(result) > rank(best!!)) best = result
-                if (firstSong != null || !needsEnrichment(result)) return best
-                firstSong = song
-                rejectedSongMids += songMid
-                continue
-                }
-
-                val lyricUrl = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg" +
-                    "?songmid=${encode(songMid)}&format=json&nobase64=1&trans=1"
-                val lyricRoot = parseJsonFlexible(getBytes(lyricUrl, headers))
-                val lyrics = lyricRoot?.optString("lyric")?.let(::unescapeHtml).orEmpty()
-                if (!isUsableLyrics(lyrics) || isTitleOnlyLyrics(lyrics, track)) {
+                if (result == null) {
                     rejectedSongMids += songMid
                     continue
                 }
-                val result = OptionalQqPronunciation.enrich(Result(
-                    lyrics = lyrics,
-                    translatedLyrics = unescapeHtml(lyricRoot?.optString("trans").orEmpty()),
-                    romanizedLyrics = runCatching {
-                        decodeQqRomanizedTrack(lyricRoot?.optString("roma").orEmpty())
-                    }.getOrDefault(""),
-                    durationMs = song.optLong("interval", 0L) * 1000L,
-                    cover = cover,
-                    source = "QQ音乐",
-                    recordId = songMid,
-                    title = song.optString("songname"),
-                        album = song.optString("albumname"),
-                    artist = song.optJSONArray("singer").joinNames("name"),
-                    score = score + 5
-                ), { queryQqPronunciation(song.optLong("songid"), headers, song) }, onCandidate)
                 if (best == null || rank(result) > rank(best!!)) best = result
                 if (firstSong != null || !needsEnrichment(result)) return best
                 firstSong = song
@@ -521,6 +1132,43 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 continue
             }
             if (best != null) return best
+        }
+
+        val cleanAlbum = coreAlbum(album)
+        if (artist.isNotBlank() && cleanAlbum.isNotBlank() && expectedDurationMs > 0L) {
+            val (songs, _) = searchQqSongs("$artist $cleanAlbum", 20, headers)
+            if (songs.length() > 0) {
+                val excluded = excludedRecords.get().orEmpty()
+                val usable = (0 until songs.length()).mapNotNull { songs.optJSONObject(it) }.filter { item ->
+                    val mid = item.optString("songmid")
+                    val name = item.optString("songname").ifBlank { item.optString("songorig") }
+                    mid !in excluded && (!includeLyrics || (mid.isNotBlank() && mid != "0")) &&
+                        versionTags(name) == versionTags(track)
+                }
+                val uniqueDurMatch = usable.count { item ->
+                    val name = item.optString("songname").ifBlank { item.optString("songorig") }
+                    val singers = item.optJSONArray("singer").joinNames("name")
+                    val candAlbum = item.optString("albumname")
+                    val durationMs = item.optLong("interval", 0L) * 1000L
+                    albumIdentityMatchScore(track, artist, album, name, singers, candAlbum,
+                        expectedDurationMs, durationMs, uniqueDurationMatch = true) > 0
+                } == 1
+                val picked = usable.mapNotNull { item ->
+                    val name = item.optString("songname").ifBlank { item.optString("songorig") }
+                    val singers = item.optJSONArray("singer").joinNames("name")
+                    val candAlbum = item.optString("albumname")
+                    val durationMs = item.optLong("interval", 0L) * 1000L
+                    val s = maxOf(
+                        platformMatchScore(track, artist, name, singers, expectedDurationMs, durationMs),
+                        albumIdentityMatchScore(track, artist, album, name, singers, candAlbum,
+                            expectedDurationMs, durationMs, uniqueDurationMatch = uniqueDurMatch),
+                    )
+                    if (s >= MIN_ACCEPTABLE_SCORE) item to s else null
+                }.maxByOrNull { it.second }
+                if (picked != null) {
+                    fetchQqResult(picked.first, picked.second)?.let { return it }
+                }
+            }
         }
         return null
     }
@@ -634,8 +1282,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
             .orEmpty()
         val romanized = qrcToLineLrc(romaPayload)
         val romanizedWord = qrcToCanonicalWordLyrics(romaPayload)
-        val hasWordTiming = Regex("^\\[\\d+,\\d+]", RegexOption.MULTILINE).containsMatchIn(original) &&
-            Regex("\\(\\d+,\\d+(?:,\\d+)?\\)").containsMatchIn(original)
+        val hasWordTiming = QRC_WORD_LINE_REGEX.containsMatchIn(original) &&
+            QRC_WORD_MARKER_REGEX.containsMatchIn(original)
 
         return QqRichLyrics(
             lineLyrics = lineLyrics,
@@ -658,7 +1306,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 "musicid" to songId.toString()
             )
         )
-        if (!Regex("<result>\\s*0\\s*</result>").containsMatchIn(response)) return null
+        if (!QQ_LEGACY_RESULT_OK_REGEX.containsMatchIn(response)) return null
 
         val encryptedOriginal = extractQqTrack(response, "content")
         if (encryptedOriginal.isBlank()) return null
@@ -674,8 +1322,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
             .orEmpty()
         val translated = cleanQqTranslation(qrcToLineLrc(translatedPayload))
         val romanized = qqRomanizedLyrics(response)
-        val hasWordTiming = Regex("^\\[\\d+,\\d+]", RegexOption.MULTILINE).containsMatchIn(original) &&
-            Regex("\\(\\d+,\\d+(?:,\\d+)?\\)").containsMatchIn(original)
+        val hasWordTiming = QRC_WORD_LINE_REGEX.containsMatchIn(original) &&
+            QRC_WORD_MARKER_REGEX.containsMatchIn(original)
 
         return QqRichLyrics(
             lineLyrics = lineLyrics,
@@ -703,27 +1351,35 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
         var qqSong: JSONObject? = null
         val qqSearchItem = runProbe("QQ音乐 · 搜索接口", "QQ音乐") {
-            val url = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=3&w=${encode(query)}"
-            val root = JSONObject(getText(url, qqHeaders))
-            val list = root.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
-            val hit = list?.optJSONObject(0)
+            val (list, channel) = searchQqSongs(query, 3, qqHeaders, throwOnFailure = true)
+            val hit = list.optJSONObject(0)
             qqSong = hit
             val id = hit?.optLong("songid", 0L) ?: 0L
             if (hit != null && id > 0L) {
-                SourceProbeStatus.OK to "匹配：${hit.optString("songname")} (ID $id)"
+                val suffix = if (channel == "smartbox") " · 备源" else ""
+                SourceProbeStatus.OK to "匹配：${hit.optString("songname")} (ID $id)$suffix"
             } else {
                 SourceProbeStatus.FAILED to "搜索无结果"
             }
         }
 
-        var neSongId = 0L
+        val neCandidateIds = mutableListOf<Long>()
         val neSearchItem = runProbe("网易云音乐 · 搜索接口", "网易云音乐") {
-            val root = searchNetEase(query, type = 1, limit = 3)
+            val root = searchNetEase(query, type = 1, limit = 5)
             val songs = netEaseSongs(root)
+            for (i in 0 until songs.length()) {
+                val entry = songs.optJSONObject(i) ?: continue
+                val sid = entry.optLong("id", 0L)
+                val sname = entry.optString("name")
+                if (sid > 0L && normalize(probeTrack) in normalize(sname)) {
+                    neCandidateIds += sid
+                }
+            }
             val hit = songs.optJSONObject(0)
-            neSongId = hit?.optLong("id", 0L) ?: 0L
-            if (hit != null && neSongId > 0L) {
-                SourceProbeStatus.OK to "匹配：${hit.optString("name")} (ID $neSongId)"
+            val primaryId = hit?.optLong("id", 0L) ?: 0L
+            if (hit != null && primaryId > 0L) {
+                if (primaryId !in neCandidateIds) neCandidateIds.add(0, primaryId)
+                SourceProbeStatus.OK to "匹配：${hit.optString("name")} (ID $primaryId)"
             } else {
                 SourceProbeStatus.FAILED to "搜索无结果"
             }
@@ -731,9 +1387,13 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
         val targetQqSong = qqSong
         val targetQqId = targetQqSong?.optLong("songid", 0L)?.takeIf { it > 0L } ?: 213086592L
-        val targetNeId = neSongId.takeIf { it > 0L } ?: 536622304L
+        val probeNeIds = buildList {
+            neCandidateIds.forEach { if (it > 0L && it !in this) add(it) }
+            if (536622304L !in this) add(536622304L)
+            if (1466598056L !in this) add(1466598056L)
+        }.take(4)
 
-        val probePool = Executors.newFixedThreadPool(3) { runnable ->
+        val probePool = Executors.newFixedThreadPool(4) { runnable ->
             Thread(runnable, "lyrics-source-probe").apply { isDaemon = true }
         }
         return try {
@@ -759,23 +1419,46 @@ class DirectLyricsRepository @JvmOverloads constructor(
             })
             val netEaseFuture = probePool.submit(Callable {
                 runProbe("网易云音乐 · 歌词接口 (LRC / YRC)", "网易云音乐") {
-                    val lyricUrl = "https://music.163.com/api/song/lyric?os=pc&id=$targetNeId&lv=-1&kv=-1&tv=-1&yv=-1&rv=-1"
-                    val root = JSONObject(getText(lyricUrl, neHeaders))
-                    val lrc = root.optJSONObject("lrc")?.optString("lyric").orEmpty()
-                    val yrc = root.optJSONObject("yrc")?.optString("lyric").orEmpty()
-                    val tlyric = root.optJSONObject("tlyric")?.optString("lyric").orEmpty()
-                    val roma = netEaseRomanizedLyrics(root)
-                    when {
-                        !isUsableLyrics(lrc) && !isUsableLyrics(yrc) -> SourceProbeStatus.FAILED to "未返回可用歌词"
-                        yrc.isNotBlank() -> {
+                    var bestLineCandidate: Triple<Long, String, String>? = null
+                    for (candidateId in probeNeIds) {
+                        val root = runCatching { fetchNetEaseLyricJson(candidateId, neHeaders) }.getOrNull() ?: continue
+                        val word = netEaseWordLyrics(root)
+                        val line = netEaseLineLyrics(root, word)
+                        val trans = netEaseTranslatedLyrics(root)
+                        val roma = netEaseRomanizedLyrics(root)
+                        if (isUsableLyrics(word)) {
                             val parts = buildList {
                                 add("YRC逐字")
-                                if (tlyric.isNotBlank()) add("译文")
+                                if (trans.isNotBlank()) add("译文")
                                 if (roma.isNotBlank()) add("罗马音")
+                            }
+                            return@runProbe SourceProbeStatus.OK to "可用：${parts.joinToString(" / ")} (ID $candidateId)"
+                        }
+                        if (bestLineCandidate == null && isUsableLyrics(line)) {
+                            bestLineCandidate = Triple(candidateId, trans, roma)
+                        }
+                    }
+                    if (bestLineCandidate != null) {
+                        SourceProbeStatus.DEGRADED to "LRC逐行可用（当前样本无YRC逐字，ID ${bestLineCandidate.first}）"
+                    } else {
+                        SourceProbeStatus.FAILED to "未返回可用歌词"
+                    }
+                }
+            })
+            val kugouFuture = probePool.submit(Callable {
+                runProbe("酷狗音乐 · 逐字接口 (KRC)", "酷狗音乐") {
+                    val hit = queryKugou(probeTrack, probeArtist, 255_000L)
+                    when {
+                        hit == null -> SourceProbeStatus.FAILED to "未返回可用歌词"
+                        hit.wordLyrics.isNotBlank() -> {
+                            val parts = buildList {
+                                add("KRC逐字")
+                                if (hit.translatedLyrics.isNotBlank()) add("译文")
+                                if (hit.romanizedLyrics.isNotBlank()) add("罗马音")
                             }
                             SourceProbeStatus.OK to "可用：${parts.joinToString(" / ")}"
                         }
-                        else -> SourceProbeStatus.DEGRADED to "LRC逐行可用（无YRC逐字）"
+                        else -> SourceProbeStatus.DEGRADED to "LRC逐行可用（缺少KRC逐字）"
                     }
                 }
             })
@@ -785,6 +1468,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 legacyFuture.get(8L, TimeUnit.SECONDS),
                 neSearchItem,
                 netEaseFuture.get(8L, TimeUnit.SECONDS),
+                kugouFuture.get(8L, TimeUnit.SECONDS),
             )
             SourceProbeReport(
                 probeTrack = "$probeTrack - $probeArtist",
@@ -887,17 +1571,14 @@ class DirectLyricsRepository @JvmOverloads constructor(
     }
 
     private fun extractQqLyricContent(payload: String): String {
-        val content = Regex(
-            "LyricContent=\\\"(.*?)\\\"",
-            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
-        ).find(payload)?.groupValues?.getOrNull(1) ?: payload
+        val content = QQ_LYRIC_CONTENT_REGEX.find(payload)?.groupValues?.getOrNull(1) ?: payload
         return unescapeHtml(content).replace("&#10;", "\n").replace("&#13;", "")
     }
 
     // QQ places each timestamp after its text; the renderer expects it before.
     private fun qrcToCanonicalWordLyrics(payload: String): String {
-        val linePattern = Regex("^\\[(\\d+),(\\d+)\\](.*)$")
-        val markerPattern = Regex("\\((\\d+),(\\d+)(?:,\\d+)?\\)")
+        val linePattern = QRC_LINE_REGEX
+        val markerPattern = QRC_CAPTURE_MARKER_REGEX
         return payload.replace("\r", "").lineSequence().mapNotNull { raw ->
             val line = linePattern.matchEntire(raw.trim()) ?: return@mapNotNull null
             val body = line.groupValues[3]
@@ -919,13 +1600,13 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
     private fun qrcToLineLrc(payload: String): String {
         if (payload.isBlank()) return ""
-        val qrcLine = Regex("^\\[(\\d+),(\\d+)](.*)$")
-        val wordMarker = Regex("\\(\\d+,\\d+(?:,\\d+)?\\)")
+        val qrcLine = QRC_LINE_REGEX
+        val wordMarker = QRC_WORD_MARKER_REGEX
         return payload.replace("\r", "").lineSequence().mapNotNull { raw ->
             val line = raw.trim()
             val match = qrcLine.matchEntire(line)
             if (match == null) {
-                line.takeIf { Regex("^\\[\\d{1,3}:\\d{2}(?:[.:]\\d+)?]").containsMatchIn(it) }
+                line.takeIf { LRC_LINE_START_REGEX.containsMatchIn(it) }
             } else {
                 val start = match.groupValues[1].toLongOrNull() ?: return@mapNotNull null
                 val text = match.groupValues[3].replace(wordMarker, "").trim()
@@ -944,24 +1625,159 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
     private fun cleanQqTranslation(lyrics: String): String = lyrics.lineSequence()
         .filterNot { line ->
-            val text = line.replace(Regex("^(\\[[^]]+])+"), "").trim()
+            val text = line.replace(LRC_PREFIX_TAGS_REGEX, "").trim()
             text == "//" || text.contains("QQ音乐享有本翻译作品的著作权") ||
                 text.contains("TME享有本翻译作品的著作权")
         }
         .joinToString("\n")
+
+    private fun md5Hex(input: String): String {
+        val digest = java.security.MessageDigest.getInstance("MD5")
+            .digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun fetchNetEaseLyricEapi(songId: Long): JSONObject? = runCatching {
+        val urlPath = "/api/song/lyric/v1"
+        val payload = JSONObject()
+            .put("id", songId)
+            .put("cp", false)
+            .put("tv", 0)
+            .put("lv", 0)
+            .put("rv", 0)
+            .put("kv", 0)
+            .put("yv", 0)
+            .put("ytv", 0)
+            .put("yrv", 0)
+            .put("os", "pc")
+            .put("header", "{}")
+            .toString()
+        val digest = md5Hex("nobody${urlPath}use${payload}md5forencrypt")
+        val plain = "${urlPath}-36cd479b6b5-${payload}-36cd479b6b5-${digest}"
+        val keySpec = javax.crypto.spec.SecretKeySpec(NETEASE_EAPI_KEY, "AES")
+        val cipher = javax.crypto.Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, keySpec)
+        val hex = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02X".format(it) }
+        val body = "params=$hex".toByteArray(Charsets.UTF_8)
+        val raw = postBytes(
+            url = "https://interface3.music.163.com/eapi/song/lyric/v1",
+            headers = mapOf(
+                "Accept" to "application/json",
+                "Referer" to "https://music.163.com/",
+                "User-Agent" to "NeteaseMusic/9.1.65",
+            ),
+            body = body,
+            contentType = "application/x-www-form-urlencoded",
+        )
+        if (raw.isEmpty()) return@runCatching null
+        val jsonText = if (raw[0] == '{'.code.toByte()) {
+            String(raw, Charsets.UTF_8)
+        } else {
+            val dec = javax.crypto.Cipher.getInstance("AES/ECB/PKCS5Padding")
+            dec.init(javax.crypto.Cipher.DECRYPT_MODE, keySpec)
+            String(dec.doFinal(raw), Charsets.UTF_8)
+        }
+        JSONObject(jsonText).takeIf { it.optInt("code", 200) == 200 }
+    }.getOrNull()
+
+    private fun fetchNetEaseLyricJson(songId: Long, headers: Map<String, String>): JSONObject? {
+        fun merge(target: JSONObject?, extra: JSONObject?): JSONObject? {
+            if (extra == null) return target
+            if (target == null) return extra
+            for (field in listOf("yrc", "ytlrc", "yromalrc", "klyric", "lrc", "tlyric", "romalrc")) {
+                val extraObj = extra.optJSONObject(field)
+                if (extraObj != null && extraObj.optString("lyric").isNotBlank() &&
+                    target.optJSONObject(field)?.optString("lyric").isNullOrBlank()
+                ) {
+                    target.put(field, extraObj)
+                }
+            }
+            return target
+        }
+
+        val primaryUrl = "https://music.163.com/api/song/lyric?os=pc&id=$songId" +
+            "&lv=-1&kv=-1&tv=-1&yv=-1&rv=-1"
+        val primary = runCatching { JSONObject(getText(primaryUrl, headers)) }.getOrNull()
+        val hasPrimaryYrc = primary?.optJSONObject("yrc")?.optString("lyric").orEmpty().isNotBlank()
+        if (hasPrimaryYrc) return primary
+
+        val v1Url = "https://interface3.music.163.com/api/song/lyric/v1?id=$songId" +
+            "&cp=false&tv=0&lv=0&rv=0&kv=0&yv=0&ytv=0&yrv=0"
+        val v1 = runCatching { JSONObject(getText(v1Url, headers)) }.getOrNull()
+        var merged = merge(primary, v1)
+        if (merged?.optJSONObject("yrc")?.optString("lyric").isNullOrBlank()) {
+            val eapi = fetchNetEaseLyricEapi(songId)
+            merged = merge(merged, eapi)
+        }
+        return merged
+    }
+
+    internal fun netEaseWordLyrics(root: JSONObject): String =
+        root.optJSONObject("yrc")?.optString("lyric").orEmpty()
+            .ifBlank { root.optJSONObject("klyric")?.optString("lyric").orEmpty() }
+
+    internal fun netEaseTranslatedLyrics(root: JSONObject): String {
+        val hasYrc = root.optJSONObject("yrc")?.optString("lyric").orEmpty().isNotBlank()
+        val ytlrc = root.optJSONObject("ytlrc")?.optString("lyric").orEmpty()
+        val tlyric = root.optJSONObject("tlyric")?.optString("lyric").orEmpty()
+        return if (hasYrc) ytlrc.ifBlank { tlyric } else tlyric.ifBlank { ytlrc }
+    }
+
+    internal fun netEaseLineLyrics(root: JSONObject, wordLyrics: String = netEaseWordLyrics(root)): String {
+        val rawLrc = root.optJSONObject("lrc")?.optString("lyric").orEmpty()
+        val looksLikeJsonCreditsOnly = rawLrc.trimStart().startsWith("{") && !LRC_CONTAINS_TIME_REGEX.containsMatchIn(rawLrc)
+        if (!looksLikeJsonCreditsOnly && isUsableLyrics(rawLrc)) return rawLrc
+        return qrcToLineLrc(wordLyrics).takeIf(::isUsableLyrics) ?: rawLrc
+    }
 
     private fun queryNetEase(
         track: String,
         artist: String,
         includeLyrics: Boolean,
         expectedDurationMs: Long = 0L,
-        onCandidate: (Result) -> Unit = {}
+        onCandidate: (Result) -> Unit = {},
+        album: String = "",
     ): Result? {
         val headers = mapOf(
             "Accept" to "application/json",
             "Referer" to "https://music.163.com/",
             "User-Agent" to USER_AGENT
         )
+        fun fetchNeResult(song: JSONObject, score: Int): Result? {
+            val albumObj = song.optJSONObject("album") ?: song.optJSONObject("al")
+            var cover = albumObj?.optString("picUrl").orEmpty()
+            val songId = song.optLong("id", 0L)
+            if (cover.isBlank()) {
+                val detailUrl = "https://music.163.com/api/song/detail/?id=$songId&ids=[$songId]"
+                val detail = runCatching { JSONObject(getText(detailUrl, headers)) }.getOrNull()
+                val detailSong = detail?.optJSONArray("songs")?.optJSONObject(0)
+                cover = (detailSong?.optJSONObject("album") ?: detailSong?.optJSONObject("al"))
+                    ?.optString("picUrl").orEmpty()
+            }
+            if (!includeLyrics) return Result(cover = cover, source = "网易云音乐", score = score)
+
+            val lyricRoot = fetchNetEaseLyricJson(songId, headers) ?: return null
+            val wordLyrics = netEaseWordLyrics(lyricRoot)
+            val lyrics = netEaseLineLyrics(lyricRoot, wordLyrics)
+            if (!isUsableLyrics(lyrics)) return null
+            return Result(
+                lyrics = lyrics,
+                translatedLyrics = netEaseTranslatedLyrics(lyricRoot),
+                romanizedLyrics = netEaseRomanizedLyrics(lyricRoot),
+                romanizedWordLyrics = netEaseRomanizedWordLyrics(lyricRoot),
+                wordLyrics = wordLyrics,
+                durationMs = song.optLong("duration", song.optLong("dt", 0L)),
+                cover = cover,
+                source = "网易云音乐",
+                recordId = songId.toString(),
+                title = song.optString("name"),
+                album = albumObj?.optString("name").orEmpty(),
+                artist = (song.optJSONArray("artists") ?: song.optJSONArray("ar")).joinNames("name"),
+                score = score + 5
+            )
+        }
+
         planLoop@ for (plan in searchPlans(track, artist)) {
             val searchTrack = plan.track
             val root = searchNetEase(plan.query, type = 1, limit = searchResultLimit(searchTrack))
@@ -969,8 +1785,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
             val rejectedSongIds = mutableSetOf<Long>()
             var best: Result? = null
             var firstSong: JSONObject? = null
-            var extraTried = false
-            while (rejectedSongIds.size < MAX_LYRIC_CANDIDATES_PER_QUERY) {
+            var extraAttempts = 0
+            while (rejectedSongIds.size < MAX_NETEASE_CANDIDATES_PER_QUERY) {
                 val match = firstJsonMatch(
                     songs,
                     track,
@@ -979,6 +1795,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
                     allowRankFallback = plan.includesArtist,
                     expectedDurationMs = expectedDurationMs,
                     candidateDurationMs = { it.optLong("duration", it.optLong("dt", 0L)) },
+                    album = album,
+                    candidateAlbum = { (it.optJSONObject("album") ?: it.optJSONObject("al"))?.optString("name").orEmpty() },
                     isUsable = { item ->
                         val id = item.optLong("id", 0L)
                         id > 0L && id !in rejectedSongIds && id.toString() !in excludedRecords.get().orEmpty()
@@ -989,60 +1807,71 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 } ?: run { if (best != null) return best; null } ?: continue@planLoop
                 val song = match.value
                 if (firstSong != null) {
-                    if (extraTried || !sameRecording(
+                    if (extraAttempts >= 5 || !sameRecording(
                         firstSong!!.optString("name"), song.optString("name"),
                         firstSong!!.optJSONArray("artists").joinNames("name"), song.optJSONArray("artists").joinNames("name"),
-                        firstSong!!.optLong("duration", 0L), song.optLong("duration", 0L)
+                        firstSong!!.optLong("duration", 0L), song.optLong("duration", 0L),
+                        toleranceMs = 8_000L,
                     )) return best
-                    extraTried = true
+                    extraAttempts++
                 }
-                val score = match.score
-                val album = song.optJSONObject("album") ?: song.optJSONObject("al")
-                var cover = album?.optString("picUrl").orEmpty()
                 val songId = song.optLong("id", 0L)
-
-                if (cover.isBlank()) {
-                    val detailUrl = "https://music.163.com/api/song/detail/?id=$songId&ids=[$songId]"
-                    val detail = runCatching { JSONObject(getText(detailUrl, headers)) }.getOrNull()
-                    val detailSong = detail?.optJSONArray("songs")?.optJSONObject(0)
-                    cover = (detailSong?.optJSONObject("album") ?: detailSong?.optJSONObject("al"))
-                        ?.optString("picUrl").orEmpty()
-                }
-                if (!includeLyrics) return Result(cover = cover, source = "网易云音乐", score = score)
-
-                val lyricUrl = "https://music.163.com/api/song/lyric?os=pc&id=$songId" +
-                    "&lv=-1&kv=-1&tv=-1&yv=-1&rv=-1"
-                val lyricRoot = JSONObject(getText(lyricUrl, headers))
-                val lyrics = lyricRoot.optJSONObject("lrc")?.optString("lyric").orEmpty()
-                if (!isUsableLyrics(lyrics)) {
+                val result = fetchNeResult(song, match.score)
+                if (result == null) {
                     rejectedSongIds += songId
                     continue
                 }
-                val result = Result(
-                    lyrics = lyrics,
-                    translatedLyrics = lyricRoot.optJSONObject("tlyric")?.optString("lyric").orEmpty(),
-                    romanizedLyrics = netEaseRomanizedLyrics(lyricRoot),
-                    romanizedWordLyrics = netEaseRomanizedWordLyrics(lyricRoot),
-                    wordLyrics = lyricRoot.optJSONObject("yrc")?.optString("lyric")
-                        .orEmpty()
-                        .ifBlank { lyricRoot.optJSONObject("klyric")?.optString("lyric").orEmpty() },
-                    durationMs = song.optLong("duration", song.optLong("dt", 0L)),
-                    cover = cover,
-                    source = "网易云音乐",
-                    recordId = songId.toString(),
-                    title = song.optString("name"),
-                    album = album?.optString("name").orEmpty(),
-                    artist = song.optJSONArray("artists").joinNames("name"),
-                    score = score + 5
-                )
+                if (!includeLyrics) return result
                 onCandidate(result)
                 if (best == null || rank(result) > rank(best!!)) best = result
-                if (firstSong != null || !needsEnrichment(result)) return best
-                firstSong = song
+                val missingWordTiming = result.score >= IDENTITY_STRONG_SCORE &&
+                    coverage(result.lyrics, result.wordLyrics) < 80
+                if (!needsEnrichment(result) && !missingWordTiming) return best
+                if (firstSong == null) firstSong = song
                 rejectedSongIds += songId
                 continue
             }
             if (best != null) return best
+        }
+
+        val cleanAlbum = coreAlbum(album)
+        if (artist.isNotBlank() && cleanAlbum.isNotBlank() && expectedDurationMs > 0L) {
+            val root = runCatching { searchNetEase("$artist $cleanAlbum", type = 1, limit = 20) }.getOrNull()
+            val songs = root?.let(::netEaseSongs) ?: JSONArray()
+            if (songs.length() > 0) {
+                val excluded = excludedRecords.get().orEmpty()
+                val usable = (0 until songs.length()).mapNotNull { songs.optJSONObject(it) }.filter { item ->
+                    val id = item.optLong("id", 0L)
+                    val name = item.optString("name")
+                    id > 0L && id.toString() !in excluded && versionTags(name) == versionTags(track)
+                }
+                val uniqueDurMatch = usable.count { item ->
+                    val name = item.optString("name")
+                    val artists = (item.optJSONArray("artists") ?: item.optJSONArray("ar")).joinNames("name")
+                    val candAlbum = (item.optJSONObject("album") ?: item.optJSONObject("al"))?.optString("name").orEmpty()
+                    val durationMs = item.optLong("duration", item.optLong("dt", 0L))
+                    albumIdentityMatchScore(track, artist, album, name, artists, candAlbum,
+                        expectedDurationMs, durationMs, uniqueDurationMatch = true) > 0
+                } == 1
+                val picked = usable.mapNotNull { item ->
+                    val name = item.optString("name")
+                    val artists = (item.optJSONArray("artists") ?: item.optJSONArray("ar")).joinNames("name")
+                    val candAlbum = (item.optJSONObject("album") ?: item.optJSONObject("al"))?.optString("name").orEmpty()
+                    val durationMs = item.optLong("duration", item.optLong("dt", 0L))
+                    val s = maxOf(
+                        platformMatchScore(track, artist, name, artists, expectedDurationMs, durationMs),
+                        albumIdentityMatchScore(track, artist, album, name, artists, candAlbum,
+                            expectedDurationMs, durationMs, uniqueDurationMatch = uniqueDurMatch),
+                    )
+                    if (s >= MIN_ACCEPTABLE_SCORE) item to s else null
+                }.maxByOrNull { it.second }
+                if (picked != null) {
+                    fetchNeResult(picked.first, picked.second)?.let {
+                        onCandidate(it)
+                        return it
+                    }
+                }
+            }
         }
         return null
     }
@@ -1089,7 +1918,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
     internal fun netEaseRomanizedWordLyrics(root: JSONObject): String =
         sequenceOf("yromalrc", "rromalrc", "romalrc")
             .map { root.optJSONObject(it)?.optString("lyric").orEmpty() }
-            .firstOrNull { Regex("^\\[\\d+,\\d+](?:\\(\\d+,\\d+(?:,\\d+)?\\))", RegexOption.MULTILINE).containsMatchIn(it) }
+            .firstOrNull { YRC_WORD_LINE_REGEX.containsMatchIn(it) }
             .orEmpty()
 
     private fun firstJsonMatch(
@@ -1100,6 +1929,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
         allowRankFallback: Boolean = true,
         expectedDurationMs: Long = 0L,
         candidateDurationMs: (JSONObject) -> Long = { 0L },
+        album: String = "",
+        candidateAlbum: (JSONObject) -> String = { "" },
         isUsable: (JSONObject) -> Boolean = { true },
         fields: (JSONObject) -> Triple<String, String, JSONObject>
     ): JsonMatch? {
@@ -1110,12 +1941,13 @@ class DirectLyricsRepository @JvmOverloads constructor(
             if (!isUsable(item)) continue
             val (title, singer, value) = fields(item)
             if (versionTags(title) != versionTags(track)) continue
+            val candDur = candidateDurationMs(item)
             val originalScore = platformMatchScore(
-                track, artist, title, singer, expectedDurationMs, candidateDurationMs(item)
+                track, artist, title, singer, expectedDurationMs, candDur
             )
             val variantScore = if (normalize(searchTrack) != normalize(track)) {
                 platformMatchScore(
-                    searchTrack, artist, title, singer, expectedDurationMs, candidateDurationMs(item)
+                    searchTrack, artist, title, singer, expectedDurationMs, candDur
                 )
             } else {
                 originalScore
@@ -1126,13 +1958,22 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 title,
                 singer,
                 expectedDurationMs,
-                candidateDurationMs(item),
+                candDur,
                 index
             ) else 0
+            val albumScore = if (album.isNotBlank()) {
+                albumIdentityMatchScore(
+                    track, artist, album,
+                    title, singer, candidateAlbum(item),
+                    expectedDurationMs, candDur,
+                    uniqueDurationMatch = false,
+                )
+            } else 0
             val score = maxOf(
                 originalScore,
                 variantScore,
-                rankScore
+                rankScore,
+                albumScore
             )
             if (score >= MIN_ACCEPTABLE_SCORE && score > bestScore) {
                 best = value
@@ -1144,8 +1985,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
     private fun searchTrackVariants(track: String): List<String> {
         val simplified = track
-            .replace(Regex("\\s*[（(][^）)]*[）)]\\s*"), " ")
-            .replace(Regex("\\s*[【\\[].*?[】\\]]\\s*"), " ")
+            .replace(PARENS_GROUP_REGEX, " ")
+            .replace(BRACKETS_GROUP_REGEX, " ")
             .trim()
         return listOf(track.trim(), simplified)
             .filter { it.isNotBlank() }
@@ -1240,10 +2081,57 @@ class DirectLyricsRepository @JvmOverloads constructor(
         return best.first
     }
 
+    internal fun coreAlbum(value: String): String = value
+        .replace(PARENS_GROUP_REGEX, " ")
+        .replace(BRACKETS_GROUP_REGEX, " ")
+        .replace(ALBUM_SUFFIX_DASH_REGEX, "")
+        .replace(ALBUM_SUFFIX_SPACE_REGEX, "")
+        .trim()
+
+    internal fun albumIdentityMatchScore(
+        track: String,
+        artist: String,
+        album: String,
+        candidateTrack: String,
+        candidateArtist: String,
+        candidateAlbum: String,
+        expectedDurationMs: Long,
+        candidateDurationMs: Long,
+        uniqueDurationMatch: Boolean,
+    ): Int {
+        if (expectedDurationMs <= 0L || candidateDurationMs <= 0L) return 0
+        val durationDelta = kotlin.math.abs(expectedDurationMs - candidateDurationMs)
+        if (durationDelta > 4_000L) return 0
+        val wantedAlbum = normalize(coreAlbum(album))
+        val foundAlbum = normalize(coreAlbum(candidateAlbum))
+        if (wantedAlbum.length < 2 || foundAlbum.length < 2) return 0
+        val albumMatches = wantedAlbum == foundAlbum ||
+            (minOf(wantedAlbum.length, foundAlbum.length) >= 3 && (wantedAlbum in foundAlbum || foundAlbum in wantedAlbum))
+        if (!albumMatches) return 0
+        val wantedArtist = normalize(artist)
+        val foundArtist = normalize(candidateArtist)
+        val wantedLatinArtist = normalize(latinizeIfAvailable(artist))
+        val foundLatinArtist = normalize(latinizeIfAvailable(candidateArtist))
+        val latinArtistContains = wantedLatinArtist.isNotBlank() && foundLatinArtist.isNotBlank() &&
+            minOf(wantedLatinArtist.length, foundLatinArtist.length) >= 4 &&
+            (wantedLatinArtist in foundLatinArtist || foundLatinArtist in wantedLatinArtist)
+        val artistMatches = wantedArtist.isNotBlank() && foundArtist.isNotBlank() &&
+            (wantedArtist == foundArtist || wantedArtist in foundArtist || foundArtist in wantedArtist ||
+                latinArtistContains || latinSimilarity(artist, candidateArtist) >= 0.58)
+        if (!artistMatches) return 0
+        val titleSim = maxOf(textSimilarity(coreTitle(track), coreTitle(candidateTrack)), latinSimilarity(track, candidateTrack))
+        val durationBonus = durationScore(expectedDurationMs, candidateDurationMs)
+        return when {
+            titleSim >= 0.50 -> 88 + durationBonus
+            uniqueDurationMatch && durationDelta <= 3_000L -> 84 + durationBonus
+            else -> 0
+        }
+    }
+
     private fun coreTitle(value: String): String = value
-        .replace(Regex("\\s*[（(][^）)]*[）)]\\s*"), " ")
-        .replace(Regex("\\s*[【\\[].*?[】\\]]\\s*"), " ")
-        .replace(Regex("\\s*(?:-|/)?\\s*(?:feat\\.?|ft\\.?|with)\\s+.+$", RegexOption.IGNORE_CASE), " ")
+        .replace(PARENS_GROUP_REGEX, " ")
+        .replace(BRACKETS_GROUP_REGEX, " ")
+        .replace(FEAT_SUFFIX_REGEX, " ")
         .trim()
 
     private fun textSimilarity(first: String, second: String): Double {
@@ -1262,11 +2150,11 @@ class DirectLyricsRepository @JvmOverloads constructor(
     private fun versionTags(value: String): Set<String> {
         val normalized = Normalizer.normalize(value, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
         return buildSet {
-            if (Regex("\\blive\\b|现场|ライヴ|ライブ").containsMatchIn(normalized)) add("live")
-            if (Regex("instrumental|伴奏|纯音乐|純音楽|off\\s*vocal").containsMatchIn(normalized)) add("instrumental")
-            if (Regex("remix|リミックス").containsMatchIn(normalized)) add("remix")
-            if (Regex("acoustic|アコースティック").containsMatchIn(normalized)) add("acoustic")
-            if (Regex("karaoke|カラオケ").containsMatchIn(normalized)) add("karaoke")
+            if (VERSION_LIVE_REGEX.containsMatchIn(normalized)) add("live")
+            if (VERSION_INST_REGEX.containsMatchIn(normalized)) add("instrumental")
+            if (VERSION_REMIX_REGEX.containsMatchIn(normalized)) add("remix")
+            if (VERSION_ACOUSTIC_REGEX.containsMatchIn(normalized)) add("acoustic")
+            if (VERSION_KARAOKE_REGEX.containsMatchIn(normalized)) add("karaoke")
         }
     }
 
@@ -1364,19 +2252,25 @@ class DirectLyricsRepository @JvmOverloads constructor(
         val titleExact = wantedTitle.isNotBlank() && wantedTitle == foundTitle
         val titleLatinSimilarity = latinSimilarity(track, candidateTrack)
         val artistLatinSimilarity = latinSimilarity(artist, candidateArtist)
+        val wantedLatinArtist = normalize(latinizeIfAvailable(artist))
+        val foundLatinArtist = normalize(latinizeIfAvailable(candidateArtist))
+        val latinArtistContains = wantedLatinArtist.isNotBlank() && foundLatinArtist.isNotBlank() &&
+            minOf(wantedLatinArtist.length, foundLatinArtist.length) >= 4 &&
+            (wantedLatinArtist in foundLatinArtist || foundLatinArtist in wantedLatinArtist)
+        val artistLatinMatched = artistLatinSimilarity >= 0.58 || latinArtistContains
         val durationReliable = expectedDurationMs > 0L && candidateDurationMs > 0L &&
             kotlin.math.abs(expectedDurationMs - candidateDurationMs) <= 12_000L
 
         if (!durationReliable) return strict
-        if (titleExact && artistLatinSimilarity >= 0.58) return 88 + durationBonus
+        if (titleExact && artistLatinMatched) return 88 + durationBonus
         if (titleLatinSimilarity >= 0.56 &&
-            (normalize(artist) == normalize(candidateArtist) || artistLatinSimilarity >= 0.58)
+            (normalize(artist) == normalize(candidateArtist) || artistLatinMatched)
         ) return 84 + durationBonus
         return strict
     }
 
     private fun containsCjk(value: String): Boolean =
-        Regex("[\\u3040-\\u30FF\\u3400-\\u9FFF\\uAC00-\\uD7AF]").containsMatchIn(value)
+        value.any { it in '\u3040'..'\u30FF' || it in '\u3400'..'\u9FFF' || it in '\uAC00'..'\uD7AF' }
 
     private fun durationScore(expectedMs: Long, candidateMs: Long): Int {
         if (expectedMs <= 0L || candidateMs <= 0L) return 0
@@ -1422,15 +2316,15 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
     private fun normalize(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFKC)
         .lowercase(Locale.ROOT)
-        .replace(Regex("[（(\\[].*?(live|remaster|版|伴奏|纯音乐|翻唱).*?[）)\\]]", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("[^\\p{L}\\p{N}]"), "")
+        .replace(VERSION_BRACKET_REGEX, "")
+        .replace(NON_ALNUM_REGEX, "")
 
     private fun titleIdentityKey(value: String): String {
         val alphanumeric = normalize(value)
         if (alphanumeric.isNotBlank()) return alphanumeric
         return Normalizer.normalize(value, Normalizer.Form.NFKC)
             .lowercase(Locale.ROOT)
-            .replace(Regex("\\s+"), "")
+            .replace(WHITESPACE_REGEX, "")
     }
 
     private fun commonPrefixRatio(first: String, second: String): Double {
@@ -1441,22 +2335,22 @@ class DirectLyricsRepository @JvmOverloads constructor(
     }
 
     private fun sameRecording(title: String, otherTitle: String, artist: String, otherArtist: String,
-                              duration: Long, otherDuration: Long): Boolean =
+                              duration: Long, otherDuration: Long, toleranceMs: Long = 3_000L): Boolean =
         titleIdentityKey(title) == titleIdentityKey(otherTitle) &&
             normalize(artist).isNotBlank() && normalize(artist) == normalize(otherArtist) &&
             versionTags(title) == versionTags(otherTitle) && duration > 0 && otherDuration > 0 &&
-            kotlin.math.abs(duration - otherDuration) <= 3000L
+            kotlin.math.abs(duration - otherDuration) <= toleranceMs
 
     private fun needsEnrichment(result: Result): Boolean = result.score >= EXACT_MATCH_SCORE &&
         (coverage(result.lyrics, result.wordLyrics) < 80 ||
-            (Regex("[a-zA-Z\\u3040-\\u30ff\\uac00-\\ud7af]").containsMatchIn(result.lyrics) &&
+            (result.lyrics.any { it in 'a'..'z' || it in 'A'..'Z' || it in '\u3040'..'\u30ff' || it in '\uac00'..'\ud7af' } &&
                 coverage(result.lyrics, result.translatedLyrics) < 80))
 
     private fun isTitleOnlyLyrics(value: String, track: String): Boolean {
-        val lines = value.lineSequence().map { it.replace(Regex("^(\\[[^]]+])+"), "").trim() }
+        val lines = value.lineSequence().map { it.replace(LRC_PREFIX_TAGS_REGEX, "").trim() }
             .filter { it.isNotBlank() }.toList()
         if (lines.size != 1) return false
-        val title = lines[0].split(Regex("\\s+[-–—]\\s+"), limit = 2)[0]
+        val title = lines[0].split(TITLE_ARTIST_DASH_REGEX, limit = 2)[0]
         return titleIdentityKey(title) == titleIdentityKey(track)
     }
 
@@ -1488,7 +2382,10 @@ class DirectLyricsRepository @JvmOverloads constructor(
         return postText(url, headers, body, "application/x-www-form-urlencoded; charset=UTF-8")
     }
 
-    private fun postText(url: String, headers: Map<String, String>, body: ByteArray, contentType: String): String {
+    private fun postText(url: String, headers: Map<String, String>, body: ByteArray, contentType: String): String =
+        String(postBytes(url, headers, body, contentType), Charsets.UTF_8)
+
+    private fun postBytes(url: String, headers: Map<String, String>, body: ByteArray, contentType: String): ByteArray {
         checkProvider(url)
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
@@ -1516,7 +2413,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
                     if (total > MAX_RESPONSE_BYTES) throw IllegalStateException("Response too large")
                     output.write(buffer, 0, read)
                 }
-                return output.toString(Charsets.UTF_8.name())
+                return output.toByteArray()
             }
         } finally {
             connection.disconnect()
@@ -1573,7 +2470,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         internal fun coverage(original: String, extra: String): Int {
             if (!isUsableLyrics(extra)) return 0
             fun timedLines(text: String): Int = text.lineSequence().count {
-                Regex("^\\[(?:\\d+:\\d+|\\d+,\\d+)").containsMatchIn(it.trim())
+                TIMED_LINE_PREFIX_REGEX.containsMatchIn(it.trim())
             }
             val base = timedLines(original).coerceAtLeast(1)
             return (timedLines(extra) * 100 / base).coerceIn(0, 100)
@@ -1605,7 +2502,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
                     coverage(result.lyrics, result.translatedLyrics) * 200 +
                     coverage(result.lyrics, result.romanizedLyrics) * 50 +
                     result.score * 100 + lyricBodyScore(result.lyrics) +
-                    (if (result.source == "网易云音乐") 4 else if (result.source == "QQ音乐") 2 else 0)
+                    (if (result.source == "网易云音乐") 4 else if (result.source == "QQ音乐") 3 else if (result.source == "酷狗音乐") 2 else 0)
             }
             return confidenceBand * 100_000 +
             coverage(result.lyrics, result.translatedLyrics) * 200 +
@@ -1615,7 +2512,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
             lyricBodyScore(result.lyrics) +
             when (result.source) {
                 "网易云音乐" -> 4
-                "QQ音乐" -> 2
+                "QQ音乐" -> 3
+                "酷狗音乐" -> 2
                 else -> 0
             }
         }
@@ -1627,27 +2525,56 @@ class DirectLyricsRepository @JvmOverloads constructor(
             ) return false
 
             val meaningful = normalized.lineSequence()
-                .map { it.replace(Regex("^(\\[[^]]+])+"), "").trim() }
+                .map { it.replace(LRC_PREFIX_TAGS_REGEX, "").trim() }
                 .filter { it.isNotBlank() }
-                .filterNot { Regex("^(?:作词|作詞|作曲|编曲|編曲|词|詞|曲|制作人|製作人|混音|母带|录音|演唱|歌手|composer|lyricist|arranger|producer)\\s*[:：]", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                .filterNot { EXTENDED_CREDIT_LINE_REGEX.containsMatchIn(it) }
                 .toList()
             if (meaningful.isEmpty()) return false
             val body = meaningful.asSequence()
                 .joinToString("")
-                .replace(Regex("[\\s,，。.!！?？、]"), "")
+                .replace(PUNCT_SPACE_STRIP_REGEX, "")
             if (body.length <= 48 && PLACEHOLDER_LYRICS.any { it.matches(body) }) return false
             return true
         }
 
         private fun lyricBodyScore(lyrics: String): Int {
-            val credit = Regex("^(作词|作詞|作曲|编曲|編曲|词|詞|曲|composer|lyricist|arranger)\\s*[:：]", RegexOption.IGNORE_CASE)
             val count = lyrics.lineSequence().count { raw ->
-                val text = raw.replace(Regex("^(\\[[^]]+])+"), "").trim()
-                text.isNotBlank() && !credit.containsMatchIn(text) &&
+                val text = raw.replace(LRC_PREFIX_TAGS_REGEX, "").trim()
+                text.isNotBlank() && !CORE_CREDIT_LINE_REGEX.containsMatchIn(text) &&
                     !text.contains("纯音乐，请欣赏")
             }
             return count.coerceAtMost(40) * 3
         }
+
+        private val HTML_TAG_REGEX = Regex("<[^>]+>")
+        private val QRC_WORD_LINE_REGEX = Regex("^\\[\\d+,\\d+]", RegexOption.MULTILINE)
+        private val QRC_WORD_MARKER_REGEX = Regex("\\(\\d+,\\d+(?:,\\d+)?\\)")
+        private val QRC_LINE_REGEX = Regex("^\\[(\\d+),(\\d+)](.*)$")
+        private val QRC_CAPTURE_MARKER_REGEX = Regex("\\((\\d+),(\\d+)(?:,\\d+)?\\)")
+        private val LRC_LINE_START_REGEX = Regex("^\\[\\d{1,3}:\\d{2}(?:[.:]\\d+)?]")
+        private val LRC_CONTAINS_TIME_REGEX = Regex("\\[\\d{1,3}:\\d{2}")
+        private val LRC_PREFIX_TAGS_REGEX = Regex("^(\\[[^]]+])+")
+        private val QQ_LEGACY_RESULT_OK_REGEX = Regex("<result>\\s*0\\s*</result>")
+        private val QQ_LYRIC_CONTENT_REGEX = Regex("LyricContent=\\\"(.*?)\\\"", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        private val YRC_WORD_LINE_REGEX = Regex("^\\[\\d+,\\d+](?:\\(\\d+,\\d+(?:,\\d+)?\\))", RegexOption.MULTILINE)
+        private val PARENS_GROUP_REGEX = Regex("\\s*[（(][^）)]*[）)]\\s*")
+        private val BRACKETS_GROUP_REGEX = Regex("\\s*[【\\[].*?[】\\]]\\s*")
+        private val ALBUM_SUFFIX_DASH_REGEX = Regex("\\s*[-–—]\\s*(?:EP|E\\.P\\.|Single|Deluxe(?:\\s+Edition)?|Remaster(?:ed)?)\\s*$", RegexOption.IGNORE_CASE)
+        private val ALBUM_SUFFIX_SPACE_REGEX = Regex("\\s+(?:EP|E\\.P\\.|Single)\\s*$", RegexOption.IGNORE_CASE)
+        private val FEAT_SUFFIX_REGEX = Regex("\\s*(?:-|/)?\\s*(?:feat\\.?|ft\\.?|with)\\s+.+$", RegexOption.IGNORE_CASE)
+        private val VERSION_LIVE_REGEX = Regex("\\blive\\b|现场|ライヴ|ライブ")
+        private val VERSION_INST_REGEX = Regex("instrumental|伴奏|纯音乐|純音楽|off\\s*vocal")
+        private val VERSION_REMIX_REGEX = Regex("remix|リミックス")
+        private val VERSION_ACOUSTIC_REGEX = Regex("acoustic|アコースティック")
+        private val VERSION_KARAOKE_REGEX = Regex("karaoke|カラオケ")
+        private val VERSION_BRACKET_REGEX = Regex("[（(\\[].*?(live|remaster|版|伴奏|纯音乐|翻唱).*?[）)\\]]", RegexOption.IGNORE_CASE)
+        private val NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]")
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val TITLE_ARTIST_DASH_REGEX = Regex("\\s+[-–—]\\s+")
+        private val TIMED_LINE_PREFIX_REGEX = Regex("^\\[(?:\\d+:\\d+|\\d+,\\d+)")
+        private val EXTENDED_CREDIT_LINE_REGEX = Regex("^(?:作词|作詞|作曲|编曲|編曲|词|詞|曲|制作人|製作人|混音|母带|录音|演唱|歌手|composer|lyricist|arranger|producer)\\s*[:：]", RegexOption.IGNORE_CASE)
+        private val CORE_CREDIT_LINE_REGEX = Regex("^(作词|作詞|作曲|编曲|編曲|词|詞|曲|composer|lyricist|arranger)\\s*[:：]", RegexOption.IGNORE_CASE)
+        private val PUNCT_SPACE_STRIP_REGEX = Regex("[\\s,，。.!！?？、]")
 
 
         private const val LOG_TAG = "DesktopLyrics"
@@ -1662,13 +2589,21 @@ class DirectLyricsRepository @JvmOverloads constructor(
         private const val IDENTITY_MIN_SCORE = 50
         private const val IDENTITY_STRONG_SCORE = 75
         private const val IDENTITY_MIN_MARGIN = 5
-        private const val MAX_LYRIC_CANDIDATES_PER_QUERY = 4
+        private const val MAX_LYRIC_CANDIDATES_PER_QUERY = 6
+        private const val MAX_NETEASE_CANDIDATES_PER_QUERY = 8
+        private val NETEASE_EAPI_KEY = "e82ckenh8dichen8".toByteArray(Charsets.US_ASCII)
         private val PLACEHOLDER_LYRICS = listOf(
             Regex("^(?:此|该)?歌曲(?:为)?(?:一首)?(?:没有填词的|无歌词的)?纯音乐请您?欣赏$"),
             Regex("^纯音乐请您?欣赏$"),
             Regex("^(?:暂无|暂未匹配到|没有|无)歌词$"),
             Regex("^歌词暂无$")
         )
+        private const val BROWSE_CACHE_TTL_MS = 120_000L
+        private data class CachedBrowse(val cachedAtMs: Long, val results: Map<String, List<Result>>)
+        private val browseCache = ConcurrentHashMap<String, CachedBrowse>()
+        private val identityCache = ConcurrentHashMap<String, ResolvedIdentity>()
+        private val providerCooldown = ConcurrentHashMap<String, Long>()
+
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
     }

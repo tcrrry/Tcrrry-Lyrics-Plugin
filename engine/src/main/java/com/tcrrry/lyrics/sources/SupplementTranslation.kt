@@ -112,8 +112,15 @@ class SupplementTranslation(private val context: Context) {
     private fun cacheFile(key: String) = File(context.pluginCacheDir, "translations/${hash(key)}.json")
     private fun canonicalText(text: String) = text.trim().replace(Regex("\\s+"), " ")
 
-    suspend fun translate(payload: String, emit: (JSONObject) -> Unit) = withContext(Dispatchers.IO) {
-        val mode = prefs.getString("mode", "off") ?: "off"
+    suspend fun translate(payload: String, emit: (JSONObject) -> Unit) =
+        translateWithMode(payload = payload, modeOverride = null, emit = emit)
+
+    suspend fun translateWithMode(
+        payload: String,
+        modeOverride: String? = null,
+        emit: (JSONObject) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val mode = modeOverride ?: (prefs.getString("mode", "off") ?: "off")
         if (mode == "off") return@withContext
         val input = JSONArray(payload)
         require(input.length() <= 1000)
@@ -179,6 +186,82 @@ class SupplementTranslation(private val context: Context) {
                 }
                 require(batch.all { cacheFile(identity + canonicalText(it.text)).exists() }) { "部分翻译未返回，可稍后重试" }
             }
+        }
+    }
+
+    /**
+     * Explicitly runs translation using the configured custom API profile regardless of global
+     * supplement translation mode, updating the shared per-line cache so saved lines can be reused.
+     */
+    suspend fun translateWithApi(
+        payload: String,
+        profileId: String? = null,
+        forceRefresh: Boolean = false,
+        onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
+        emit: (JSONObject) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val input = JSONArray(payload)
+        require(input.length() <= 1000)
+        val lines = (0 until input.length()).map {
+            val row = input.getJSONObject(it)
+            Line(row.getInt("id"), row.getString("text").take(2000))
+        }.filter { it.text.isNotBlank() }
+        if (lines.isEmpty()) {
+            onProgress(0, 0)
+            return@withContext
+        }
+        val profile = TranslationApiProfiles.find(context, profileId ?: prefs.getString("active_api_profile", null))
+        val endpoint = prefs.getString(TranslationApiProfiles.endpointKey(profile.id), profile.defaultEndpoint).orEmpty()
+        val model = prefs.getString(TranslationApiProfiles.modelKey(profile.id), profile.defaultModel).orEmpty()
+        val key = SecretStorage(context, profile.id).read()
+        require(endpoint.startsWith("https://") && model.isNotBlank() && key.isNotBlank()) {
+            "请先在「翻译与注音 → 补充翻译 → 自定义 API」配置 HTTPS 地址、模型和 API Key"
+        }
+        val identity = "api|null|${profile.id}|$endpoint|$model|v1|"
+        val groups = lines.groupBy { canonicalText(it.text) }
+        val pending = mutableListOf<Line>()
+        var doneCount = 0
+        fun deliver(row: Line, text: String) {
+            emit(JSONObject().put("id", row.id).put("text", text).put("source", "AI 译"))
+        }
+        for ((canonical, sameLines) in groups) {
+            val cached = if (!forceRefresh) runCatching {
+                JSONObject(cacheFile(identity + canonical).readText()).getString("text")
+            }.getOrNull() else null
+            if (!cached.isNullOrBlank()) {
+                sameLines.forEach { deliver(it, cached) }
+                doneCount += sameLines.size
+            } else {
+                pending += sameLines.first()
+            }
+        }
+        onProgress(doneCount, lines.size)
+        if (pending.isEmpty()) return@withContext
+        fun store(row: Line, text: String) {
+            if (text.isBlank()) return
+            val canonical = canonicalText(row.text)
+            val file = cacheFile(identity + canonical)
+            file.parentFile?.mkdirs()
+            file.writeText(JSONObject().put("text", text).toString())
+            val sameLines = groups[canonical].orEmpty()
+            sameLines.forEach { deliver(it, text) }
+            doneCount += sameLines.size
+        }
+        val policy = apiPolicy(profile, endpoint, model)
+        for (batch in pending.chunked(policy.batchSize)) {
+            currentCoroutineContext().ensureActive()
+            val result = requestApiResilient(endpoint, model, key, batch, policy)
+            currentCoroutineContext().ensureActive()
+            for (row in batch) result[row.id]?.let { store(row, it) }
+            val missing = batch.filter { it.id !in result }
+            if (missing.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                val retry = requestApiResilient(endpoint, model, key, missing, policy)
+                currentCoroutineContext().ensureActive()
+                for (row in missing) retry[row.id]?.let { store(row, it) }
+            }
+            onProgress(doneCount.coerceAtMost(lines.size), lines.size)
+            require(batch.all { cacheFile(identity + canonicalText(it.text)).exists() }) { "部分翻译未返回，可稍后重试" }
         }
     }
 

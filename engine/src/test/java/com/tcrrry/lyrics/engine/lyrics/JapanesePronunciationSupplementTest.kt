@@ -89,4 +89,38 @@ class JapanesePronunciationSupplementTest {
         assertNull(JapanesePronunciationSupplement.alignedUnits("5畳半", "go jou han extra"))
     }
 
+    @Test fun mergedThirdPartyReadingLineIsReplacedWithOfflinePronunciationWhileKeepingValidLines() {
+        val result = Result(
+            source = "QQ音乐",
+            lyrics = "[01:03.140]言葉は blah blah blah\n[01:05.380]器用なのは 口先だけ？",
+            romanizedLyrics = "[01:03.140]ko to ba wa blah blah blah ki yo u na no wa ku chi sa ki da ke?\n[01:05.380]ki yo u na no wa ku chi sa ki da ke?",
+        )
+        val filled = JapanesePronunciationSupplement.fill(result)
+        assertTrue(63_140L in filled.supplementalPronunciationStarts)
+        assertFalse(65_380L in filled.supplementalPronunciationStarts)
+        val entries = DesktopLyricsTtmlConverter.pronunciationEntries(filled)
+        assertEquals(2, entries.size)
+        val line1Pron = entries.first { it.first == 63_140L }.second
+        assertEquals("kotoba wa blah blah blah", line1Pron)
+        assertFalse(line1Pron.contains("ki yo u"))
+        assertEquals("ki yo u na no wa ku chi sa ki da ke?", entries.first { it.first == 65_380L }.second)
+    }
+
+    @Test fun repeatedFailedAndMatchedAlignmentsStayDeterministicAndFast() {
+        val mismatchedOriginal = "君がいない世界は切なくて恋しくて泣きそうで今日もまた"
+        val mismatchedReading = "totally mismatched reading that forces backtracking across clauses"
+        val matchedOriginal = "他の誰にも言えない気持ち"
+        val matchedReading = "ho ka no da re ni mo i e na i ki mo chi"
+        val startNs = System.nanoTime()
+        repeat(50) {
+            assertNull(JapanesePronunciationSupplement.alignedUnits(mismatchedOriginal, mismatchedReading, spatialVariants = true))
+            assertNull(JapaneseRubyAlignment.align(mismatchedOriginal, mismatchedReading))
+            val matched = JapanesePronunciationSupplement.alignedUnits(matchedOriginal, matchedReading, spatialVariants = true)
+            assertNotNull(matched)
+            assertNotNull(JapaneseRubyAlignment.align(matchedOriginal, matchedReading))
+        }
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertTrue("Expected cached/memoized alignments < 2000ms, got ${elapsedMs}ms", elapsedMs < 2000L)
+    }
+
 }

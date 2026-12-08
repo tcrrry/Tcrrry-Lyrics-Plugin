@@ -134,7 +134,7 @@ internal object OpeningCreditsPolicy {
 
     fun hiddenIndices(source: String, lines: List<String>, enabled: Boolean,
         title: String = "", artist: String = "", starts: List<Long> = emptyList()): Set<Int> {
-        if (!enabled || source !in setOf("QQ音乐", "网易云音乐")) return emptySet()
+        if (!enabled || source !in setOf("QQ音乐", "网易云音乐", "酷狗音乐")) return emptySet()
         val texts = lines.map(::unwrapped)
         val fillers = texts.map(::isFiller)
         val fields = texts.map(::field)

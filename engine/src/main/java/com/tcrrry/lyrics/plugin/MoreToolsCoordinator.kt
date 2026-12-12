@@ -83,7 +83,7 @@ internal object MoreToolsCoordinator {
         val host1626Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
             context.hostVersionCode == 1626L && context.hostVersionName == "7.0.3"
         val host1629Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
-            context.hostVersionCode == 1629L && context.hostVersionName == "7.1.0-beta"
+            context.hostVersionCode in setOf(1629L, 1631L) && context.hostVersionName == "7.1.0-beta"
         hostPlaylistToolsSupported = host1626Supported || host1629Supported
         com.tcrrry.lyrics.listentogether.ListenTogetherManager.attach(context, hostPlaylistToolsSupported)
         ListenTogetherChatOverlay.attach()

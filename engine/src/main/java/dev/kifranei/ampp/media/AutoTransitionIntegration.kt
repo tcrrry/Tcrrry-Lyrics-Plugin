@@ -77,7 +77,51 @@ internal class AutoTransitionIntegration(
     @Volatile
     private var activeFadeDurationMs: Long = 6_000L
 
-    fun syncExternalEnabled(newState: Boolean) {
+    @Volatile private var hostMixActive = false
+    internal fun yieldsToHost() = hostMixActive
+
+    internal fun observeHostMix(scope: PluginScope) {
+        val loader = MediaRuntime.context.javaClass.classLoader ?: return
+        val type = runCatching { loader.loadClass("dev.amenhancer.module.hook.AutoMixPlayback") }.getOrNull() ?: return
+        val observer = PluginScope()
+        scope.onClose(observer::close)
+        runCatching {
+            val state = type.getDeclaredField("enabled").apply { isAccessible = true }
+            fun update(active: Boolean) {
+                if (hostMixActive == active) return
+                hostMixActive = active
+                main.post {
+                    if (!scope.isActive || hostMixActive != active) return@post
+                    if (active) {
+                        crossfadeInProgress = false
+                        activePlan = null
+                        releaseFadeOverride()
+                        AutoTransitionProgressBar.setTransitionActive(false)
+                        AutoMixEqualizer.stop()
+                    }
+                    AutoTransitionUi.syncVisible(!active && showQueueButton())
+                    syncExternalEnabled(enabled())
+                }
+            }
+            val work = type.getDeclaredMethod("onWork", Any::class.java)
+            MediaRuntime.observeMethod(work, object : PluginMethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    update(state.getBoolean(param.thisObject))
+                }
+            }, observer)
+            MediaRuntime.observeMethod(type.getDeclaredMethod("setEnabled", Boolean::class.javaPrimitiveType),
+                object : PluginMethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable == null) update(state.getBoolean(param.thisObject))
+                    }
+                }, observer)
+            observer.activate()
+            scope.suspended = { hostMixActive }
+        }.onFailure { observer.close(); MediaRuntime.log("AM++ AutoMix observer unavailable", it) }
+    }
+
+    fun syncExternalEnabled(requested: Boolean) {
+        val newState = requested && !hostMixActive
         AutoTransitionUi.syncEnabled(newState)
         if (newState == runtimeEnabled) {
             if (newState && !crossfadeStateApplied) armNativeCrossfadeEngineIfNeeded()
@@ -87,12 +131,12 @@ internal class AutoTransitionIntegration(
         if (newState) {
             armNativeCrossfadeEngineIfNeeded()
         } else {
-            flog("auto_transition soft-disabled (native engine kept armed, zero audio glitch)")
+            if (!hostMixActive) releaseFadeOverride()
         }
     }
 
     fun syncQueueButtonVisible(visible: Boolean) {
-        AutoTransitionUi.syncVisible(visible)
+        AutoTransitionUi.syncVisible(visible && !hostMixActive)
     }
 
     private fun effectiveFallbackSec(): Int =
@@ -176,6 +220,21 @@ internal class AutoTransitionIntegration(
     // CrossFadeState 是 @IntDef 注解：AUTOMATIC=0, MANUAL=1, OFF=2
     private val STATE_AUTOMATIC = 0
     private val STATE_OFF = 2
+    @Volatile private var previousFadeState = STATE_OFF
+    @Volatile private var previousFadeDuration: Int? = null
+    private fun releaseFadeOverride() {
+        if (!crossfadeStateApplied) return
+        crossfadeStateApplied = false
+        val player = exoMediaPlayer ?: return
+        val setter = setCrossFadeStateMethod ?: return
+        runCatching {
+            ownStateCall.set(true)
+            try {
+                previousFadeDuration?.let { setCrossFadeDurationMethod?.invoke(player, it) }
+                setter.invoke(player, previousFadeState)
+            } finally { ownStateCall.remove(); previousFadeDuration = null }
+        }.onFailure { flog("Failed to restore original crossfade state: $it") }
+    }
 
     private fun flog(msg: String) {
         MediaRuntime.log("auto_transition: $msg")
@@ -186,7 +245,8 @@ internal class AutoTransitionIntegration(
         val scope = PluginScope()
         try {
             var applied = 0
-            runtimeEnabled = enabled()
+            observeHostMix(scope)
+            runtimeEnabled = enabled() && !hostMixActive
             FileLogger.init(MediaRuntime.context.application)
 
             // 反射准备 setter 方法（参数都是 int）
@@ -210,6 +270,7 @@ internal class AutoTransitionIntegration(
                         if (param.throwable != null) return
                         if (ownStateCall.get() == true) return
                         val requested = param.args.getOrNull(0) as? Int ?: return
+                        previousFadeState = requested
                         if (!runtimeEnabled) {
                             if (requested != STATE_AUTOMATIC) crossfadeStateApplied = false
                             return
@@ -228,19 +289,23 @@ internal class AutoTransitionIntegration(
             }
 
             // ---- 0) UI 注入：队列页 AutoMix 按钮 ----
+            val uiScope = PluginScope()
+            scope.onClose(uiScope::close)
+            uiScope.activate()
             AutoTransitionUi.enabled = runtimeEnabled
-            AutoTransitionUi.showButton = showQueueButton()
-            AutoTransitionUi.onToggle = { newState ->
+            AutoTransitionUi.showButton = !hostMixActive && showQueueButton()
+            AutoTransitionUi.onToggle = toggle@{ newState ->
+                if (hostMixActive) { AutoTransitionUi.syncEnabled(false); return@toggle }
                 runtimeEnabled = newState
                 if (newState) {
                     armNativeCrossfadeEngineIfNeeded()
                 } else {
-                    flog("auto_transition soft-disabled via UI (zero audio glitch)")
+                    releaseFadeOverride()
                 }
                 onRuntimeToggle?.invoke(newState)
                 flog("UI toggled -> $newState (persisted, zero-stutter soft gate)")
             }
-            val uiInstalled = AutoTransitionUi.install(scope, MediaRuntime.context.application, build.packageName)
+            val uiInstalled = AutoTransitionUi.install(uiScope, MediaRuntime.context.application, build.packageName)
             if (uiInstalled) applied++
             val pbInstalled = AutoTransitionProgressBar.install(scope, build.packageName)
             if (pbInstalled) applied++
@@ -446,14 +511,11 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(maybeStart, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
-                        if (ListenTogetherManager.shouldSuspendLocalMix()) {
+                        if (runtimeEnabled && ListenTogetherManager.shouldSuspendLocalMix()) {
                             param.result = false
                             return
                         }
                         if (!runtimeEnabled) {
-                            if (crossfadeStateApplied && !crossfadeInProgress) {
-                                param.result = false
-                            }
                             return
                         }
                         val fadeControl = param.thisObject
@@ -586,14 +648,11 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(isEnabled, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
-                        if (ListenTogetherManager.shouldSuspendLocalMix()) {
+                        if (runtimeEnabled && ListenTogetherManager.shouldSuspendLocalMix()) {
                             param.result = false
                             return
                         }
                         if (!runtimeEnabled) {
-                            if (crossfadeStateApplied && !crossfadeInProgress) {
-                                param.result = false
-                            }
                             return
                         }
                         param.result = true
@@ -679,14 +738,11 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(canFadeMethod, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
-                        if (ListenTogetherManager.shouldSuspendLocalMix()) {
+                        if (runtimeEnabled && ListenTogetherManager.shouldSuspendLocalMix()) {
                             param.result = false
                             return
                         }
                         if (!runtimeEnabled) {
-                            if (crossfadeStateApplied && !crossfadeInProgress) {
-                                param.result = false
-                            }
                             return
                         }
                         val fc = param.thisObject ?: return
@@ -1216,17 +1272,7 @@ internal class AutoTransitionIntegration(
                 runtimeEnabled = false
                 crossfadeInProgress = false
                 AutoTransitionProgressBar.setTransitionActive(false)
-                if (crossfadeStateApplied) {
-                    val holder = exoMediaPlayer
-                    val setter = setCrossFadeStateMethod
-                    if (holder != null && setter != null) {
-                        runCatching {
-                            ownStateCall.set(true)
-                            try { setter.invoke(holder, STATE_OFF) } finally { ownStateCall.remove() }
-                        }
-                    }
-                    crossfadeStateApplied = false
-                }
+                if (!hostMixActive) releaseFadeOverride()
                 AutoMixEqualizer.stop()
                 activeAnalysisProvider = null
                 analysis.close()
@@ -1407,13 +1453,17 @@ internal class AutoTransitionIntegration(
         return false
     }
 
-    /** 仅在必要时一次性把原生引擎切到 AUTOMATIC(0)；后续开关走零卡顿软门控，不调用 setCrossFadeState(OFF) 以免冲洗 AudioTrack 引起爆音/卡顿。 */
+    /** 接管时保存原生状态与时长，关闭或让位时恢复。 */
     private fun armNativeCrossfadeEngineIfNeeded() {
+        if (hostMixActive || !runtimeEnabled) return
         synchronized(stateLock) {
             if (crossfadeStateApplied) return
             val holder = exoMediaPlayer ?: return
             val setter = setCrossFadeStateMethod ?: return
             crossfadeStateApplied = true
+            previousFadeState = runCatching { holder.javaClass.getMethod("getCrossFadeState").invoke(holder) as Int }
+                .getOrDefault(previousFadeState)
+            previousFadeDuration = runCatching { holder.javaClass.getMethod("getCrossFadeDuration").invoke(holder) as Int }.getOrNull()
             val armed = runCatching {
                 ownStateCall.set(true)
                 try {

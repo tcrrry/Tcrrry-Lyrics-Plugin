@@ -197,6 +197,7 @@ internal object KifraneiAppearanceBridge {
     }
 
     fun autoTransitionMenuSummary(context: Context): String {
+        if (activeAutoTransition?.yieldsToHost() == true) return "AM++ 自动过渡已开启 · 插件已让位"
         val cfg = config(context)
         val snap = conflictSnapshot(context)
         return when {
@@ -498,7 +499,8 @@ internal object KifraneiAppearanceBridge {
         var installedAuto: AutoTransitionIntegration? = null
         reconcileSlot(
             SlotKey.AUTO_TRANSITION,
-            shouldRun = extendedControls && (cfg.autoTransition || activeSlots.containsKey(SlotKey.AUTO_TRANSITION)) &&
+            shouldRun = extendedControls &&
+                (cfg.autoTransition || cfg.autoTransitionShowQueueButton || activeSlots.containsKey(SlotKey.AUTO_TRANSITION)) &&
                 !snap.isYielded(KifraneiCapability.AUTO_TRANSITION),
             onClose = {
                 if (activeAutoTransition === installedAuto) {

@@ -27,4 +27,20 @@ public class PlaybackIntentClickGateTest {
         long old = gate.click(true); gate.click(true); gate.cancel(old); assertTrue(gate.consume());
         long failed = gate.click(true); gate.cancel(failed); assertFalse(gate.consume());
     }
+    @Test public void tapAuthorizesComposeAndTrackClicksWithoutCancellingExplicitButton() {
+        long[] now = {100}; PlaybackIntentClickGate gate = new PlaybackIntentClickGate(() -> now[0], 10_000);
+        assertFalse(gate.consumeAny());
+        gate.tap();
+        assertTrue(gate.consumeAny());
+        assertFalse(gate.consumeAny());
+        gate.tap();
+        now[0] = 10_101;
+        assertFalse(gate.consumeAny());
+        now[0] = 20_000;
+        gate.click(true);
+        gate.tap();
+        assertTrue(gate.consume());
+        assertTrue(gate.consumeAny());
+        assertFalse(gate.consumeAny());
+    }
 }

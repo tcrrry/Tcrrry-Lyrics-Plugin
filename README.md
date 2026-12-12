@@ -1,17 +1,23 @@
 # Tcrrry 歌词增强
 
-当前正式版 **1.4.7**，适配 AM++ 1.7.2／Apple Music 7.1.0 beta（1629）与 AM++ 1.7.1／Apple Music 7.0.3（1626）。两版均支持 LyricKt 歌词界面。较早宿主继续使用原有歌词路径，部分功能依赖宿主版本。
+当前正式版 **1.4.8**，适配 AM++ 1.7.4／Apple Music 7.1.0 beta（1631）、AM++ 1.7.2／Apple Music 7.1.0 beta（1629）与 AM++ 1.7.1／Apple Music 7.0.3（1626）。三版均支持 LyricKt 歌词界面。较早宿主继续使用原有歌词路径，部分功能依赖宿主版本。
 
-[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.4.7.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.7/Tcrrry-Lyrics-Plugin-1.4.7.zip)
+[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.4.8.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.8/Tcrrry-Lyrics-Plugin-1.4.8.zip)
 [![下载翻译插件 ZIP](docs/images/downloads/translation-zip.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
 
-[1.4.7 发布说明](docs/RELEASE-1.4.7.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
+[1.4.8 发布说明](docs/RELEASE-1.4.8.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
 
 只需要歌词功能，导入歌词 ZIP 即可。需要离线机器翻译，再导入并启用翻译 ZIP；两个文件都在 AM++ 插件管理器导入，**无需安装翻译 APK**。中文模型内置，其他语言按需下载；下载语言包需要开启代理，下载完成后可离线使用。
 
 ## 一起听
 
-在 Apple Music 1626 或 1629 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+在 Apple Music 1626、1629 或 1631 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+
+## 1.4.8 更新
+
+- Apple Music 1631 与 AM++ 1.7.4 适配：新增 Apple Music 7.1.0-beta（1631）宿主配置与 LyricKt 映射；检测到宿主 AutoMix 启用时插件自动暂停过渡回调并隐藏队列混音按钮，关闭宿主 AutoMix 后按本地偏好恢复。
+- 播放队列自动过渡按钮修复与视觉对齐：修复队列模式栏偶发不展开为 4 键导致按钮消失的问题，重写按钮位置、间距与亮度渲染，与左侧三个按钮保持一致排布与质感。
+- 单曲循环覆盖与随机播放互斥逻辑完善：补齐 1629/1631 触摸点击门控与 10 秒异步请求窗口，非目标点击不再误清在途请求，实现单曲循环与随机播放的“最后意图优先”互斥与切歌兜底恢复。
 
 ## 1.4.7 更新
 

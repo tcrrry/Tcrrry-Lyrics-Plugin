@@ -20,9 +20,9 @@ class LyricsPlugin : AmppPlugin() {
     private val settingsViews=java.util.Collections.newSetFromMap(java.util.WeakHashMap<View,Boolean>())
     private val dialogs=java.util.Collections.newSetFromMap(java.util.WeakHashMap<android.app.Dialog,Boolean>())
     override fun onLoad(context: PluginContext) {
-        val host1629 = context.hostVersionCode == 1629L && context.hostVersionName == "7.1.0-beta"
+        val host1629 = context.hostVersionCode in setOf(1629L, 1631L) && context.hostVersionName == "7.1.0-beta"
         if(context.hostPackageName !in setOf("com.apple.android.music","com.tcrrry.ampplyrics.coexist") || !(host1629 || (context.hostVersionCode in setOf(1606L,1609L,1613L) && context.hostVersionName=="7.0.0-beta") || (context.hostVersionCode==1614L && context.hostVersionName=="7.0.0") || (context.hostVersionCode==1622L && context.hostVersionName=="7.0.1") || (context.hostVersionCode==1626L && context.hostVersionName=="7.0.3")))
-            throw PluginUnsupportedException("歌词插件仅适配 Apple Music 7.0.0-beta / 1606、1609、1613，7.0.0 / 1614、7.0.1 / 1622、7.0.3 / 1626 和 7.1.0-beta / 1629")
+            throw PluginUnsupportedException("歌词插件仅适配 Apple Music 7.0.0-beta / 1606、1609、1613，7.0.0 / 1614、7.0.1 / 1622、7.0.3 / 1626 和 7.1.0-beta / 1629、1631")
         runtime=context;PluginLifetime.attach(context);PluginDiagnosticLog.attach(context)
         HostResourceRecovery.install(context)
         NativeLyricsHostContract.verify(context.hostClassLoader)
@@ -54,7 +54,7 @@ class LyricsPlugin : AmppPlugin() {
         }
         NativeLyricsSourceMenu.install(context.hostClassLoader,{currentSong.current()?.details?.appleMusicId},::openSettings,build)
         val lyricKt = PluginLyricKtBridge(currentSong, config).takeIf { it.install() }
-        if (host1629 && lyricKt == null) throw PluginUnsupportedException("Apple Music 1629 的 LyricKt 歌词桥未加载")
+        if (host1629 && lyricKt == null) throw PluginUnsupportedException("Apple Music ${context.hostVersionCode} 的 LyricKt 歌词桥未加载")
         requireActive("歌词匹配",AppleMusicCustomLyricsTarget(context.application,config,resolver,currentSong,automatic,lyricKt).install())
         val glowForegroundField = when (context.hostVersionCode) {
             1622L -> "Y"

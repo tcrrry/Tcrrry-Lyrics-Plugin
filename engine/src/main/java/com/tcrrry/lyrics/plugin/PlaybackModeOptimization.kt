@@ -29,7 +29,7 @@ internal object PlaybackModeOptimization {
     }
     private fun prepare() {
         val context = runtime ?: return
-        if (controls != null || context.hostVersionCode !in setOf(1609L, 1613L, 1614L, 1622L, 1626L, 1629L)) return
+        if (controls != null || context.hostVersionCode !in setOf(1609L, 1613L, 1614L, 1622L, 1626L, 1629L, 1631L)) return
         val candidate = PlaybackIntentPlugin()
         try {
             candidate.onLoad(context)

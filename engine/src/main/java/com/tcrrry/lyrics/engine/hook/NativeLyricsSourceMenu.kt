@@ -341,7 +341,7 @@ internal object NativeLyricsSourceMenu {
     }
 
     fun install(loader: ClassLoader, currentId: () -> Long?, openSettings: (Activity) -> Unit, build: TargetBuild = TargetBuild.UNKNOWN) {
-        val host1629 = build.versionCode == 1629L && build.versionName == "7.1.0-beta"
+        val host1629 = build.versionCode in setOf(1629L, 1631L) && build.versionName == "7.1.0-beta"
         NativeLyricsPronunciation.install(loader)
         if (!host1629) NativeLyricsPronunciationSubtitle.install(loader, build)
         val fragment = loader.lyricsClass("com.apple.android.music.player.fragment.PlayerLyricsViewFragment")

@@ -26,11 +26,11 @@ internal object NativeLyricsAuxiliaryControls {
 
     private fun isHost1629(): Boolean =
         PluginLifetime.alive &&
-            PluginLifetime.context.hostVersionCode == 1629L &&
+            PluginLifetime.context.hostVersionCode in setOf(1629L, 1631L) &&
             PluginLifetime.context.hostVersionName == "7.1.0-beta"
 
     internal fun setterClassName(host1629: Boolean = isHost1629()): String =
-        if (host1629) "h7c" else NativeLyricsHostContract.className("ja.i0")
+        if (host1629 && PluginLifetime.alive && PluginLifetime.context.hostVersionCode == 1631L) "k8c" else if (host1629) "h7c" else NativeLyricsHostContract.className("ja.i0")
 
     internal fun adapterFieldName(host1629: Boolean = isHost1629()): String =
         if (host1629) "j0" else "p0"

@@ -65,7 +65,7 @@ internal object MediaRuntime {
         val guard = CallbackGuard(member, MediaDiag.capability, "hook")
         val registration = context.hooks.hook(member, false, object : PluginHook {
             fun run(call: PluginCall, after: Boolean) {
-                if (!scope.isActive || guard.disabled) return
+                if (!scope.isActive || guard.disabled || scope.suspended?.invoke() == true) return
                 val staged = PluginCall(call.method, call.receiver, call.arguments.copyOf(), call.result, call.throwable)
                 val param = PluginMethodHook.MethodHookParam(staged)
                 if (!guard.run(after) { if (after) callback.afterHookedMethod(param) else callback.beforeHookedMethod(param) }) return
@@ -88,7 +88,7 @@ internal object MediaRuntime {
             fun param(call: PluginObservation) = PluginMethodHook.MethodHookParam(
                 PluginCall(call.method, call.receiver, call.arguments, call.result, call.throwable))
             fun run(call: PluginObservation, after: Boolean) {
-                if (!scope.isActive || guard.disabled) return
+                if (!scope.isActive || guard.disabled || scope.suspended?.invoke() == true) return
                 guard.run(after) { if (after) callback.afterHookedMethod(param(call)) else callback.beforeHookedMethod(param(call)) }
             }
             override fun before(call: PluginObservation) = run(call, false)
@@ -143,6 +143,7 @@ internal abstract class PluginMethodHook {
 }
 
 internal class PluginScope : AutoCloseable {
+    @Volatile var suspended: (() -> Boolean)? = null
     private val closed = AtomicBoolean()
     private val cleanup = ArrayList<() -> Unit>()
     @Volatile var isActive = false

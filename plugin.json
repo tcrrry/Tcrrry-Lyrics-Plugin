@@ -4,9 +4,9 @@
   "id": "com.tcrrry.lyrics",
   "name": "Tcrrry 歌词增强",
   "author": "Tcrrry",
-  "versionName": "1.4.7",
-  "versionCode": 181,
+  "versionName": "1.4.8",
+  "versionCode": 185,
   "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
   "minAndroidApi": 31,
-  "description": "全面优化切歌与歌词滚动流畅度，修复假名注音与匹配卡顿；细化 AM++ 宿主来源与译音标识，支持宿主自定义 TTML；增强日文/跨语言歌手与歌名自动匹配准确度。"
+  "description": "适配 Apple Music 1631，宿主 AutoMix 开启时插件自动让位；修复播放队列自动过渡按钮对齐与显示问题，完善单曲循环覆盖与随机播放互斥逻辑。"
 }

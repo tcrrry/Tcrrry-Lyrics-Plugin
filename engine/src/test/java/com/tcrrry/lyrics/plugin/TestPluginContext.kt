@@ -23,7 +23,11 @@ class TestPluginContext : PluginContext, PluginHooks {
     override fun log(message:String,error:Throwable?) {}
     override fun onClose(action:Runnable) { actions+=action }
     override fun claimResource(key:String,exclusive:Boolean)=PluginRegistration {}
-    override fun observe(target:Executable,callback:PluginObserver)=PluginRegistration {}
+    val observers = linkedMapOf<Executable, PluginObserver>()
+    override fun observe(target:Executable,callback:PluginObserver): PluginRegistration {
+        observers[target] = callback
+        return PluginRegistration { observers.remove(target) }
+    }
     override fun hook(target:Executable,exclusive:Boolean,callback:PluginHook):PluginRegistration {
         callbacks[target]=callback
         return PluginRegistration { callbacks.remove(target) }

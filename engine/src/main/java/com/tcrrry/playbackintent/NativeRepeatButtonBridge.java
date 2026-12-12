@@ -36,9 +36,10 @@ final class NativeRepeatButtonBridge {
             RepeatCommand command) throws Exception {
         this.runtime=runtime; this.host=host; this.radio=radio; this.command=command;
         ClassLoader loader=runtime.getHostClassLoader();
-        boolean is1629 = runtime.getHostVersionCode() == 1629L;
+        boolean is1631 = runtime.getHostVersionCode() == 1631L;
+        boolean is1629 = is1631 || runtime.getHostVersionCode() == 1629L;
         boolean uses1622Binding = runtime.getHostVersionCode() == 1622L || runtime.getHostVersionCode() == 1626L;
-        Class<?> owner = loader.loadClass(is1629 ? "mua" : (uses1622Binding ? "q8.i8" : "q8.j8"));
+        Class<?> owner = loader.loadClass(is1631 ? "vva" : is1629 ? "mua" : (uses1622Binding ? "q8.i8" : "q8.j8"));
         root = loader.loadClass("androidx.databinding.ViewDataBinding").getDeclaredField("d");
         if (root.getType() != View.class) throw new IllegalStateException("Unexpected binding root");
         root.setAccessible(true);

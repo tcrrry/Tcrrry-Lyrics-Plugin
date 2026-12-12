@@ -59,12 +59,13 @@ public final class SleepTimerHostContract {
     final Method liveDataPostValueMethod;
 
     public SleepTimerHostContract(ClassLoader loader, boolean host1629) throws Exception {
+        boolean host1631 = host1629 && com.tcrrry.lyrics.plugin.PluginLifetime.INSTANCE.getContext().getHostVersionCode() == 1631L;
         Class<?> mediaEntityClass = loader.loadClass("com.apple.android.music.mediaapi.models.MediaEntity");
         Class<?> mutableLiveDataClass = loader.loadClass("androidx.lifecycle.MutableLiveData");
         sleepTimerClass = loader.loadClass("com.apple.android.music.playback.SleepTimer");
         Class<?> sleepTimerOptionClass = loader.loadClass(host1629 ? "com.apple.android.music.common.actionsheet.c$a" : "com.apple.android.music.common.actionsheet.d0$a");
-        Class<?> mediaBrowserClass = loader.loadClass(host1629 ? "wxc" : "J4.x");
-        Class<?> mediaControllerBaseClass = loader.loadClass(host1629 ? "b0d" : "J4.B");
+        Class<?> mediaBrowserClass = loader.loadClass(host1631 ? "ozc" : host1629 ? "wxc" : "J4.x");
+        Class<?> mediaControllerBaseClass = loader.loadClass(host1631 ? "s1d" : host1629 ? "b0d" : "J4.B");
         Class<?> singleLiveEventClass = loader.loadClass("com.apple.android.music.viewmodel.SingleLiveEventObservable");
 
         sleepTimerGetInstanceMethod = method(sleepTimerClass, "getInstance", sleepTimerClass, true, Application.class);
@@ -99,12 +100,12 @@ public final class SleepTimerHostContract {
         sleepTimerViewModelPostEventMethod = method(sleepTimerVmClass, "postEvent", void.class, false, int.class);
         sleepTimerCloseDialogEvent = field(sleepTimerVmClass, "CLOSE_DIALOG", int.class, true).getInt(null);
 
-        Class<?> sleepTimerRowClass = loader.loadClass(host1629 ? "jub" : "com.apple.android.music.s0");
-        Class<?> epoxyControllerClass = loader.loadClass(host1629 ? "de7" : "com.airbnb.epoxy.r");
-        Class<?> epoxyModelClass = loader.loadClass(host1629 ? "je7" : "com.airbnb.epoxy.w");
-        Class<?> epoxyHolderClass = loader.loadClass(host1629 ? "lc5$a" : "com.airbnb.epoxy.l$a");
+        Class<?> sleepTimerRowClass = loader.loadClass(host1631 ? "avb" : host1629 ? "jub" : "com.apple.android.music.s0");
+        Class<?> epoxyControllerClass = loader.loadClass(host1631 ? "bf7" : host1629 ? "de7" : "com.airbnb.epoxy.r");
+        Class<?> epoxyModelClass = loader.loadClass(host1631 ? "hf7" : host1629 ? "je7" : "com.airbnb.epoxy.w");
+        Class<?> epoxyHolderClass = loader.loadClass(host1631 ? "kd5$a" : host1629 ? "lc5$a" : "com.airbnb.epoxy.l$a");
         Class<?> viewDataBindingClass = loader.loadClass("androidx.databinding.ViewDataBinding");
-        epoxyOnModelBoundListenerClass = loader.loadClass(host1629 ? "b1f" : "com.airbnb.epoxy.b0");
+        epoxyOnModelBoundListenerClass = loader.loadClass(host1631 ? "y1f" : host1629 ? "b1f" : "com.airbnb.epoxy.b0");
 
         sleepTimerRowModelCtor = sleepTimerRowClass.getDeclaredConstructor();
         sleepTimerRowModelCtor.setAccessible(true);
@@ -117,7 +118,7 @@ public final class SleepTimerHostContract {
         epoxyDataBindingHolderField = field(epoxyHolderClass, "a", viewDataBindingClass, false);
         viewDataBindingRootField = field(viewDataBindingClass, "d", View.class, false);
 
-        Class<?> mediaBrowserMgrClass = loader.loadClass(host1629 ? "cyc" : "ia.a");
+        Class<?> mediaBrowserMgrClass = loader.loadClass(host1631 ? "tzc" : host1629 ? "cyc" : "ia.a");
         mediaBrowserHolderField = field(mediaBrowserMgrClass, "f", mediaBrowserClass, true);
         mediaBrowserConnectMethod = method(mediaBrowserMgrClass, host1629 ? "a" : "b", void.class, true);
         mediaControllerPauseMethod = method(mediaControllerBaseClass, "pause", void.class, false);
@@ -127,7 +128,7 @@ public final class SleepTimerHostContract {
         mediaControllerGetPlayWhenReadyMethod = method(mediaControllerBaseClass, "getPlayWhenReady", boolean.class, false);
         mediaControllerGetPlaybackStateMethod = method(mediaControllerBaseClass, "getPlaybackState", int.class, false);
 
-        sleepTimerTitleModelClass = loader.loadClass(host1629 ? "kub" : "com.apple.android.music.t0");
+        sleepTimerTitleModelClass = loader.loadClass(host1631 ? "bvb" : host1629 ? "kub" : "com.apple.android.music.t0");
     }
 
 }

@@ -1,45 +1,108 @@
 package dev.kifranei.ampp.media
 
-import android.animation.ValueAnimator
 import android.content.Context
-import android.graphics.Bitmap
+import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
-import android.view.Gravity
-import android.view.LayoutInflater
-import android.widget.ImageView
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
  * AutoMix UI 按钮注入（iOS 风格）。
  *
- * 在播放队列（Up Next）页面顶部按钮行，洗牌/重复按钮旁边注入 AutoMix 胶囊按钮。
+ * 在播放队列（Up Next）页面顶部按钮行，洗牌/重复/自动播放按钮旁边注入 AutoMix 胶囊按钮。
  * 样式对照 iOS：胶囊形圆角背景 + ∞ 图标（无文字），选中时白底黑字高亮。
  *
- * 关键：精确定位到 `shuffle_repeat_badge` / `repeat_mode_indicator` 的父容器，
- * 不再用泛泛的 findHorizontalButtonBar（会误注入到进度条行）。
+ * 关键：优先精确定位包含 `button_repeat` 的队列控制行，避免误匹配歌单/专辑页上的
+ * 双按钮 `button_group_play_shuffle`，也不依赖屏幕 Y 坐标（折叠或动画中同样有效）。
  */
 internal object AutoTransitionUi {
     private const val TAG_MARKER = "ampp_automix_button"
     private val main = Handler(Looper.getMainLooper())
     private val pillRefs = java.util.concurrent.CopyOnWriteArrayList<java.lang.ref.WeakReference<AutoMixPillView>>()
     private val pendingInjects = java.util.WeakHashMap<View, Runnable>()
+    private val rowWatchers = java.util.WeakHashMap<View, QueueRowWatcher>()
+    private val containerLayoutListeners = java.util.WeakHashMap<ViewGroup, View.OnLayoutChangeListener>()
     @Volatile private var lastContainerMissLogMs = 0L
     @Volatile var enabled = false
     @Volatile var showButton = true
     @Volatile private var lastPackageName = "com.apple.android.music"
     var onToggle: ((Boolean) -> Unit)? = null
+
+    private class QueueRowWatcher(
+        private val root: View,
+        private val packageName: String,
+    ) : ViewTreeObserver.OnGlobalLayoutListener, View.OnAttachStateChangeListener {
+        private var cachedPill = java.lang.ref.WeakReference<AutoMixPillView>(null)
+        private var listeningLayout = false
+
+        fun updatePill(pill: AutoMixPillView?) {
+            cachedPill = java.lang.ref.WeakReference(pill)
+        }
+
+        fun attach() {
+            root.addOnAttachStateChangeListener(this)
+            if (root.isAttachedToWindow) ensureGlobalLayout()
+        }
+
+        fun detach() {
+            root.removeOnAttachStateChangeListener(this)
+            removeGlobalLayout()
+            cachedPill.clear()
+        }
+
+        private fun ensureGlobalLayout() {
+            if (!listeningLayout && root.viewTreeObserver.isAlive) {
+                root.viewTreeObserver.addOnGlobalLayoutListener(this)
+                listeningLayout = true
+            }
+        }
+
+        private fun removeGlobalLayout() {
+            if (listeningLayout) {
+                if (root.viewTreeObserver.isAlive) {
+                    root.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                }
+                listeningLayout = false
+            }
+        }
+
+        override fun onViewAttachedToWindow(v: View) {
+            ensureGlobalLayout()
+            scheduleInject(root, packageName, fromQueueFragment = true)
+        }
+
+        override fun onViewDetachedFromWindow(v: View) {
+            removeGlobalLayout()
+        }
+
+        override fun onGlobalLayout() {
+            val pill = cachedPill.get()
+            val expectedVisibility = if (showButton) View.VISIBLE else View.GONE
+            val parent = pill?.parent as? ViewGroup
+            if (pill != null && pill.isAttachedToWindow && parent != null && parent.isAttachedToWindow &&
+                pill.visibility == expectedVisibility && (!showButton || (pill.width > 0 && pill.height > 0))
+            ) {
+                return
+            }
+            scheduleInjectIfIdle(root, packageName, fromQueueFragment = true)
+        }
+    }
 
     fun syncEnabled(newState: Boolean) {
         enabled = newState
@@ -56,7 +119,10 @@ internal object AutoTransitionUi {
         main.post {
             pillRefs.removeAll { it.get() == null }
             for (ref in pillRefs) {
-                ref.get()?.visibility = if (visible) View.VISIBLE else View.GONE
+                ref.get()?.let { pill ->
+                    pill.visibility = if (visible) View.VISIBLE else View.GONE
+                    (pill.parent as? LinearLayout)?.let { container -> syncPillLayout(container, pill, null) }
+                }
             }
             if (visible) {
                 injectIntoActiveWindows(lastPackageName)
@@ -66,6 +132,18 @@ internal object AutoTransitionUi {
 
     fun install(scope: PluginScope, context: Context, packageName: String): Boolean {
         lastPackageName = packageName
+        scope.onClose {
+            main.post {
+                for (runnable in pendingInjects.values) main.removeCallbacks(runnable)
+                pendingInjects.clear()
+                for (watcher in rowWatchers.values) watcher.detach()
+                rowWatchers.clear()
+                for ((container, listener) in containerLayoutListeners) {
+                    container.removeOnLayoutChangeListener(listener)
+                }
+                containerLayoutListeners.clear()
+            }
+        }
         return try {
             val fragmentCls = Class.forName("com.apple.android.music.player.fragment.NewPlayerQueueViewFragment", false, context.classLoader)
             val onViewCreated = fragmentCls.getMethod("onViewCreated", View::class.java, Bundle::class.java)
@@ -73,7 +151,8 @@ internal object AutoTransitionUi {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val view = param.args[0] as? View ?: return
-                    scheduleInject(view, packageName)
+                    watchQueueRoot(view, packageName)
+                    scheduleInject(view, packageName, fromQueueFragment = true)
                 }
             }, scope)
             for (lifecycleName in listOf("onStart", "onResume")) {
@@ -84,10 +163,36 @@ internal object AutoTransitionUi {
                             if (param.throwable != null) return
                             val frag = param.thisObject ?: return
                             val view = runCatching { frag.javaClass.getMethod("getView").invoke(frag) as? View }.getOrNull() ?: return
-                            scheduleInject(view, packageName)
+                            watchQueueRoot(view, packageName)
+                            scheduleInject(view, packageName, fromQueueFragment = true)
                         }
                     }, scope)
                 }
+            }
+            runCatching {
+                val onHidden = fragmentCls.getMethod("onHiddenChanged", Boolean::class.javaPrimitiveType)
+                MediaRuntime.observeMethod(onHidden, object : PluginMethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable != null || param.args.getOrNull(0) == true) return
+                        val frag = param.thisObject ?: return
+                        val view = runCatching { frag.javaClass.getMethod("getView").invoke(frag) as? View }.getOrNull() ?: return
+                        watchQueueRoot(view, packageName)
+                        scheduleInject(view, packageName, fromQueueFragment = true)
+                    }
+                }, scope)
+            }
+            runCatching {
+                @Suppress("DEPRECATION")
+                val setVisibleHint = fragmentCls.getMethod("setUserVisibleHint", Boolean::class.javaPrimitiveType)
+                MediaRuntime.observeMethod(setVisibleHint, object : PluginMethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable != null || param.args.getOrNull(0) != true) return
+                        val frag = param.thisObject ?: return
+                        val view = runCatching { frag.javaClass.getMethod("getView").invoke(frag) as? View }.getOrNull() ?: return
+                        watchQueueRoot(view, packageName)
+                        scheduleInject(view, packageName, fromQueueFragment = true)
+                    }
+                }, scope)
             }
             main.post { injectIntoActiveWindows(packageName) }
             runCatching {
@@ -108,44 +213,11 @@ internal object AutoTransitionUi {
         }
     }
 
-    private fun cardColor(view: View): Int = runCatching {
-        view.javaClass.getMethod("getCardBackgroundColor").invoke(view)
-            ?.let { it as? android.content.res.ColorStateList }?.defaultColor
-    }.getOrNull() ?: Color.TRANSPARENT
-
-    /** Exact on-screen color of a native button (includes its translucency). */
-    private fun renderedColor(view: View): Int = runCatching {
-        if (view.width <= 0 || view.height <= 0) return 0
-        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-        view.draw(Canvas(bitmap))
-        // Sample only the pill's left/right body, never the centered icon.
-        val xs = intArrayOf(view.width / 8, view.width * 7 / 8)
-        val y = view.height / 2
-        var a = 0L; var r = 0L; var g = 0L; var b = 0L; var n = 0
-        for (x in xs) {
-            val c = bitmap.getPixel(x.coerceIn(0, view.width - 1), y.coerceIn(0, view.height - 1))
-            a += c ushr 24; r += (c shr 16) and 0xff; g += (c shr 8) and 0xff; b += c and 0xff; n++
-        }
-        ((a / n).toInt() shl 24) or ((r / n).toInt() shl 16) or ((g / n).toInt() shl 8) or (b / n).toInt()
-    }.getOrDefault(0)
-
-    private fun setCardActive(view: View, active: Boolean, activeBg: Int, inactiveBg: Int,
-                             activeBgDrawable: android.graphics.drawable.Drawable?,
-                             inactiveBgDrawable: android.graphics.drawable.Drawable?,
-                             activeIcon: Int, inactiveIcon: Int) {
-        view.isActivated = active
-        view.isSelected = active
-        runCatching {
-            val bg = if (active) activeBgDrawable else inactiveBgDrawable
-            if (bg != null) view.background = bg.constantState?.newDrawable()?.mutate() ?: bg
-            else view.javaClass.getMethod("setCardBackgroundColor", Int::class.javaPrimitiveType)
-                .invoke(view, if (active) activeBg else inactiveBg)
-        }
-        runCatching {
-            val iconId = view.resources.getIdentifier("button_off", "id", "com.apple.android.music")
-            val icon = view.findViewById<ImageView>(iconId)
-            icon?.imageTintList = android.content.res.ColorStateList.valueOf(if (active) activeIcon else inactiveIcon)
-        }
+    private fun watchQueueRoot(root: View, packageName: String) {
+        if (rowWatchers.containsKey(root)) return
+        val watcher = QueueRowWatcher(root, packageName)
+        rowWatchers[root] = watcher
+        watcher.attach()
     }
 
     private fun injectIntoActiveWindows(packageName: String) {
@@ -156,116 +228,179 @@ internal object AutoTransitionUi {
             val views = (field.get(wmg) as? List<*>)?.toList().orEmpty()
             for (v in views) {
                 val root = v as? View ?: continue
-                injectButton(root, packageName)
+                injectButton(root, packageName, fromQueueFragment = false)
             }
         }
     }
 
+    private fun scheduleInjectIfIdle(root: View, packageName: String, fromQueueFragment: Boolean) {
+        if (pendingInjects.containsKey(root)) return
+        val task = Runnable {
+            pendingInjects.remove(root)
+            injectButton(root, packageName, fromQueueFragment)
+        }
+        pendingInjects[root] = task
+        main.postDelayed(task, 80L)
+    }
+
     /** Queue pages often exist before the 3-button row is laid out; retry until it is ready. */
-    private fun scheduleInject(root: View, packageName: String, attempt: Int = 0) {
+    private fun scheduleInject(root: View, packageName: String, fromQueueFragment: Boolean = true, attempt: Int = 0) {
         pendingInjects.remove(root)?.let { main.removeCallbacks(it) }
         val task = Runnable {
             pendingInjects.remove(root)
-            if (!injectButton(root, packageName) && attempt < 20) {
-                scheduleInject(root, packageName, attempt + 1)
+            if (!injectButton(root, packageName, fromQueueFragment) && attempt < 20) {
+                scheduleInject(root, packageName, fromQueueFragment, attempt + 1)
             }
         }
         pendingInjects[root] = task
         main.postDelayed(task, if (attempt == 0) 0L else 120L)
     }
 
-    private fun injectButton(root: View, packageName: String): Boolean {
-        val existing = root.findViewWithTag<View>(TAG_MARKER)
-        if (existing is AutoMixPillView) {
-            existing.active = enabled
-            existing.visibility = if (showButton) View.VISIBLE else View.GONE
-            if (pillRefs.none { it.get() === existing }) {
-                pillRefs.removeAll { it.get() == null }
-                pillRefs.add(java.lang.ref.WeakReference(existing))
-            }
-            return true
-        }
-        existing?.let { (it.parent as? ViewGroup)?.removeView(it) }
-        val context = root.context
-        val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics).toInt() }
-        val screenHeight = context.resources.displayMetrics.heightPixels
+    private fun nonMarkerChildren(group: ViewGroup): List<View> =
+        (0 until group.childCount).map { group.getChildAt(it) }.filter { it.tag != TAG_MARKER }
 
-        // 官方按钮行的容器：button_group_play_shuffle；优先用它，避免误插到顶部收藏/更多那一行。
-        var container: ViewGroup? = null
-        var anchor: View? = null
-        val groupId = context.resources.getIdentifier("button_group_play_shuffle", "id", packageName)
+    private fun anchorFromRow(group: ViewGroup): View? {
+        val children = nonMarkerChildren(group)
+        return children.lastOrNull { it.visibility == View.VISIBLE } ?: children.lastOrNull()
+    }
+
+    private fun containsAnyId(view: View, ids: IntArray): Boolean {
+        val id = view.id
+        if (id != View.NO_ID) {
+            for (target in ids) {
+                if (target != 0 && id == target) return true
+            }
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                if (containsAnyId(view.getChildAt(i), ids)) return true
+            }
+        }
+        return false
+    }
+
+    private fun collectById(root: View, targetId: Int, out: MutableList<View>) {
+        if (targetId == 0) return
+        if (root.id == targetId) out.add(root)
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                collectById(root.getChildAt(i), targetId, out)
+            }
+        }
+    }
+
+    /**
+     * Resolves the real queue-mode LinearLayout row (`shuffle / repeat / autoplay`),
+     * explicitly skipping the 2-button album/playlist `button_group_play_shuffle` row.
+     */
+    internal fun findQueueModeRow(
+        root: View,
+        packageName: String,
+        fromQueueFragment: Boolean,
+    ): Pair<ViewGroup, View?>? {
+        val res = root.context.resources
+        val groupId = res.getIdentifier("button_group_play_shuffle", "id", packageName)
+        val repeatBtnId = res.getIdentifier("button_repeat", "id", packageName)
+        val repeatId = res.getIdentifier("repeat_mode_indicator", "id", packageName)
+        val shuffleBadgeId = res.getIdentifier("shuffle_repeat_badge", "id", packageName)
+        val autoplayId = res.getIdentifier("button_autoplay", "id", packageName)
+
+        fun isValidQueueLinearRow(view: View?): LinearLayout? {
+            val row = view as? LinearLayout ?: return null
+            if (row.orientation != LinearLayout.HORIZONTAL) return null
+            return if (nonMarkerChildren(row).size >= 2) row else null
+        }
+
+        // Priority 1: Parent LinearLayout of `button_repeat` (unique to queue screen, never in album header).
+        if (repeatBtnId != 0) {
+            val repeatCandidates = ArrayList<View>(2)
+            collectById(root, repeatBtnId, repeatCandidates)
+            val preferred = repeatCandidates
+                .mapNotNull { btn -> isValidQueueLinearRow(btn.parent as? View) }
+                .sortedByDescending { row -> (if (row.isAttachedToWindow) 2 else 0) + (if (row.isShown) 1 else 0) }
+                .firstOrNull()
+            if (preferred != null) return preferred to anchorFromRow(preferred)
+        }
+
+        // Priority 2: Any `button_group_play_shuffle` that looks like the 3-button queue row.
         if (groupId != 0) {
-            val group = root.findViewById<ViewGroup>(groupId)
-            if (group != null && group.childCount >= 3) {
-                container = group
-                anchor = group.getChildAt(group.childCount - 1)
-            }
-        }
-        // 精确定位：洗牌/重复按钮的父容器（横向按钮行），且必须在页面上部 1/3
-        val shuffleId = context.resources.getIdentifier("shuffle_repeat_badge", "id", packageName)
-        val repeatId = context.resources.getIdentifier("repeat_mode_indicator", "id", packageName)
-        for (id in listOf(shuffleId, repeatId)) {
-            if (container != null) break
-            if (id == 0) continue
-            val found = root.findViewById<View>(id)
-            if (found != null && found.parent is ViewGroup) {
-                val parent = found.parent as ViewGroup
-                val loc = IntArray(2)
-                found.getLocationOnScreen(loc)
-                // 只接受页面上部 1/3 的容器（洗牌/循环按钮行），排除进度条行
-                if (loc[1] < screenHeight / 3) {
-                    container = parent
-                    anchor = found
-                    break
+            val queueIndicators = intArrayOf(repeatBtnId, repeatId, shuffleBadgeId, autoplayId)
+            val groups = ArrayList<View>(4)
+            collectById(root, groupId, groups)
+            val preferred = groups
+                .mapNotNull { isValidQueueLinearRow(it) }
+                .filter { row ->
+                    nonMarkerChildren(row).size >= 3 || containsAnyId(row, queueIndicators)
                 }
+                .sortedByDescending { row -> (if (row.isAttachedToWindow) 2 else 0) + (if (row.isShown) 1 else 0) }
+                .firstOrNull()
+            if (preferred != null) return preferred to anchorFromRow(preferred)
+        }
+
+        // Priority 3: Generic MaterialCardView/button_off scan restricted to the Queue Fragment subtree.
+        if (fromQueueFragment) {
+            val fallbackRow = findNativeButtonRow(root, packageName)
+            if (fallbackRow is LinearLayout) {
+                return fallbackRow to anchorFromRow(fallbackRow)
             }
         }
-        // 兜底：找队列页顶部、包含 ≥2 个 ImageView 的横向容器，且在页面上部
-        if (container == null) {
-            container = findNativeButtonRow(root, screenHeight / 2)
-        }
-        if (container == null || container !is LinearLayout || container.childCount < 3) {
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (now - lastContainerMissLogMs > 15_000L) {
-                lastContainerMissLogMs = now
-                FileLogger.log("UI container not found/invalid (shuffle/repeat ids: $shuffleId/$repeatId, container=${container?.javaClass?.simpleName})")
+        return null
+    }
+
+    internal fun injectButton(root: View, packageName: String, fromQueueFragment: Boolean = false): Boolean {
+        val resolved = findQueueModeRow(root, packageName, fromQueueFragment)
+        if (resolved == null) {
+            if (fromQueueFragment) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastContainerMissLogMs > 15_000L) {
+                    lastContainerMissLogMs = now
+                    FileLogger.log("UI container not found/invalid in queue root (${root.javaClass.simpleName})")
+                }
             }
             return false
         }
+        val (container, anchor) = resolved
+        if (container !is LinearLayout) return false
 
-        // 直接复用 Apple Music 原生 layout_player_button（MaterialCardView + ripple），
-        // 只替换内部图标，材质/高度/状态与旁边三个按钮完全一致。
-        val nativeChildren = (0 until container.childCount)
+        val existingInRow = (0 until container.childCount)
             .map { container.getChildAt(it) }
-            .filter { it.tag != TAG_MARKER }
-        val activeSource = nativeChildren.firstOrNull { it.isActivated } ?: nativeChildren.getOrNull(0)
-        val inactiveSource = nativeChildren.firstOrNull { !it.isActivated && it !== activeSource } ?: nativeChildren.getOrNull(1)
-        fun vibrant(name: String, fallback: Int): Int = runCatching {
-            val id = context.resources.getIdentifier(name, "color", packageName)
-            if (id != 0) context.resources.getColor(id, context.theme) else fallback
-        }.getOrDefault(fallback)
-        // Copy the exact on-screen material of the native button directly to the left
-        // (infinity), not the active/inactive samples of unrelated buttons.
-        val neighbor = nativeChildren.lastOrNull()
-        val neighborIcon = neighbor
-            ?.findViewById<ImageView>(context.resources.getIdentifier("button_off", "id", packageName))
-            ?.imageTintList?.defaultColor
-            ?: neighbor?.findViewById<ImageView>(context.resources.getIdentifier("button_off", "id", packageName))
-                ?.imageTintList?.defaultColor
-            ?: Color.BLACK
-        fun viewBg(view: View?): Int = view?.let { cardColor(it).takeIf { c -> c != 0 } ?: renderedColor(it).takeIf { c -> Color.alpha(c) > 0 } } ?: 0
+            .firstOrNull { it.tag == TAG_MARKER }
+        if (existingInRow is AutoMixPillView) {
+            existingInRow.active = enabled
+            existingInRow.visibility = if (showButton) View.VISIBLE else View.GONE
+            if (pillRefs.none { it.get() === existingInRow }) {
+                pillRefs.removeAll { it.get() == null }
+                pillRefs.add(java.lang.ref.WeakReference(existingInRow))
+            }
+            syncPillLayout(container, existingInRow, anchor)
+            attachContainerLayoutListener(container, existingInRow)
+            rowWatchers[root]?.updatePill(existingInRow)
+            return true
+        }
+        existingInRow?.let { container.removeView(it) }
+
+        if (fromQueueFragment) {
+            // Remove any misplaced marker in this fragment before inserting into the real queue row.
+            val stray = root.findViewWithTag<View>(TAG_MARKER)
+            if (stray != null && stray.parent !== container) {
+                (stray.parent as? ViewGroup)?.removeView(stray)
+            }
+        }
+
+        val context = container.context
         // 开启态用高对比白底黑标，关闭态用柔和半透玻璃底白标，避免与宿主状态采样反色
         val activeBg = Color.argb(235, 255, 255, 255)
         val inactiveBg = Color.argb(42, 255, 255, 255)
         val activeIcon = Color.rgb(20, 20, 20)
         val inactiveIcon = Color.argb(235, 255, 255, 255)
         FileLogger.log("UI pill colors activeBg=$activeBg inactiveBg=$inactiveBg activeIcon=$activeIcon inactiveIcon=$inactiveIcon show=$showButton enabled=$enabled")
-        val pill: View = AutoMixPillView(context).apply {
+        val pill = AutoMixPillView(context).apply {
             tag = TAG_MARKER
             setNativeColors(activeBg, inactiveBg)
             setNativeIcons(activeIcon, inactiveIcon)
             active = enabled
             visibility = if (showButton) View.VISIBLE else View.GONE
+            minimumHeight = 0
             setOnClickListener {
                 enabled = !enabled
                 syncEnabled(enabled)
@@ -273,29 +408,85 @@ internal object AutoTransitionUi {
             }
         }
         pillRefs.removeAll { it.get() == null }
-        pillRefs.add(java.lang.ref.WeakReference(pill as AutoMixPillView))
-        pill.minimumHeight = 0
-        pill.layoutParams = if (container is LinearLayout) {
-            val anchorLp = anchor?.layoutParams as? LinearLayout.LayoutParams
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                marginStart = anchorLp?.marginStart ?: dp(12)
-                marginEnd = anchorLp?.marginEnd ?: 0
-            }
-        } else {
-            ViewGroup.LayoutParams(dp(110), ViewGroup.LayoutParams.MATCH_PARENT)
-        }
-        container.post {
-            val lp = pill.layoutParams as? LinearLayout.LayoutParams ?: return@post
-            lp.height = anchor?.height?.takeIf { it > 0 } ?: lp.height
-            lp.width = 0
-            lp.weight = 1f
-            pill.layoutParams = lp
-        }
-        // 插入到洗牌/重复按钮后面
-        val index = container.indexOfChild(anchor)
+        pillRefs.add(java.lang.ref.WeakReference(pill))
+        syncPillLayout(container, pill, anchor)
+        attachContainerLayoutListener(container, pill)
+
+        // 插入到洗牌/重复/自动播放按钮后面
+        val index = if (anchor != null) container.indexOfChild(anchor) else -1
         if (index >= 0) container.addView(pill, index + 1) else container.addView(pill)
+        container.post { syncPillLayout(container, pill, anchor) }
+        rowWatchers[root]?.updatePill(pill)
         FileLogger.log("UI button injected into ${container.javaClass.simpleName} after ${anchor?.javaClass?.simpleName}")
         return true
+    }
+
+    private fun attachContainerLayoutListener(container: ViewGroup, pill: AutoMixPillView) {
+        if (containerLayoutListeners.containsKey(container)) return
+        val listener = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            val linear = v as? LinearLayout ?: return@OnLayoutChangeListener
+            if (pill.parent !== linear) return@OnLayoutChangeListener
+            syncPillLayout(linear, pill, anchorFromRow(linear))
+        }
+        containerLayoutListeners[container] = listener
+        container.addOnLayoutChangeListener(listener)
+    }
+
+    private fun syncPillLayout(container: LinearLayout, pill: AutoMixPillView, fallbackAnchor: View?) {
+        val density = container.resources.displayMetrics.density
+        val defaultMarginStart = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, 12f, container.resources.displayMetrics
+        ).toInt()
+        val visibleSiblings = nonMarkerChildren(container).filter { it.visibility == View.VISIBLE }
+        val lastSibling = visibleSiblings.lastOrNull() ?: fallbackAnchor
+        val refSibling = visibleSiblings.lastOrNull { it.height > 0 }
+            ?: visibleSiblings.lastOrNull { it.measuredHeight > 0 }
+            ?: lastSibling
+        val lastLp = lastSibling?.layoutParams as? LinearLayout.LayoutParams
+        val refLp = refSibling?.layoutParams as? LinearLayout.LayoutParams
+        val measuredGap = if (visibleSiblings.size >= 2) {
+            val first = visibleSiblings[0]
+            val second = visibleSiblings[1]
+            (second.left - first.right).takeIf { it > 0 }
+        } else null
+        val marginGap = visibleSiblings
+            .mapNotNull { it.layoutParams as? LinearLayout.LayoutParams }
+            .maxOfOrNull { maxOf(it.marginStart, it.marginEnd) }
+            ?.takeIf { it > 0 }
+        val targetHeight = refSibling?.height?.takeIf { it > 0 }
+            ?: refSibling?.measuredHeight?.takeIf { it > 0 }
+            ?: refLp?.height?.takeIf { it > 0 }
+            ?: (40f * density).toInt()
+        val targetStart = lastLp?.marginStart?.takeIf { it > 0 } ?: measuredGap ?: marginGap ?: defaultMarginStart
+        val targetEnd = lastLp?.marginEnd ?: 0
+        val targetTop = lastLp?.topMargin ?: 0
+        val targetBottom = lastLp?.bottomMargin ?: 0
+        val targetGravity = lastLp?.gravity ?: android.view.Gravity.CENTER_VERTICAL
+
+        val current = pill.layoutParams as? LinearLayout.LayoutParams
+        if (current != null &&
+            current.width == 0 &&
+            current.weight == 1f &&
+            current.height == targetHeight &&
+            current.marginStart == targetStart &&
+            current.marginEnd == targetEnd &&
+            current.topMargin == targetTop &&
+            current.bottomMargin == targetBottom &&
+            current.gravity == targetGravity
+        ) {
+            return
+        }
+        val next = (current ?: LinearLayout.LayoutParams(0, targetHeight, 1f)).apply {
+            width = 0
+            weight = 1f
+            height = targetHeight
+            marginStart = targetStart
+            marginEnd = targetEnd
+            topMargin = targetTop
+            bottomMargin = targetBottom
+            gravity = targetGravity
+        }
+        pill.layoutParams = next
     }
 
     private fun injectPlayerButton(root: View, packageName: String) {
@@ -326,21 +517,20 @@ internal object AutoTransitionUi {
     private const val PLAYER_TAG = "ampp_automix_player_button"
 
     /** 找包含 3 个 MaterialCardView 按钮的原生按钮行。 */
-    private fun findNativeButtonRow(root: View, maxY: Int): ViewGroup? {
+    private fun findNativeButtonRow(root: View, packageName: String): ViewGroup? {
         if (root is ViewGroup) {
-            if (root is LinearLayout && root.orientation == LinearLayout.HORIZONTAL && root.childCount >= 3) {
+            if (root is LinearLayout && root.orientation == LinearLayout.HORIZONTAL && nonMarkerChildren(root).size >= 3) {
                 var cards = 0
-                for (i in 0 until root.childCount) {
-                    val child = root.getChildAt(i)
+                val buttonOffId = root.context.resources.getIdentifier("button_off", "id", packageName)
+                for (child in nonMarkerChildren(root)) {
                     if (child.javaClass.name.contains("MaterialCardView") ||
-                        child.findViewById<View>(root.context.resources.getIdentifier("button_off", "id", "com.apple.android.music")) != null
+                        (buttonOffId != 0 && child.findViewById<View>(buttonOffId) != null)
                     ) cards++
                 }
-                val loc = IntArray(2); root.getLocationOnScreen(loc)
-                if (cards >= 3 && loc[1] < maxY) return root
+                if (cards >= 3) return root
             }
             for (i in 0 until root.childCount) {
-                findNativeButtonRow(root.getChildAt(i), maxY)?.let { return it }
+                findNativeButtonRow(root.getChildAt(i), packageName)?.let { return it }
             }
         }
         return null
@@ -378,16 +568,31 @@ internal object AutoTransitionUi {
 
 }
 
-/** 与洗牌/循环同排的胶囊按钮，双环 AutoMix 图标。 */
+/** 与洗牌/循环/自动播放同排的胶囊按钮，按宿主 vibrancy 材质绘制双环 AutoMix 图标。 */
 internal class AutoMixPillView(context: Context) : View(context) {
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2.4f * context.resources.displayMetrics.density
+    private val pillPath = Path()
+    private val pillRect = RectF()
+    private val offBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(24, 255, 255, 255)
+        if (Build.VERSION.SDK_INT >= 29) blendMode = BlendMode.PLUS
     }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val lensFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private var backdrop: Bitmap? = null
-    private var capturing = false
+    private val activeLayerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        alpha = 128
+        if (Build.VERSION.SDK_INT >= 29) blendMode = BlendMode.PLUS
+    }
+    private val activeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val knockoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+    }
+    private val offIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+
     var active: Boolean = false
         set(value) { field = value; invalidate() }
     private var activeColor = Color.parseColor("#74FFFFFF")
@@ -397,6 +602,7 @@ internal class AutoMixPillView(context: Context) : View(context) {
     private var inactiveIconColor = Color.WHITE
     private var activeDrawable: android.graphics.drawable.Drawable? = null
     private var inactiveDrawable: android.graphics.drawable.Drawable? = null
+
     fun setNativeColors(activeBg: Int, inactiveBg: Int) {
         activeColor = activeBg; inactiveColor = inactiveBg; invalidate()
     }
@@ -410,92 +616,62 @@ internal class AutoMixPillView(context: Context) : View(context) {
         activeDrawable = active; inactiveDrawable = inactive; invalidate()
     }
 
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        post { captureBackdrop() }
+    override fun dispatchSetPressed(pressed: Boolean) {
+        super.dispatchSetPressed(pressed)
+        alpha = if (pressed) 0.72f else 1f
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        backdrop = null
-        post { captureBackdrop() }
-    }
-
-    private fun captureBackdrop() {
-        if (capturing || width <= 0 || height <= 0) return
-        capturing = true
-        val root = rootView ?: return
-        val w = root.width; val h = root.height
-        if (w <= 0 || h <= 0) { capturing = false; return }
-        runCatching {
-            val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(full)
-            val visibility = this.visibility
-            this.visibility = INVISIBLE
-            try { root.draw(canvas) } finally { this.visibility = visibility }
-            val loc = IntArray(2); getLocationInWindow(loc)
-            val left = loc[0].coerceIn(0, w - 1); val top = loc[1].coerceIn(0, h - 1)
-            val right = (left + width).coerceAtMost(w); val bottom = (top + height).coerceAtMost(h)
-            if (right <= left || bottom <= top) return@runCatching
-            val crop = Bitmap.createBitmap(full, left, top, right - left, bottom - top)
-            val sw = (crop.width / 8).coerceAtLeast(1); val sh = (crop.height / 8).coerceAtLeast(1)
-            val tiny = Bitmap.createScaledBitmap(crop, sw, sh, true)
-            val pixels = IntArray(sw * sh); tiny.getPixels(pixels, 0, sw, 0, 0, sw, sh)
-            boxBlur(pixels, sw, sh, 2)
-            tiny.setPixels(pixels, 0, sw, 0, 0, sw, sh)
-            backdrop = Bitmap.createScaledBitmap(tiny, crop.width, crop.height, true)
-            invalidate()
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val density = resources.displayMetrics.density
+        val defaultW = (48f * density).toInt()
+        val defaultH = (40f * density).toInt()
+        val w = resolveSize(defaultW, widthMeasureSpec)
+        val h = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+            MeasureSpec.getSize(heightMeasureSpec)
+        } else {
+            resolveSize(defaultH, heightMeasureSpec)
         }
-        capturing = false
-    }
-
-    private fun boxBlur(pixels: IntArray, w: Int, h: Int, radius: Int) {
-        val src = pixels.copyOf(); val r = radius.coerceAtLeast(1)
-        for (y in 0 until h) for (x in 0 until w) {
-            var a = 0; var rr = 0; var gg = 0; var bb = 0; var n = 0
-            for (dy in -r..r) for (dx in -r..r) {
-                val xx = (x + dx).coerceIn(0, w - 1); val yy = (y + dy).coerceIn(0, h - 1)
-                val c = src[yy * w + xx]; a += c ushr 24; rr += (c shr 16) and 0xff
-                gg += (c shr 8) and 0xff; bb += c and 0xff; n++
-            }
-            pixels[y * w + x] = (a / n shl 24) or (rr / n shl 16) or (gg / n shl 8) or (bb / n)
-        }
+        setMeasuredDimension(w, h)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
+        val w = width.toFloat()
         val h = height.toFloat()
-        val path = android.graphics.Path().apply { addRoundRect(RectF(0f, 0f, width.toFloat(), h), h / 2f, h / 2f, android.graphics.Path.Direction.CW) }
-        var bg = if (active) activeColor else inactiveColor
-        if (Color.alpha(bg) < 16) {
-            bg = if (active) Color.argb(45, 255, 255, 255) else Color.argb(18, 255, 255, 255)
-        }
-        // Native background drawable already paints the exact material; only fall back
-        // to manual painting when no native drawable is available.
-        if (background == null) {
-            canvas.save(); canvas.clipPath(path)
-            backdrop?.let { canvas.drawBitmap(it, null, RectF(0f, 0f, width.toFloat(), h), Paint(Paint.FILTER_BITMAP_FLAG)) }
-            fill.color = bg
-            canvas.drawRect(0f, 0f, width.toFloat(), h, fill)
-            canvas.restore()
-            fill.color = Color.TRANSPARENT
-        }
+        pillRect.set(0f, 0f, w, h)
+        pillPath.reset()
+        pillPath.addRoundRect(pillRect, h / 2f, h / 2f, Path.Direction.CW)
+
         val r = h * 0.20f
         val cy = h / 2f
-        val cx = width / 2f
+        val cx = w / 2f
         val c1 = cx - r * 0.55f
         val c2 = cx + r * 0.55f
-        val icon = if (active) activeIconColor else inactiveIconColor
-        // 左圆：细描边，半透明
-        stroke.color = (icon and 0x00FFFFFF) or (0x99 shl 24)
-        stroke.strokeWidth = r * 0.22f
-        canvas.drawCircle(c1, cy, r, stroke)
-        // 右圆：粗甜甜圈，实心外圆 + 背景色内孔
-        val donut = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = icon }
-        canvas.drawCircle(c2, cy, r, donut)
-        val hole = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = bg }
-        canvas.drawCircle(c2, cy, r * 0.38f, hole)
+        val leftStroke = r * 0.22f
+        val donutR = r * 0.69f
+        val donutStroke = r * 0.62f
+
+        if (active) {
+            val saved = canvas.saveLayer(0f, 0f, w, h, activeLayerPaint)
+            canvas.drawPath(pillPath, activeFillPaint)
+            // 左圆：细描边镂空；右圆：粗甜甜圈镂空，直接透出宿主背景
+            knockoutPaint.alpha = 155
+            knockoutPaint.strokeWidth = leftStroke
+            canvas.drawCircle(c1, cy, r, knockoutPaint)
+            knockoutPaint.alpha = 255
+            knockoutPaint.strokeWidth = donutStroke
+            canvas.drawCircle(c2, cy, donutR, knockoutPaint)
+            canvas.restoreToCount(saved)
+        } else {
+            canvas.drawPath(pillPath, offBgPaint)
+            offIconPaint.color = Color.argb(155, 255, 255, 255)
+            offIconPaint.strokeWidth = leftStroke
+            canvas.drawCircle(c1, cy, r, offIconPaint)
+            offIconPaint.color = Color.argb(242, 255, 255, 255)
+            offIconPaint.strokeWidth = donutStroke
+            canvas.drawCircle(c2, cy, donutR, offIconPaint)
+        }
     }
 }
 

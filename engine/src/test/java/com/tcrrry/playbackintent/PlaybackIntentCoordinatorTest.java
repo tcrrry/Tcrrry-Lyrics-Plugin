@@ -143,4 +143,30 @@ public class PlaybackIntentCoordinatorTest {
         thread.start(); thread.join(); assertNull(error[0]); assertEquals(0,manager.repeat);
         assertFalse(coordinator.beforeNativePublication(manager));
     }
+    @Test public void afterCommitFallbackClearsWhenPublicationHookDidNotFire() throws Exception {
+        request(1);
+        manager.provider = provider;
+        coordinator.beginCommit(manager, provider, 1);
+        try {
+            assertTrue(coordinator.afterCommitFallback(manager));
+            assertEquals(0, manager.repeat);
+            assertEquals(1, manager.clears);
+            assertFalse(coordinator.afterCommitFallback(manager));
+        } finally {
+            coordinator.endCommit();
+        }
+    }
+    @Test public void afterCommitFallbackDoesNotDoubleClearAfterNativePublication() throws Exception {
+        request(1);
+        manager.provider = provider;
+        coordinator.beginCommit(manager, provider, 1);
+        try {
+            assertTrue(coordinator.beforeNativePublication(manager));
+            manager.repeat = 1;
+            assertFalse(coordinator.afterCommitFallback(manager));
+            assertEquals(1, manager.clears);
+        } finally {
+            coordinator.endCommit();
+        }
+    }
 }

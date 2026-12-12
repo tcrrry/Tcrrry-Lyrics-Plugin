@@ -63,6 +63,7 @@ internal class PluginLyricKtBridge(
         val runtime = PluginLifetime.context
         val profile = when (runtime.hostVersionCode to runtime.hostVersionName) {
             1626L to "7.0.3" -> "7.0.3-1626.json"
+            1631L to "7.1.0-beta" -> "7.1.0-beta-1631.json"
             1629L to "7.1.0-beta" -> "7.1.0-beta-1629.json"
             else -> return false
         }

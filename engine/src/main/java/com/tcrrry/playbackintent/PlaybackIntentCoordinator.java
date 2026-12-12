@@ -94,4 +94,8 @@ final class PlaybackIntentCoordinator {
         corrections++;
         return true;
     }
+
+    synchronized boolean afterCommitFallback(Object manager) throws Exception {
+        return beforeNativePublication(manager);
+    }
 }

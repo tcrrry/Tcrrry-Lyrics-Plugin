@@ -28,7 +28,7 @@ class ListenTogetherManagerTest {
 
     @Test fun endpointDefaultsEmptyAndPersistsValidWssUrlsWithoutRewritingPaths() {
         assertEquals("", ListenTogetherManager.savedEndpoint())
-        assertEquals("需 Apple Music 7.0.3（1626）或 7.1.0-beta（1629）", ListenTogetherManager.menuSummary())
+        assertEquals("需 Apple Music 7.0.3（1626）或 7.1.0-beta（1629、1631）", ListenTogetherManager.menuSummary())
 
         assertEquals(
             ListenTogetherManager.EndpointSaveStatus.INVALID,

@@ -40,11 +40,11 @@ internal object TcrrryLyricsSettingsUi {
     private var activeGuide: android.app.AlertDialog? = null
 
     private fun supportsLyricKtControls(): Boolean =
-        com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1626L, 1629L)
+        com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1626L, 1629L, 1631L)
 
     private fun supportsSettingsGlass(): Boolean =
         Build.VERSION.SDK_INT >= 33 &&
-            com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1609L, 1613L, 1614L, 1622L, 1626L, 1629L)
+            com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1609L, 1613L, 1614L, 1622L, 1626L, 1629L, 1631L)
 
     fun render(activity: Activity, parent: LinearLayout, song: CurrentSongDetails?, refreshPage: () -> Unit,
         settings: ModuleSettings, onSettingsChanged: (ModuleSettings) -> Unit,
@@ -1313,7 +1313,7 @@ internal object TcrrryLyricsSettingsUi {
         if (!initial.supported) {
             val banner = label(
                 activity,
-                "当前宿主版本暂不支持一起听（目前仅适配 Apple Music 7.0.3 / 1626 与 7.1.0-beta / 1629），不影响歌词功能",
+                "当前宿主版本暂不支持一起听（目前仅适配 Apple Music 7.0.3 / 1626 与 7.1.0-beta / 1629、1631），不影响歌词功能",
                 12.5f,
                 colors.primary,
             ).apply {
@@ -2384,7 +2384,7 @@ internal object TcrrryLyricsSettingsUi {
         dialog.show()
 
         if (!coordinator.is1626Supported()) {
-            statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626 与 7.1.0-beta / 1629）"
+            statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626 与 7.1.0-beta / 1629、1631）"
             return
         }
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -2661,6 +2661,7 @@ internal object TcrrryLyricsSettingsUi {
         val initialSnap = coordinator.kifraneiConflictSnapshot(activity)
         val body = card(activity).apply { addView(title(activity, "智能混音（自动过渡）", 20f)) }
 
+        body.addView(label(activity, "同时开启时优先使用 AM++ 自动过渡。关闭宿主自动过渡后，插件按这里保存的设置恢复。", 12.5f, colors.secondary), fullMargin(activity, 8))
         if (!coordinator.isKifraneiExtendedSupported()) {
             body.addView(
                 label(activity, "当前 Apple Music 版本暂未适配智能混音", 12.5f, colors.secondary),
@@ -3331,7 +3332,7 @@ internal object TcrrryLyricsSettingsUi {
         fun reloadPlaylists() {
             if (closed || busy) return
             if (!coordinator.is1626Supported()) {
-                statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626 与 7.1.0-beta / 1629）"
+                statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626 与 7.1.0-beta / 1629、1631）"
                 updateBusy(false)
                 return
             }

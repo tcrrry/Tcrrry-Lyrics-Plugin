@@ -21,7 +21,8 @@ val glassRendering = listOf(
 )
 dependencies {
  implementation(project(":lyrics"))
- compileOnly(files(rootProject.file("lib/ampp-plugin-api-v1.jar")))
+ implementation(files(rootProject.file("lib/onnxruntime-java-1.29.0.jar")))
+ compileOnly(files(rootProject.file("lib/ampp-plugin-api-v2.jar")))
  compileOnly(glassHost)
  glassRendering.forEach { compileOnly(it); testImplementation(it) }
  compileOnly("io.github.libxposed:api:102.0.0")
@@ -38,7 +39,7 @@ dependencies {
  testImplementation("junit:junit:4.13.2")
  testImplementation("org.robolectric:robolectric:4.14.1")
  testImplementation("org.json:json:20240303")
- testImplementation(files(rootProject.file("lib/ampp-plugin-api-v1.jar")))
+ testImplementation(files(rootProject.file("lib/ampp-plugin-api-v2.jar")))
  testImplementation(glassHost)
 }
 tasks.withType<Test>().configureEach {

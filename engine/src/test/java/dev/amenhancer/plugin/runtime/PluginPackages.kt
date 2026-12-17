@@ -20,8 +20,8 @@ data class PluginManifest(val id: String, val name: String, val author: String, 
     companion object {
         fun parse(text: String): PluginManifest {
             val json = JSONObject(text)
-            require(json.getInt("formatVersion") == 1) { ModuleText.PLUGIN_FORMAT_UNSUPPORTED.text() }
-            require(json.getInt("apiVersion") == 1) { ModuleText.PLUGIN_API_UNSUPPORTED.text() }
+            require(json.getInt("formatVersion") in 1..2) { ModuleText.PLUGIN_FORMAT_UNSUPPORTED.text() }
+            require(json.getInt("apiVersion") in 1..2) { ModuleText.PLUGIN_API_UNSUPPORTED.text() }
             fun field(key: String) = json.getString(key).also { require(it.isNotBlank() && it.length <= 1024) { ModuleText.PLUGIN_FIELD_INVALID.text(key) } }
             val id = field("id")
             require(id.matches(Regex("[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+")) && id.length <= 180) { ModuleText.PLUGIN_ID_INVALID.text() }

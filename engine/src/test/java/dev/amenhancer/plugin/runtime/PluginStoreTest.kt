@@ -158,7 +158,7 @@ class PluginStoreTest {
     }
     @Test fun rejectsManifestApiAndroidAndIdMismatch() {
         val store = store()
-        for ((key, value) in listOf("apiVersion" to 2, "formatVersion" to 2, "minAndroidApi" to 38, "id" to "../bad", "entryClass" to "bad-entry")) {
+        for ((key, value) in listOf("apiVersion" to 3, "formatVersion" to 3, "minAndroidApi" to 38, "id" to "../bad", "entryClass" to "bad-entry")) {
             reject { store.prepare(ByteArrayInputStream(archive(json = manifest().put(key, value))), 37) }
         }
         reject { store.prepare(ByteArrayInputStream(archive(json = manifest().put("name", ""))), 37) }

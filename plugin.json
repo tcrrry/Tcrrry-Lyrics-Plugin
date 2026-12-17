@@ -1,12 +1,12 @@
 {
-  "formatVersion": 1,
-  "apiVersion": 1,
+  "formatVersion": 2,
+  "apiVersion": 2,
   "id": "com.tcrrry.lyrics",
   "name": "Tcrrry 歌词增强",
   "author": "Tcrrry",
-  "versionName": "1.4.8",
-  "versionCode": 185,
+  "versionName": "1.4.9",
+  "versionCode": 195,
   "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
   "minAndroidApi": 31,
-  "description": "适配 Apple Music 1631，宿主 AutoMix 开启时插件自动让位；修复播放队列自动过渡按钮对齐与显示问题，完善单曲循环覆盖与随机播放互斥逻辑。"
+  "description": "升级 AM++ SDK v2 并适配 Apple Music 7.1.0（1635）；新增内置实时人声分离（Sing）与双向滑块/混音浮窗、LrcLib 兜底歌词源与歌单插播/队尾增强，修复平板歌词排版与滚动异常。"
 }

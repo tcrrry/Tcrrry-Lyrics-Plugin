@@ -24,16 +24,29 @@ class TestPluginContext : PluginContext, PluginHooks {
     override fun onClose(action:Runnable) { actions+=action }
     override fun claimResource(key:String,exclusive:Boolean)=PluginRegistration {}
     val observers = linkedMapOf<Executable, PluginObserver>()
+    val deoptimized = linkedSetOf<Executable>()
+    override fun deoptimize(target: Executable): Boolean {
+        deoptimized += target
+        return true
+    }
     override fun observe(target:Executable,callback:PluginObserver): PluginRegistration {
         observers[target] = callback
         return PluginRegistration { observers.remove(target) }
     }
+    override fun observe(target: Executable, priority: Int, callback: PluginObserver): PluginRegistration =
+        observe(target, callback)
     override fun hook(target:Executable,exclusive:Boolean,callback:PluginHook):PluginRegistration {
         callbacks[target]=callback
         return PluginRegistration { callbacks.remove(target) }
     }
+    override fun hook(target: Executable, priority: Int, exclusive: Boolean, callback: PluginHook): PluginRegistration =
+        hook(target, exclusive, callback)
+    override fun intercept(target: Executable, exclusive: Boolean, callback: PluginInterceptor): PluginRegistration =
+        PluginRegistration {}
+    override fun intercept(target: Executable, priority: Int, exclusive: Boolean, callback: PluginInterceptor): PluginRegistration =
+        intercept(target, exclusive, callback)
     fun close() {
-        actions.toList().asReversed().forEach { it.run() };actions.clear();callbacks.clear()
+        actions.toList().asReversed().forEach { it.run() };actions.clear();callbacks.clear();observers.clear();deoptimized.clear()
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         directory.deleteRecursively()
     }

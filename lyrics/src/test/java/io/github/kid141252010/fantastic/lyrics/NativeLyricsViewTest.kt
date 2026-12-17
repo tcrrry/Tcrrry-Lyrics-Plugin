@@ -1108,4 +1108,48 @@ class NativeLyricsViewTest {
             .apply { isAccessible = true }
             .invoke(this, false)
     }
+
+    @Test
+    fun verticalDragRequestsParentDisallowInterceptOnlyWhenViewCanScrollInThatDirection() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            var disallowCount = 0
+            val parent = object : android.widget.FrameLayout(host.get()) {
+                override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
+                    if (disallowIntercept) disallowCount++
+                    super.requestDisallowInterceptTouchEvent(disallowIntercept)
+                }
+            }
+            val view = NativeLyricsView(host.get())
+            parent.addView(view, android.widget.FrameLayout.LayoutParams(680, 400))
+            host.get().setContentView(parent)
+
+            val manyLines = LyricSong(
+                timing = "Line",
+                lines = (0 until 30).map { idx ->
+                    LyricLine(idx * 2_000L, (idx + 1) * 2_000L, LyricVoice("Line $idx"))
+                },
+            )
+            view.setSong(manyLines, 1_000L)
+            parent.measure(
+                View.MeasureSpec.makeMeasureSpec(680, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            )
+            parent.layout(0, 0, 680, 400)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(32))
+
+            val down = android.view.MotionEvent.obtain(0L, 0L, android.view.MotionEvent.ACTION_DOWN, 200f, 300f, 0)
+            val moveUp = android.view.MotionEvent.obtain(0L, 16L, android.view.MotionEvent.ACTION_MOVE, 200f, 150f, 0)
+            val up = android.view.MotionEvent.obtain(0L, 32L, android.view.MotionEvent.ACTION_UP, 200f, 150f, 0)
+            try {
+                view.dispatchTouchEvent(down)
+                view.dispatchTouchEvent(moveUp)
+                view.dispatchTouchEvent(up)
+                assertTrue(disallowCount > 0)
+            } finally {
+                down.recycle()
+                moveUp.recycle()
+                up.recycle()
+            }
+        }
+    }
 }

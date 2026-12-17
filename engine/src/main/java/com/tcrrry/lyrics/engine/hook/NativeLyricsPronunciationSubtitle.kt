@@ -337,7 +337,7 @@ internal object NativeLyricsPronunciationSubtitle {
                     val fallback = if (background) null else data.subtitles.forOriginal(primary)
                     val primaryPlain = LyricsAuxiliaryText.plain(primary)
                     val rawPron = pron?.takeIf(String::isNotBlank) ?: fallback?.pronunciation
-                    val effectivePron = if (!selected.pronunciation) null
+                    val effectivePron = if (!selected.pronunciation || !data.pronunciation) null
                         else if (data.primaryPronunciation || background) rawPron
                         else com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.usable(primaryPlain, rawPron)
                     reconcileAuxiliaries(container,

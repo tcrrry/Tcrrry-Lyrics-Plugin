@@ -27,7 +27,17 @@ class NativeLyricsPronunciationPolicyTest {
         assertTrue(result in tracks)
     }
     @Test fun regionTagsWorkButMalformedOrUnrelatedTracksDoNot() {
-        assertEquals("zh-Latn-CN", NativeLyricsPronunciationPolicy.select(null, listOf("zh-Latn-CN")))
+        assertEquals("yue-Latn-HK", NativeLyricsPronunciationPolicy.select(null, listOf("yue-Latn-HK")))
         assertNull(NativeLyricsPronunciationPolicy.select(null, listOf("Latn", "en-Latn", "ko-Latn ", "ko-Latn-")))
+    }
+    @Test fun mandarinTagsAreBlockedEvenWhenSelectedByNativeParser() {
+        assertNull(NativeLyricsPronunciationPolicy.select(null, listOf("zh-Latn")))
+        assertNull(NativeLyricsPronunciationPolicy.select(null, listOf("zh-Latn-CN", "zh-Hans-Latn", "cmn-Latn", "zh-Bopo")))
+        assertNull(NativeLyricsPronunciationPolicy.select("zh-Latn", listOf("zh-Latn")))
+        assertNull(NativeLyricsPronunciationPolicy.select("zh-Latn-CN", listOf("zh-Latn-CN")))
+        assertNull(NativeLyricsPronunciationPolicy.select("cmn-Latn", listOf("cmn-Latn")))
+        assertNull(NativeLyricsPronunciationPolicy.select("zh-Bopo", listOf("zh-Bopo")))
+        assertEquals("yue-Latn", NativeLyricsPronunciationPolicy.select("zh-Latn", listOf("zh-Latn", "yue-Latn")))
+        assertEquals("yue-Latn", NativeLyricsPronunciationPolicy.select(null, listOf("yue-Latn")))
     }
 }

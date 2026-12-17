@@ -112,24 +112,33 @@ internal object DesktopLyricsTtmlConverter {
         val hasTranslation = translated.any { !it.isNullOrBlank() }
         val romanized = parseLrc(result.romanizedLyrics)
             .filter { !estimated || it.start in result.supplementalPronunciationStarts }
-        val selectedPronunciation = lines.mapIndexed { index, line ->
+        val matchedPronunciation = lines.mapIndexed { index, line ->
             if (index in hidden) return@mapIndexed null
             val direct = romanized.minByOrNull { kotlin.math.abs(it.start - line.start) }
                 ?.takeIf { candidate ->
                     val distance = kotlin.math.abs(candidate.start - line.start)
                     distance <= 1_200L && distance == lines.minOf { other -> kotlin.math.abs(candidate.start - other.start) }
                 }
-            val matched = direct ?: bridgedLrcStart(line)?.let { bridgeStart ->
+            direct ?: bridgedLrcStart(line)?.let { bridgeStart ->
                 romanized.minByOrNull { kotlin.math.abs(it.start - bridgeStart) }
                     ?.takeIf { candidate ->
                         val distance = kotlin.math.abs(candidate.start - bridgeStart)
                         distance <= 1_200L && distance == timed.minOf { other -> kotlin.math.abs(candidate.start - other.start) }
                     }
             }
-            matched?.let { candidate ->
-                PronunciationSubtitlePolicy.usable(line.words.joinToString("") { word -> word.text }, candidate.text)
-                    ?.let { candidate.copy(text = it) }
-            }
+        }
+        val pronScope = PronunciationSubtitlePolicy.classifySong(
+            lines.mapIndexed { index, line ->
+                line.words.joinToString("") { word -> word.text } to matchedPronunciation[index]?.text
+            },
+        )
+        val selectedPronunciation = lines.mapIndexed { index, line ->
+            val candidate = matchedPronunciation[index] ?: return@mapIndexed null
+            PronunciationSubtitlePolicy.usable(
+                line.words.joinToString("") { word -> word.text },
+                candidate.text,
+                pronScope,
+            )?.let { candidate.copy(text = it) }
         }
         val pronunciation = selectedPronunciation.map { it?.text }
         val hasPronunciation = pronunciation.any { !it.isNullOrBlank() }

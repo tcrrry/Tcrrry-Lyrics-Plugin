@@ -14,6 +14,7 @@ internal object GlassPopupMotion {
         TOP_RIGHT_MENU,
         TOP_LEFT_MENU,
         BOTTOM_LEFT_MENU,
+        BOTTOM_RIGHT_MENU,
         CENTER_CARD,
     }
 
@@ -37,12 +38,17 @@ internal object GlassPopupMotion {
                 val py = (safeH - 12f * scale).coerceIn(safeH * 0.5f, safeH)
                 px to py
             }
+            Style.BOTTOM_RIGHT_MENU -> {
+                val px = (safeW - 20f * scale).coerceIn(safeW * 0.5f, safeW)
+                val py = (safeH - 12f * scale).coerceIn(safeH * 0.5f, safeH)
+                px to py
+            }
             Style.CENTER_CARD -> (safeW * 0.5f) to (safeH * 0.5f)
         }
     }
 
     class Controller(
-        private val style: Style,
+        var style: Style,
         private val target: View,
         private val scrim: ColorDrawable? = null,
         private val scrimMaxAlpha: Int = 0,
@@ -79,10 +85,13 @@ internal object GlassPopupMotion {
             when (style) {
                 Style.TOP_RIGHT_MENU,
                 Style.TOP_LEFT_MENU,
-                Style.BOTTOM_LEFT_MENU -> {
+                Style.BOTTOM_LEFT_MENU,
+                Style.BOTTOM_RIGHT_MENU -> {
                     target.scaleX = 0.26f
                     target.scaleY = 0.20f
-                    val startOffsetY = if (style == Style.BOTTOM_LEFT_MENU) 8f * density else -8f * density
+                    val startOffsetY = if (style == Style.BOTTOM_LEFT_MENU || style == Style.BOTTOM_RIGHT_MENU) {
+                        8f * density
+                    } else -8f * density
                     target.translationY = startOffsetY
                     target.alpha = 0f
                     val spring = if (style == Style.TOP_RIGHT_MENU) {
@@ -173,9 +182,12 @@ internal object GlassPopupMotion {
             when (style) {
                 Style.TOP_RIGHT_MENU,
                 Style.TOP_LEFT_MENU,
-                Style.BOTTOM_LEFT_MENU -> {
+                Style.BOTTOM_LEFT_MENU,
+                Style.BOTTOM_RIGHT_MENU -> {
                     val ease = PathInterpolator(0.32f, 0f, 0.2f, 1f)
-                    val endOffsetY = if (style == Style.BOTTOM_LEFT_MENU) 6f * density else -6f * density
+                    val endOffsetY = if (style == Style.BOTTOM_LEFT_MENU || style == Style.BOTTOM_RIGHT_MENU) {
+                        6f * density
+                    } else -6f * density
                     animators += ObjectAnimator.ofFloat(target, View.SCALE_X, target.scaleX, 0.22f).apply {
                         duration = 190L
                         interpolator = ease

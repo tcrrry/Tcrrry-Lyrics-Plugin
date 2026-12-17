@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit
 class DirectLyricsRepository @JvmOverloads constructor(
     private val wordFirst: Boolean = false,
     private val sourceOrder: () -> List<String> = { emptyList() },
+    private val lrclibFallbackEnabled: () -> Boolean = { true },
 ) {
     private fun rank(result: Result): Int = qualityRank(result, wordFirst, sourceOrder())
     private val latinTransliterator by lazy {
@@ -112,6 +113,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 "QQ音乐" -> queryQqMusic(title, singer, true, durationMs, album = albumName)
                 "网易云音乐" -> queryNetEase(title, singer, true, durationMs, album = albumName)
                 "酷狗音乐" -> queryKugou(title, singer, durationMs)
+                "LRCLIB" -> queryLrcLib(title, singer, albumName, durationMs)
                 else -> null
             }
             val direct = query(track, artist, album)
@@ -126,6 +128,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         URL(url).host.endsWith("music.163.com") -> "netease"
         URL(url).host.endsWith("qq.com") -> "qq"
         URL(url).host.endsWith("kugou.com") -> "kugou"
+        URL(url).host.endsWith("lrclib.net") -> "lrclib"
         else -> URL(url).host
     }
 
@@ -147,6 +150,34 @@ class DirectLyricsRepository @JvmOverloads constructor(
         Thread(runnable, "direct-lyrics").apply { isDaemon = true }
     }
 
+    private fun hasTimedLines(lyrics: String): Boolean =
+        lyrics.lineSequence().any { TIMED_LINE_PREFIX_REGEX.containsMatchIn(it.trim()) }
+
+    private fun tryLrcLibFallback(
+        track: String,
+        artist: String,
+        album: String,
+        expectedDurationMs: Long,
+        existing: List<Result>,
+        onPartial: (Result) -> Unit,
+    ): Result? {
+        if (!lrclibFallbackEnabled()) return null
+        if (existing.any { hasTimedLines(it.lyrics) }) return null
+        val lrcLib = runCatching {
+            querySource("LRCLIB", track) {
+                queryLrcLib(track, artist, album, expectedDurationMs)
+            }
+        }.getOrNull()?.takeIf { isUsableLyrics(it.lyrics) && it.score >= MIN_ACCEPTABLE_SCORE }
+            ?: return null
+        if (!hasTimedLines(lrcLib.lyrics) && existing.isNotEmpty()) return null
+        onPartial(lrcLib.copy(alternatives = emptyList()))
+        val combined = (listOf(lrcLib) + existing)
+            .distinctBy { "${it.source}\u0000${it.recordId}" }
+        return combined.first().copy(
+            alternatives = combined.drop(1).map { it.copy(alternatives = emptyList()) },
+        )
+    }
+
     fun resolveLyrics(
         track: String,
         artist: String,
@@ -158,7 +189,9 @@ class DirectLyricsRepository @JvmOverloads constructor(
         val current = (listOf(direct) + direct.alternatives).filter { isUsableLyrics(it.lyrics) }
         // A usable lyric is not proof that all providers found the correct identity.
         val incomplete = current.size < 3 || current.any(::needsEnrichment)
-        if (current.isNotEmpty() && !incomplete) return direct
+        if (current.isNotEmpty() && !incomplete) {
+            return tryLrcLibFallback(track, artist, album, expectedDurationMs, current, onPartial) ?: direct
+        }
         if (current.isNotEmpty()) onPartial(direct)
 
         val identity = runCatching {
@@ -169,10 +202,10 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 "Lyrics identity bridge failed for ${track.take(48)}: " +
                     "${error.javaClass.simpleName}: ${error.message.orEmpty().take(80)}"
             )
-        }.getOrNull() ?: return direct
+        }.getOrNull() ?: return tryLrcLibFallback(track, artist, album, expectedDurationMs, current, onPartial) ?: direct
         if (normalize(identity.track) == normalize(track) &&
             normalize(identity.artist) == normalize(artist)
-        ) return direct
+        ) return tryLrcLibFallback(track, artist, album, expectedDurationMs, current, onPartial) ?: direct
 
         Log.i(
             LOG_TAG,
@@ -193,6 +226,15 @@ class DirectLyricsRepository @JvmOverloads constructor(
         val combined = (current + retried + retried.alternatives)
             .filter { isUsableLyrics(it.lyrics) }
             .sortedByDescending(::rank).distinctBy { it.source }
+        val fallback = tryLrcLibFallback(
+            identity.track.ifBlank { track },
+            identity.artist.ifBlank { artist },
+            identity.album.ifBlank { album },
+            expectedDurationMs,
+            combined,
+            onPartial,
+        )
+        if (fallback != null) return fallback
         val best = combined.firstOrNull() ?: return direct
         return best.copy(alternatives = combined.drop(1).map { it.copy(alternatives = emptyList()) })
     }
@@ -382,6 +424,147 @@ class DirectLyricsRepository @JvmOverloads constructor(
         }
         browseCache[cacheKey] = CachedBrowse(nowMs, snapshot)
         return snapshot
+    }
+
+    fun browseLrcLib(
+        track: String,
+        artist: String,
+        album: String = "",
+        expectedDurationMs: Long = 0L,
+        limit: Int = 5,
+    ): List<Result> {
+        if (track.isBlank()) return emptyList()
+        return browseLrcLibCandidates(track, artist, album, expectedDurationMs, limit)
+    }
+
+    private fun lrcLibHeaders(): Map<String, String> = mapOf(
+        "Accept" to "application/json",
+        "User-Agent" to LRCLIB_USER_AGENT,
+    )
+
+    private fun queryLrcLib(
+        track: String,
+        artist: String,
+        album: String = "",
+        expectedDurationMs: Long = 0L,
+    ): Result? {
+        val candidates = browseLrcLibCandidates(track, artist, album, expectedDurationMs, limit = 8)
+        val excluded = excludedRecords.get().orEmpty()
+        return candidates.firstOrNull { it.recordId !in excluded && it.score >= MIN_ACCEPTABLE_SCORE }
+    }
+
+    private fun browseLrcLibCandidates(
+        track: String,
+        artist: String,
+        album: String,
+        expectedDurationMs: Long,
+        limit: Int,
+    ): List<Result> {
+        val collected = LinkedHashMap<String, Result>()
+        val headers = lrcLibHeaders()
+        if (expectedDurationMs > 0L && artist.isNotBlank()) {
+            val sec = kotlin.math.round(expectedDurationMs / 1000.0).toLong().coerceAtLeast(1L)
+            val getUrl = buildString {
+                append("$LRCLIB_BASE/api/get?track_name=${encode(track)}&artist_name=${encode(artist)}")
+                if (album.isNotBlank()) append("&album_name=${encode(album)}")
+                append("&duration=$sec")
+            }
+            runCatching {
+                val raw = getText(getUrl, headers).trim()
+                if (raw.startsWith("{")) {
+                    parseLrcLibRecord(JSONObject(raw), track, artist, album, expectedDurationMs)?.let {
+                        collected.putIfAbsent(it.recordId, it)
+                    }
+                }
+            }
+        }
+        val searchUrls = buildList {
+            if (artist.isNotBlank()) {
+                add("$LRCLIB_BASE/api/search?track_name=${encode(track)}&artist_name=${encode(artist)}" +
+                    if (album.isNotBlank()) "&album_name=${encode(album)}" else "")
+            }
+            val q = listOf(track, artist).filter(String::isNotBlank).joinToString(" ")
+            add("$LRCLIB_BASE/api/search?q=${encode(q)}")
+        }
+        for (url in searchUrls) {
+            if (collected.size >= limit) break
+            runCatching {
+                val raw = getText(url, headers).trim()
+                if (raw.startsWith("[")) {
+                    parseLrcLibArray(JSONArray(raw), track, artist, album, expectedDurationMs).forEach {
+                        collected.putIfAbsent(it.recordId, it)
+                    }
+                }
+            }
+        }
+        return collected.values
+            .sortedWith(
+                compareByDescending<Result> { hasTimedLines(it.lyrics) }
+                    .thenByDescending { it.score }
+                    .thenByDescending { lyricBodyScore(it.lyrics) },
+            )
+            .take(limit)
+    }
+
+    internal fun parseLrcLibArray(
+        array: JSONArray,
+        track: String,
+        artist: String,
+        album: String = "",
+        expectedDurationMs: Long = 0L,
+    ): List<Result> = buildList {
+        for (index in 0 until array.length()) {
+            val obj = array.optJSONObject(index) ?: continue
+            parseLrcLibRecord(obj, track, artist, album, expectedDurationMs)?.let(::add)
+        }
+    }
+
+    internal fun parseLrcLibRecord(
+        obj: JSONObject,
+        track: String,
+        artist: String,
+        album: String = "",
+        expectedDurationMs: Long = 0L,
+    ): Result? {
+        if (obj.optBoolean("instrumental", false)) return null
+        val synced = obj.optString("syncedLyrics").trim().takeIf { isUsableLyrics(it) }.orEmpty()
+        val plain = obj.optString("plainLyrics").trim().takeIf { isUsableLyrics(it) }.orEmpty()
+        val lyrics = synced.ifEmpty { plain }
+        if (lyrics.isEmpty()) return null
+        val candidateTrack = obj.optString("trackName").ifBlank { obj.optString("name") }.trim()
+        val candidateArtist = obj.optString("artistName").trim()
+        val candidateAlbum = obj.optString("albumName").trim()
+        val durationSec = obj.optDouble("duration", 0.0)
+        val candidateDurationMs = if (durationSec > 0.0 && durationSec.isFinite()) {
+            (durationSec * 1000.0).toLong()
+        } else 0L
+        var score = platformMatchScore(
+            track = track,
+            artist = artist,
+            candidateTrack = candidateTrack,
+            candidateArtist = candidateArtist,
+            expectedDurationMs = expectedDurationMs,
+            candidateDurationMs = candidateDurationMs,
+        )
+        if (album.isNotBlank() && candidateAlbum.isNotBlank()) {
+            val wantedAlb = normalize(album)
+            val foundAlb = normalize(candidateAlbum)
+            if (wantedAlb.isNotBlank() && (wantedAlb == foundAlb || wantedAlb in foundAlb || foundAlb in wantedAlb)) {
+                score += 6
+            }
+        }
+        val idNum = obj.optLong("id", 0L)
+        val recordId = if (idNum > 0L) "lrclib-$idNum" else "lrclib-${candidateTrack.hashCode()}-${candidateArtist.hashCode()}"
+        return Result(
+            lyrics = lyrics,
+            durationMs = candidateDurationMs,
+            source = "LRCLIB",
+            recordId = recordId,
+            title = candidateTrack,
+            artist = candidateArtist,
+            album = candidateAlbum,
+            score = score.coerceAtLeast(0),
+        )
     }
 
     private fun browseQqCandidates(
@@ -2606,5 +2789,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
+        private const val LRCLIB_BASE = "https://lrclib.net"
+        private const val LRCLIB_USER_AGENT = "Tcrrry-Lyrics-Plugin/1.4.9 (https://github.com/tcrrry)"
     }
 }

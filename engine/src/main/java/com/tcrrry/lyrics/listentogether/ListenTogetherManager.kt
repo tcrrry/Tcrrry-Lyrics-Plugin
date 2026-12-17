@@ -1373,7 +1373,7 @@ internal object ListenTogetherManager {
     }
 
     fun menuSummary(): String {
-        if (!supportedHost) return "需 Apple Music 7.0.3（1626）或 7.1.0-beta（1629、1631）"
+        if (!supportedHost) return "需 Apple Music 7.0.3（1626）、7.1.0-beta（1629、1631）或 7.1.0（1635）"
         val currentCode = code
         return when {
             action != null && currentCode != null -> buildString {

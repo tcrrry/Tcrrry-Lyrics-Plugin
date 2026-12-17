@@ -16,6 +16,7 @@ import android.os.Trace
 import android.util.LongSparseArray
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import androidx.annotation.RequiresApi
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -283,6 +284,10 @@ open class NativeLyricsView @JvmOverloads constructor(
     private var snapInk = true
     private var touched = false
     private var lastTouchAt = Long.MIN_VALUE
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var verticalDragLocked = false
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var focusFaultSince = 0L
     private var lastFollowRepair = Long.MIN_VALUE
     private var motionWaitSince = 0L
@@ -1414,13 +1419,48 @@ open class NativeLyricsView @JvmOverloads constructor(
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         lastTouchAt = SystemClock.uptimeMillis()
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> touched = true
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> touched = false
+            MotionEvent.ACTION_DOWN -> {
+                touched = true
+                touchDownX = event.x
+                touchDownY = event.y
+                verticalDragLocked = false
+                if (canScrollVertically(-1) || canScrollVertically(1)) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - touchDownX
+                val dy = event.y - touchDownY
+                if (!verticalDragLocked && abs(dy) > touchSlop && abs(dy) >= abs(dx)) {
+                    when {
+                        dy > 0f && !canScrollVertically(-1) -> parent?.requestDisallowInterceptTouchEvent(false)
+                        dy > 0f && canScrollVertically(-1) -> {
+                            verticalDragLocked = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        dy < 0f && canScrollVertically(1) -> {
+                            verticalDragLocked = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+                } else if (verticalDragLocked) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touched = false
+                verticalDragLocked = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
         }
         val handled = if (event.actionMasked == MotionEvent.ACTION_UP) {
             traced("Fantastic.lyrics.touch.up") { super.dispatchTouchEvent(event) }
         } else super.dispatchTouchEvent(event)
-        if (event.actionMasked == MotionEvent.ACTION_DOWN && !handled) touched = false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && !handled) {
+            touched = false
+            verticalDragLocked = false
+            parent?.requestDisallowInterceptTouchEvent(false)
+        }
         if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP ||
             event.actionMasked == MotionEvent.ACTION_CANCEL) updateIdle()
         return handled

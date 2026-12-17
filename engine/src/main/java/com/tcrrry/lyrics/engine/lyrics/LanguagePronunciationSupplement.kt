@@ -155,20 +155,39 @@ internal object LanguagePronunciationSupplement {
         reading.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
     private val providerAlignment by lazy { Cantonese(emptyList()) { it } }
     internal fun rememberChineseProviderRows(originals:List<Pair<Long,String>>,native:List<Pair<Long,String>>) {
-        rememberProviderRows(originals,native)
+        val scope = pronunciationScope(originals, native)
+        if (scope == PronunciationSubtitlePolicy.SongPronunciationScope.MANDARIN) return
+        rememberProviderRows(originals,native, scope)
     }
     internal fun rememberChineseProviderRow(original:String,reading:String) {
+        if (PronunciationSubtitlePolicy.usable(original, reading) == null) return
         if(providerAlignment.providerUnits(original,reading)!=null)
             synchronized(providerRows) { if(providerRows.put(providerKey(original,reading),true)!=true) providerRevision.incrementAndGet() }
     }
-    private fun rememberProviderRows(originals:List<Pair<Long,String>>,native:List<Pair<Long,String>>) {
+    private fun rememberProviderRows(
+        originals:List<Pair<Long,String>>,
+        native:List<Pair<Long,String>>,
+        scope: PronunciationSubtitlePolicy.SongPronunciationScope = pronunciationScope(originals, native),
+    ) {
+        if (scope == PronunciationSubtitlePolicy.SongPronunciationScope.MANDARIN) return
         originals.forEach { (start,text) ->
             val nearest=native.minByOrNull { kotlin.math.abs(it.first-start) } ?: return@forEach
             if(kotlin.math.abs(nearest.first-start)>1200L ||
                 kotlin.math.abs(nearest.first-start)!=originals.minOf { kotlin.math.abs(it.first-nearest.first) }) return@forEach
+            if (PronunciationSubtitlePolicy.usable(text, nearest.second, scope) == null) return@forEach
             rememberChineseProviderRow(text,nearest.second)
         }
     }
+    private fun pronunciationScope(
+        originals: List<Pair<Long, String>>,
+        native: List<Pair<Long, String>>,
+    ): PronunciationSubtitlePolicy.SongPronunciationScope = PronunciationSubtitlePolicy.classifySong(
+        originals.map { (start, text) ->
+            val matched = native.minByOrNull { kotlin.math.abs(it.first - start) }
+                ?.takeIf { kotlin.math.abs(it.first - start) <= 1200L }
+            text to matched?.second
+        },
+    )
     private data class Engines(val fingerprint: String, val korean: Korean?, val cantonese: Cantonese?)
     private var engines: Engines? = null
     fun marker(context: Context, id: Long): String {
@@ -196,15 +215,22 @@ internal object LanguagePronunciationSupplement {
         val enabledKorean = prefs.getBoolean("korean_enabled", true)
         val originalLines = DesktopLyricsTtmlConverter.pronunciationLines(source)
         val native=DesktopLyricsTtmlConverter.pronunciationEntries(source)
-        if(enabledYue) rememberProviderRows(originalLines,native)
-        val missingLines=originalLines.filter { (start,text) -> !hasExisting(native,start,text) }
+        val scope = pronunciationScope(originalLines, native)
+        if(enabledYue) rememberProviderRows(originalLines,native, scope)
+        val missingLines=originalLines.filter { (start,text) -> !hasExisting(native,start,text, scope) }
         val current = engines(context, enabledKorean && missingLines.any { hasHangul(it.second) },
             enabledYue && missingLines.any { hasHan(it.second) })
         return fill(source, enabledKorean, enabledYue, current.korean, current.cantonese)
     }
-    private fun hasExisting(native:List<Pair<Long,String>>,start:Long,text:String):Boolean =
+    private fun hasExisting(
+        native:List<Pair<Long,String>>,
+        start:Long,
+        text:String,
+        scope: PronunciationSubtitlePolicy.SongPronunciationScope = PronunciationSubtitlePolicy.SongPronunciationScope.OTHER,
+    ):Boolean =
         native.minByOrNull { kotlin.math.abs(it.first-start) }?.let {
-            kotlin.math.abs(it.first-start)<=1200L && it.second.isNotBlank() && !it.second.equals(text.trim(),true)
+            kotlin.math.abs(it.first-start)<=1200L &&
+                PronunciationSubtitlePolicy.usable(text, it.second, scope) != null
         } == true
 
     internal fun alignedCantoneseUnits(original:String,reading:String):List<Unit>? {
@@ -227,13 +253,12 @@ internal object LanguagePronunciationSupplement {
         korean: Korean?, cantonese: Cantonese?): DirectLyricsRepository.Result {
         val originalLines = DesktopLyricsTtmlConverter.pronunciationLines(source)
         val native = DesktopLyricsTtmlConverter.pronunciationEntries(source)
-        if(enabledYue) rememberProviderRows(originalLines,native)
+        val scope = pronunciationScope(originalLines, native)
+        if(enabledYue) rememberProviderRows(originalLines,native, scope)
         if ((!enabledKorean || korean == null) && (!enabledYue || cantonese == null)) return source
         val added = originalLines.mapNotNull { (start, text) ->
             if (text.length > 500) return@mapNotNull null
-            val existing = native.minByOrNull { kotlin.math.abs(it.first - start) }
-                ?.takeIf { kotlin.math.abs(it.first - start) <= 1200L && it.second.isNotBlank() && !it.second.equals(text.trim(), true) }
-            if (existing != null) return@mapNotNull null
+            if (hasExisting(native, start, text, scope)) return@mapNotNull null
             val language = if (hasHangul(text)) "ko" else if (enabledYue) "yue" else return@mapNotNull null
             val units = if (language == "ko" && enabledKorean) korean?.units(text) else if (language == "ko") null else cantonese?.units(text)
             units?.let { Triple(start, language, it) }

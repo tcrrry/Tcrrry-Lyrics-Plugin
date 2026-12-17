@@ -27,6 +27,7 @@ internal object HostResourceRecoveryPolicy {
         1622L -> versionName == "7.0.1"
         1626L -> versionName == "7.0.3"
         1629L, 1631L -> versionName == "7.1.0-beta"
+        1635L -> versionName == "7.1.0"
         else -> false
     }
 

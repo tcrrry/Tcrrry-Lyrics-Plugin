@@ -17,6 +17,7 @@ import androidx.annotation.RequiresApi
 import com.tcrrry.lyrics.engine.ui.ListenTogetherChatOverlay
 import com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane
 import com.tcrrry.lyrics.engine.ui.TcrrryLyricsSettingsUi
+import com.tcrrry.lyrics.listentogether.ListenTogetherTrackResolver
 import com.tcrrry.lyrics.plugin.PluginStorage.pluginPreferences
 import com.tcrrry.playlisttools.CoverStore
 import com.tcrrry.playlisttools.HardenedSleepTimer
@@ -78,12 +79,15 @@ internal object MoreToolsCoordinator {
         KifraneiAppearanceBridge.attach(context)
         clearLegacyUsbPreferredMixerOnce(context.application)
         LongPressPlaybackSpeed.attach(context)
+        QueueActionBridge.attach(context)
+        com.tcrrry.lyrics.sing.SingCoordinator.attach(context)
         installActivityResultHook(context)
 
         val host1626Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
             context.hostVersionCode == 1626L && context.hostVersionName == "7.0.3"
         val host1629Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
-            context.hostVersionCode in setOf(1629L, 1631L) && context.hostVersionName == "7.1.0-beta"
+            ((context.hostVersionCode in setOf(1629L, 1631L) && context.hostVersionName == "7.1.0-beta") ||
+                (context.hostVersionCode == 1635L && context.hostVersionName == "7.1.0"))
         hostPlaylistToolsSupported = host1626Supported || host1629Supported
         com.tcrrry.lyrics.listentogether.ListenTogetherManager.attach(context, hostPlaylistToolsSupported)
         ListenTogetherChatOverlay.attach()
@@ -120,6 +124,14 @@ internal object MoreToolsCoordinator {
                 { key -> buildExportOptions(context.application, key) },
                 { key, fileUri -> recordExportedUri(context.application, key, fileUri) },
             ).apply {
+                setPlayNextAction(
+                    { QueueActionBridge.isSupported() },
+                    { target -> enqueueTargetPlayNext(context.application, target, libraryReader, worker) },
+                )
+                setPlayLastAction(
+                    { QueueActionBridge.isSupported() },
+                    { target -> enqueueTargetPlayLast(context.application, target, libraryReader, worker) },
+                )
                 setListenQueueAction(
                     { com.tcrrry.lyrics.listentogether.ListenTogetherManager.canSendQueueNow() },
                     { target ->
@@ -132,7 +144,6 @@ internal object MoreToolsCoordinator {
                 )
             }
             actionSheetMenu = sheetMenu
-
 
             sheetMenu.install()
         }.onFailure { error ->
@@ -201,9 +212,12 @@ internal object MoreToolsCoordinator {
         KifraneiAppearanceBridge.start()
         ListenTogetherChatOverlay.attach()
         com.tcrrry.lyrics.listentogether.ListenTogetherManager.start()
+        com.tcrrry.lyrics.sing.SingCoordinator.start()
     }
 
     @Synchronized fun close() {
+        runCatching { com.tcrrry.lyrics.sing.SingCoordinator.close() }
+        runCatching { QueueActionBridge.close() }
         runCatching { ListenTogetherLyricsChatPane.close() }
         runCatching { ListenTogetherChatOverlay.close() }
         runCatching { com.tcrrry.lyrics.listentogether.ListenTogetherManager.close() }
@@ -776,6 +790,62 @@ internal object MoreToolsCoordinator {
 
     fun isListenTogetherSupported(): Boolean =
         com.tcrrry.lyrics.listentogether.ListenTogetherManager.isSupported()
+
+    private fun enqueueTargetPlayNext(
+        app: Context,
+        rawTarget: Any,
+        libraryReader: LibraryPlaylistReader,
+        worker: ExecutorService,
+    ) {
+        enqueueTargetQueueAction(app, rawTarget, libraryReader, worker, playNext = true)
+    }
+
+    private fun enqueueTargetPlayLast(
+        app: Context,
+        rawTarget: Any,
+        libraryReader: LibraryPlaylistReader,
+        worker: ExecutorService,
+    ) {
+        enqueueTargetQueueAction(app, rawTarget, libraryReader, worker, playNext = false)
+    }
+
+    private fun enqueueTargetQueueAction(
+        app: Context,
+        rawTarget: Any,
+        libraryReader: LibraryPlaylistReader,
+        worker: ExecutorService,
+        playNext: Boolean,
+    ) {
+        Toast.makeText(app, if (playNext) "正在加入插播…" else "正在添加到队尾…", Toast.LENGTH_SHORT).show()
+        worker.execute {
+            val resolved = runCatching {
+                ListenTogetherTrackResolver.resolveActionSheetTarget(rawTarget, libraryReader)
+            }.getOrNull()
+            if (resolved == null || resolved.songs.isEmpty()) {
+                notifyMain {
+                    Toast.makeText(app, "未能识别可添加到队列的 Apple Music 曲目", Toast.LENGTH_SHORT).show()
+                }
+                return@execute
+            }
+            val onDone: (Boolean, String) -> Unit = { ok, msg ->
+                val text = if (ok) {
+                    if (playNext) {
+                        if (resolved.songs.size == 1) "已加入插播" else "已将 ${resolved.songs.size} 首加入插播"
+                    } else {
+                        if (resolved.songs.size == 1) "已添加到队尾" else "已将 ${resolved.songs.size} 首添加到队尾"
+                    }
+                } else {
+                    msg.ifBlank { if (playNext) "插播失败" else "添加到队尾失败" }
+                }
+                Toast.makeText(app, text, Toast.LENGTH_SHORT).show()
+            }
+            if (playNext) {
+                QueueActionBridge.enqueuePlayNext(resolved.songs, onDone)
+            } else {
+                QueueActionBridge.enqueuePlayLast(resolved.songs, onDone)
+            }
+        }
+    }
 
     fun listenTogetherMenuSummary(): String =
         com.tcrrry.lyrics.listentogether.ListenTogetherManager.menuSummary()

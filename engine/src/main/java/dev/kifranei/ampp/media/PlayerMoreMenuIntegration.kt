@@ -13,7 +13,10 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
@@ -29,7 +32,7 @@ internal class PlayerMoreMenuIntegration(
     private val mode: Mode = Mode.BOTH,
 ) {
     enum class Mode { BOTH, PLAYER_ONLY, PLAYLIST_ONLY }
-    private data class OwnerEntry(val dialog: Dialog, val isPlaylist: Boolean)
+    private data class OwnerEntry(val dialog: Dialog, val isPlaylist: Boolean, val isTrackItem: Boolean = false)
 
     fun install(): TargetCapabilityInstall {
         if (Build.VERSION.SDK_INT < 33) return TargetCapabilityInstall.Unsupported("完整玻璃折射需要 Android 13+")
@@ -57,36 +60,87 @@ internal class PlayerMoreMenuIntegration(
         val surfaces = IdentityHashMap<Dialog, Surface>()
         val bypass = ThreadLocal<Dialog?>()
         val dismissBypass = ThreadLocal<Dialog?>()
+        var tapDownX = 0f
+        var tapDownY = 0f
+        var trackingTap = false
+        var cachedSlop = -1
+        var lastTapAnchor: PlayerMenuAnchor? = null
+        var lastTapUptimeMs = 0L
         fun nativeShow(dialog: Dialog) {
             bypass.set(dialog)
             try { dialog.show() } finally { bypass.remove() }
         }
-        fun isSupportedActionSheetItem(owner: Any): Boolean {
+        fun resolveActionSheetKind(owner: Any): Pair<Boolean, Boolean> {
             if (adapterField == null || adapterSourceField == null || sourceItemField == null ||
                 sourceClass == null
-            ) return false
+            ) return false to false
             return runCatching {
-                val adapter = adapterField.get(owner) ?: return@runCatching false
-                val source = adapterSourceField.get(adapter) ?: return@runCatching false
-                if (!sourceClass.isInstance(source)) return@runCatching false
-                var target = sourceItemField.get(source) ?: return@runCatching false
+                val adapter = adapterField.get(owner) ?: return@runCatching false to false
+                val source = adapterSourceField.get(adapter) ?: return@runCatching false to false
+                if (!sourceClass.isInstance(source)) return@runCatching false to false
+                var target = sourceItemField.get(source) ?: return@runCatching false to false
                 repeat(4) {
                     if (delegatingClass != null && delegatingItemField != null && delegatingClass.isInstance(target)) {
-                        target = delegatingItemField.get(target) ?: return@runCatching false
+                        target = delegatingItemField.get(target) ?: return@runCatching false to false
                     }
                 }
                 when {
                     playlistItemClass?.isInstance(target) == true -> {
                         val isFolder = runCatching { target.javaClass.getMethod("isFolder").invoke(target) as? Boolean }.getOrNull()
-                        isFolder != true
+                        (isFolder != true) to false
                     }
-                    playbackItemClass?.isInstance(target) == true -> true
-                    albumItemClass?.isInstance(target) == true -> true
-                    else -> false
+                    playbackItemClass?.isInstance(target) == true -> true to true
+                    albumItemClass?.isInstance(target) == true -> true to false
+                    else -> false to false
                 }
-            }.getOrDefault(false)
+            }.getOrDefault(false to false)
         }
         try {
+            runCatching {
+                MediaRuntime.observeMethod(
+                    Activity::class.java.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java),
+                    object : PluginMethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (Looper.myLooper() !== Looper.getMainLooper()) return
+                            val act = param.thisObject as? Activity ?: return
+                            val event = param.args.firstOrNull() as? MotionEvent ?: return
+                            if (cachedSlop <= 0) {
+                                val slop = ViewConfiguration.get(act).scaledTouchSlop
+                                cachedSlop = if (slop > 0) slop else 24
+                            }
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    tapDownX = event.rawX
+                                    tapDownY = event.rawY
+                                    trackingTap = true
+                                }
+                                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
+                                    trackingTap = false
+                                }
+                                MotionEvent.ACTION_MOVE -> {
+                                    if (trackingTap &&
+                                        (kotlin.math.abs(event.rawX - tapDownX) > cachedSlop * 2f ||
+                                            kotlin.math.abs(event.rawY - tapDownY) > cachedSlop * 2f)
+                                    ) {
+                                        trackingTap = false
+                                    }
+                                }
+                                MotionEvent.ACTION_UP -> {
+                                    if (trackingTap) {
+                                        trackingTap = false
+                                        val rx = event.rawX.toInt()
+                                        val ry = event.rawY.toInt()
+                                        val pad = (12f * act.resources.displayMetrics.density).toInt()
+                                        lastTapAnchor = PlayerMenuAnchor(rx, ry, rx - pad, ry - pad, rx + pad, ry + pad)
+                                        lastTapUptimeMs = SystemClock.uptimeMillis()
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    scope,
+                )
+            }
             check(MediaRuntime.observeMethod(create, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
@@ -107,8 +161,9 @@ internal class PlayerMoreMenuIntegration(
                     var entryMatch = owners.entries.firstOrNull { it.value.dialog === dialog }
                     if (entryMatch == null) {
                         val pendingOwner = pendingActionSheets.remove(dialog) ?: return
-                        if (!isSupportedActionSheetItem(pendingOwner)) return
-                        owners[pendingOwner] = OwnerEntry(dialog, isPlaylist = true)
+                        val (supported, isTrack) = resolveActionSheetKind(pendingOwner)
+                        if (!supported) return
+                        owners[pendingOwner] = OwnerEntry(dialog, isPlaylist = true, isTrackItem = isTrack)
                         entryMatch = owners.entries.firstOrNull { it.value.dialog === dialog } ?: return
                     }
                     surfaces[dialog]?.let { param.result = null; return }
@@ -122,7 +177,9 @@ internal class PlayerMoreMenuIntegration(
                     if (dialog.window == null) return
                     val owner = entryMatch.key
                     val isPlaylist = entryMatch.value.isPlaylist
-                    val surface = runCatching { Surface(activity, dialog, owner, list, container, isPlaylist, downloadsProvider) }
+                    val isTrackItem = entryMatch.value.isTrackItem
+                    val anchor = if (isPlaylist && SystemClock.uptimeMillis() - lastTapUptimeMs <= 800L) lastTapAnchor else null
+                    val surface = runCatching { Surface(activity, dialog, owner, list, container, isPlaylist, isTrackItem, anchor, downloadsProvider) }
                         .onFailure { MediaRuntime.log("player_more_glass: preparation failed", it) }.getOrNull() ?: return
                     surfaces[dialog] = surface
                     try {
@@ -200,6 +257,8 @@ internal class PlayerMoreMenuIntegration(
         list: ViewGroup,
         private val container: ViewGroup,
         private val isPlaylist: Boolean,
+        private val isTrackItem: Boolean,
+        private val anchor: PlayerMenuAnchor?,
         downloadsProvider: () -> ContentDownloadsIntegration?,
     ) : AutoCloseable {
         val closed: Boolean get() = cleanup.closed
@@ -210,7 +269,7 @@ internal class PlayerMoreMenuIntegration(
         private val visibility = container.visibility
         private val content = checkNotNull(window.decorView.findViewById<ViewGroup>(android.R.id.content))
         private val dark = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-        private val native = NativePlayerMoreMenu(activity, owner, list, isPlaylist, downloadsProvider) { dialog.dismiss() }
+        private val native = NativePlayerMoreMenu(activity, owner, list, isPlaylist, isTrackItem, downloadsProvider) { dialog.dismiss() }
         private val headerInfo = if (isPlaylist) native.playlistHeader() else null
         private val scrim = ColorDrawable(Color.BLACK).apply { alpha = 0 }
         private val root = FrameLayout(activity).apply {
@@ -297,7 +356,7 @@ internal class PlayerMoreMenuIntegration(
             motion.conceal(onComplete)
         }
         init {
-            if (!isPlaylist) native.prepareNavigation(hidden)
+            if (!isPlaylist || isTrackItem) runCatching { native.prepareNavigation(hidden) }
             menu.update(native.entries(), headerInfo?.first, headerInfo?.second)
             glass.content { GlassPlayerMoreMenu(backdrop, dark) }
             card.addView(glass, FrameLayout.LayoutParams(-1, -1))
@@ -331,9 +390,28 @@ internal class PlayerMoreMenuIntegration(
                 PlayerMenuBounds(windowPosition[0], windowPosition[1], decor.width, decor.height),
                 PlayerMenuInsets(insets?.left ?: 0, insets?.top ?: 0, insets?.right ?: 0, insets?.bottom ?: 0),
             )
-            fun bounds(contentHeight: Int) = PlayerMenuLayout.bounds(root.width, root.height,
-                root.resources.displayMetrics.density, safe.top, safe.bottom, contentHeight, safe.left, safe.right)
-            val width = bounds(1).width
+            fun placeMenu(contentH: Int): PlacedPlayerMenu {
+                val density = root.resources.displayMetrics.density
+                return if (anchor != null) {
+                    PlayerMenuLayout.boundsNearAnchor(
+                        PlayerMenuBounds(position[0], position[1], root.width, root.height),
+                        root.width,
+                        root.height,
+                        density,
+                        safe,
+                        contentH,
+                        anchor,
+                    )
+                } else {
+                    PlacedPlayerMenu(
+                        PlayerMenuLayout.bounds(
+                            root.width, root.height, density, safe.top, safe.bottom, contentH, safe.left, safe.right,
+                        ),
+                        openAbove = false,
+                    )
+                }
+            }
+            val width = placeMenu(1).bounds.width
             val changed = measuredMenuWidth != width || measuredSignature != menu.signature
             if (changed) {
                 menu.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
@@ -342,7 +420,9 @@ internal class PlayerMoreMenuIntegration(
                 measuredMenuWidth = width; measuredSignature = menu.signature
                 menu.forceLayout(); card.forceLayout()
             }
-            val target = bounds(contentHeight)
+            val placed = placeMenu(contentHeight)
+            val target = placed.bounds
+            motion.style = if (placed.openAbove) GlassPopupMotion.Style.BOTTOM_RIGHT_MENU else GlassPopupMotion.Style.TOP_RIGHT_MENU
             val params = card.layoutParams as FrameLayout.LayoutParams
             if (params.width != target.width || params.height != target.height || params.leftMargin != target.left || params.topMargin != target.top) {
                 params.width = target.width; params.height = target.height

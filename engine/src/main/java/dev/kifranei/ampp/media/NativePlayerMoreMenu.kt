@@ -1,7 +1,9 @@
 package dev.kifranei.ampp.media
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
@@ -24,6 +26,7 @@ internal class NativePlayerMoreMenu(
     private val owner: Any,
     private val list: ViewGroup,
     private val isPlaylist: Boolean = false,
+    private val isTrackItem: Boolean = false,
     private val downloadsProvider: () -> ContentDownloadsIntegration? = { null },
     private val dismiss: () -> Unit = {},
 ) {
@@ -110,8 +113,19 @@ internal class NativePlayerMoreMenu(
             }
         }
 
-        if (isPlaylist) return result
-        val download = downloadsProvider()?.let { integration ->
+        if (isPlaylist && !isTrackItem) return result
+        val existingKeys = result.map { it.action.key }.toSet()
+        val extraNav = navigation.filter { entry ->
+            when (entry.action.key) {
+                "OPEN_ALBUM" -> "OPEN_ALBUM" !in existingKeys
+                "OPEN_ARTIST" -> "OPEN_ARTIST" !in existingKeys && "SHOW_ARTIST" !in existingKeys
+                else -> entry.action.key !in existingKeys
+            }
+        }.map { entry ->
+            val text = navigationText[entry.action.key]
+            if (text != null) entry.copy(subtitle = text.text.toString(), enabled = text.isEnabled) else entry
+        }
+        val download = if (isPlaylist) emptyList() else downloadsProvider()?.let { integration ->
             val item = sourceItem.get(source)
             val id = item?.let { runCatching { PluginProfiles.method("content-download-item-id").invoke(it) as? String }.getOrNull() }?.toLongOrNull()
             val name = item?.let { runCatching { PluginProfiles.method("content-download-item-title").invoke(it) as? String }.getOrNull() }
@@ -129,10 +143,7 @@ internal class NativePlayerMoreMenu(
                 },
             )
         } ?: emptyList()
-        return result + navigation.map { entry ->
-            val text = checkNotNull(navigationText[entry.action.key])
-            entry.copy(subtitle = text.text.toString(), enabled = text.isEnabled)
-        } + download
+        return result + extraNav + download
     }
 
     private fun buildEntry(key: String, position: Int, model: Any, onClick: (View) -> Unit): NativePlayerMenuEntry {
@@ -164,24 +175,116 @@ internal class NativePlayerMoreMenu(
 
     fun prepareNavigation(hiddenParent: ViewGroup) {
         val main = commands.get(source) as List<*>
-        if ((getCount.invoke(source) as Int) == main.size) return
-        val type = PluginProfiles.method("more-adapter-item-type").invoke(adapter, 0)
-        val holder = PluginProfiles.method("more-adapter-create-holder").invoke(adapter, list, type)
-        val view = PluginProfiles.field("more-holder-view").get(holder) as View
-        hiddenParent.addView(view, ViewGroup.LayoutParams(0, 0))
-        PluginProfiles.method("more-adapter-bind-holder").invoke(adapter, holder, 0, emptyList<Any>())
-        // DataBinding clears XML binding tags. Read its verified view fields instead.
-        val binding = PluginProfiles.field("more-holder-binding").get(holder)
-        navigation = listOf("OPEN_ALBUM" to "more-header-album", "OPEN_ARTIST" to "more-header-artist").mapNotNull { (key, field) ->
-            val text = (PluginProfiles.field(field).get(binding) as TextView)
-                .takeIf { it.text.isNotBlank() && it.hasOnClickListeners() } ?: return@mapNotNull null
-            val label = activity.getString(activity.resources.getIdentifier(
-                if (key == "OPEN_ALBUM") "player_go_to_album" else "player_go_to_artist", "string", activity.packageName).takeIf { it != 0 }
-                ?: android.R.string.untitled)
-            navigationText[key] = text
-            NativePlayerMenuEntry(PlayerMenuAction(key, 0), label, text.text.toString(), null, text.isEnabled, false) { text.performClick() }
+        val built = mutableListOf<NativePlayerMenuEntry>()
+        if ((getCount.invoke(source) as Int) > main.size) {
+            runCatching {
+                val type = PluginProfiles.method("more-adapter-item-type").invoke(adapter, 0)
+                val holder = PluginProfiles.method("more-adapter-create-holder").invoke(adapter, list, type)
+                val view = PluginProfiles.field("more-holder-view").get(holder) as View
+                hiddenParent.addView(view, ViewGroup.LayoutParams(0, 0))
+                PluginProfiles.method("more-adapter-bind-holder").invoke(adapter, holder, 0, emptyList<Any>())
+                // DataBinding clears XML binding tags. Read its verified view fields instead.
+                val binding = PluginProfiles.field("more-holder-binding").get(holder)
+                listOf("OPEN_ALBUM" to "more-header-album", "OPEN_ARTIST" to "more-header-artist").forEach { (key, field) ->
+                    val text = (PluginProfiles.field(field).get(binding) as? TextView)
+                        ?.takeIf { it.text.isNotBlank() && it.hasOnClickListeners() } ?: return@forEach
+                    val label = activity.getString(activity.resources.getIdentifier(
+                        if (key == "OPEN_ALBUM") "player_go_to_album" else "player_go_to_artist", "string", activity.packageName).takeIf { it != 0 }
+                        ?: android.R.string.untitled)
+                    navigationText[key] = text
+                    built += NativePlayerMenuEntry(PlayerMenuAction(key, 0), label, text.text.toString(), null, text.isEnabled, false) { text.performClick() }
+                }
+            }
+        }
+        if (isTrackItem) {
+            val rawTarget = runCatching { sourceItem.get(source) }.getOrNull()?.let(::unwrapTarget)
+            if (rawTarget != null) {
+                if (built.none { it.action.key == "OPEN_ALBUM" }) {
+                    buildFallbackNavEntry(rawTarget, isAlbum = true)?.let { built += it }
+                }
+                if (built.none { it.action.key == "OPEN_ARTIST" }) {
+                    buildFallbackNavEntry(rawTarget, isAlbum = false)?.let { built += it }
+                }
+            }
+        }
+        navigation = built
+    }
+
+    private fun buildFallbackNavEntry(target: Any, isAlbum: Boolean): NativePlayerMenuEntry? {
+        val subtitleText = if (isAlbum) {
+            callNoArgString(target, "getCollectionName") ?: callNoArgString(target, "getAlbumName")
+        } else {
+            callNoArgString(target, "getArtistName") ?: callNoArgString(target, "getSubTitle")
+        }?.takeIf { it.isNotBlank() }
+
+        val urlCandidates = if (isAlbum) {
+            listOfNotNull(
+                callNoArgString(target, "getCollectionUrl"),
+                callNoArgString(target, "getAlbumUrl"),
+                callNoArgString(target, "getUrl"),
+                callNoArgString(target, "getShortUrl"),
+            )
+        } else {
+            listOfNotNull(
+                callNoArgString(target, "getArtistUrl"),
+            )
+        }
+        val uriFromUrl = urlCandidates.firstNotNullOfOrNull { raw ->
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("https://music.apple.com", ignoreCase = true)) null
+            else if (isAlbum && trimmed.contains("?i=")) Uri.parse(trimmed.substringBefore("?i="))
+            else if (isAlbum || trimmed.contains("/artist/", ignoreCase = true)) Uri.parse(trimmed)
+            else null
+        }
+
+        val idCandidates = if (isAlbum) {
+            listOfNotNull(
+                callNoArgString(target, "getStoreAlbumId"),
+                callNoArgString(target, "getCollectionStoreId"),
+                callNoArgString(target, "getCollectionId"),
+                callNoArgLong(target, "getCollectionAdamId")?.toString(),
+                callNoArgLong(target, "getAlbumAdamId")?.toString(),
+            )
+        } else {
+            listOfNotNull(
+                callNoArgString(target, "getStoreArtistId"),
+                callNoArgString(target, "getArtistStoreId"),
+                callNoArgString(target, "getArtistId"),
+                callNoArgLong(target, "getArtistAdamId")?.toString(),
+            )
+        }.map { it.trim() }.filter { it.isNotEmpty() && it.all(Char::isDigit) && it != "0" }
+
+        val targetUri = uriFromUrl ?: idCandidates.firstOrNull()?.let { id ->
+            val kind = if (isAlbum) "album" else "artist"
+            Uri.parse("https://music.apple.com/cn/$kind/id$id")
+        } ?: return null
+
+        val key = if (isAlbum) "OPEN_ALBUM" else "OPEN_ARTIST"
+        val resId = activity.resources.getIdentifier(
+            if (isAlbum) "player_go_to_album" else "player_go_to_artist",
+            "string",
+            activity.packageName,
+        )
+        val label = if (resId != 0) activity.getString(resId) else if (isAlbum) "前往专辑" else "前往艺人"
+        return NativePlayerMenuEntry(
+            PlayerMenuAction(key, 0),
+            label,
+            subtitleText,
+            null,
+            true,
+            false,
+        ) {
+            dismiss()
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, targetUri).setPackage(activity.packageName)
+                activity.startActivity(intent)
+            }
         }
     }
+
+    private fun callNoArgLong(target: Any, methodName: String): Long? =
+        runCatching { (target.javaClass.getMethod(methodName).invoke(target) as? Number)?.toLong() }
+            .getOrNull()?.takeIf { it > 0L }
 }
 
 /** Native click parameters are (int, View, item) in 1606-1609 and 1613, (item, View, int) in 1611; bind by type. */

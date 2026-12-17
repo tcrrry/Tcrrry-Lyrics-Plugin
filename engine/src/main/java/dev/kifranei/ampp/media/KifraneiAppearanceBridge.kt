@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.tcrrry.lyrics.plugin.PluginStorage.pluginPreferences
+import com.tcrrry.lyrics.sing.SingCoordinator
 import dev.amenhancer.plugin.api.PluginContext
 import dev.amenhancer.plugin.api.PluginRegistration
 import java.util.EnumMap
@@ -514,7 +515,7 @@ internal object KifraneiAppearanceBridge {
                 val integration = AutoTransitionIntegration(
                     build = build,
                     loader = loader,
-                    enabled = { config(app).autoTransition },
+                    enabled = { config(app).autoTransition && !SingCoordinator.isSeparationActive() },
                     defaultDurationSec = { config(app).autoTransitionDuration },
                     speedMatch = { false },
                     animate = { config(app).autoTransitionAnimate },

@@ -110,4 +110,37 @@ class IosPlayerMoreMenuViewTest {
         assertEquals(lyricsIndex - 1, sleepIndex)
         assertTrue(grouped.sections.last().any { it.key == "REMOVE_FROM_PLAYLIST" })
     }
+
+    @Test fun anchorsNearThreeDotsAndFlipsUpwardNearBottomEdge() {
+        val rootScreen = PlayerMenuBounds(0, 0, 1080, 2400)
+        val safe = PlayerMenuInsets(0, 80, 0, 80)
+
+        val topAnchor = PlayerMenuAnchor(screenX = 980, screenY = 300, anchorLeft = 950, anchorTop = 270, anchorRight = 1010, anchorBottom = 330)
+        val topPlaced = PlayerMenuLayout.boundsNearAnchor(rootScreen, 1080, 2400, 3f, safe, contentHeight = 700, anchor = topAnchor)
+        assertFalse(topPlaced.openAbove)
+        assertTrue(topPlaced.bounds.top >= 330)
+        assertTrue(topPlaced.bounds.left + topPlaced.bounds.width <= 1080)
+
+        val bottomAnchor = PlayerMenuAnchor(screenX = 980, screenY = 2220, anchorLeft = 950, anchorTop = 2190, anchorRight = 1010, anchorBottom = 2250)
+        val bottomPlaced = PlayerMenuLayout.boundsNearAnchor(rootScreen, 1080, 2400, 3f, safe, contentHeight = 700, anchor = bottomAnchor)
+        assertTrue(bottomPlaced.openAbove)
+        assertTrue(bottomPlaced.bounds.top + bottomPlaced.bounds.height <= 2190)
+    }
+
+    @Test fun placesPluginPlayNextAndPlayLastRightAfterNativeAnchors() {
+        val grouped = PlayerMenuLayout.groups(
+            listOf(
+                PlayerMenuAction("CREATE_STATION", 0),
+                PlayerMenuAction("PLAY_NEXT", 1),
+                PlayerMenuAction("ADD_TO_QUEUE", 2),
+                PlayerMenuAction("tcrrry_play_next_menu_row", 3),
+                PlayerMenuAction("tcrrry_play_last_menu_row", 4),
+            ),
+            isPlaylist = true,
+        )
+        val queueSection = grouped.sections.first()
+        val keys = queueSection.map { it.key }
+        assertEquals(keys.indexOf("PLAY_NEXT") + 1, keys.indexOf("tcrrry_play_next_menu_row"))
+        assertEquals(keys.indexOf("tcrrry_play_next_menu_row") + 1, keys.indexOf("tcrrry_play_last_menu_row"))
+    }
 }

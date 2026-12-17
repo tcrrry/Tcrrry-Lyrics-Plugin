@@ -309,4 +309,49 @@ class LyricKtPronunciationTest {
             assertTrue(spatialTokens.none { it.pronunciation.contains("ki yo u") })
         } finally { TestPluginContext.current.close() }
     }
+
+    @Test fun mandarinPronunciationFromAmllOrTtmlIsClearedBeforeRendering() {
+        TestPluginContext.attach()
+        try {
+            val mandarinAmll = """
+                <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xml:lang="zh-Hans" itunes:timing="Word">
+                  <body><div>
+                    <p begin="1.000" end="3.000" itunes:key="L1">
+                      <span begin="1.000" end="2.000">我</span><span begin="2.000" end="2.500">爱</span><span begin="2.500" end="3.000">你</span>
+                      <span ttm:role="x-roman">wo ai ni</span>
+                    </p>
+                    <p begin="3.500" end="5.000" itunes:key="L2">
+                      <span begin="3.500" end="4.200">天</span><span begin="4.200" end="5.000">空</span>
+                      <span ttm:role="x-roman">tiān kōng</span>
+                    </p>
+                  </div></body>
+                </tt>
+            """.trimIndent()
+            val parsedMandarin = kotlinx.coroutines.runBlocking {
+                com.tcrrry.lyrics.lyrickt.TtmlLyricsParser.parse(mandarinAmll, "zh-Hans")
+            }
+            val alignedMandarin = LyricKtPronunciation.align(parsedMandarin)
+            assertTrue(alignedMandarin.lines.all {
+                it.main.pronunciation.isEmpty() && it.main.tokens.all { tok -> tok.pronunciation.isEmpty() && tok.ruby.isEmpty() }
+            })
+
+            val cantoneseAmll = """
+                <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xml:lang="zh-Hant" itunes:timing="Word">
+                  <body><div>
+                    <p begin="1.000" end="3.000" itunes:key="L1">
+                      <span begin="1.000" end="1.800">加</span><span begin="1.800" end="2.400">上</span><span begin="2.400" end="3.000">不死</span>
+                      <span ttm:role="x-roman">gaa soeng bat sei</span>
+                    </p>
+                  </div></body>
+                </tt>
+            """.trimIndent()
+            val parsedCantonese = kotlinx.coroutines.runBlocking {
+                com.tcrrry.lyrics.lyrickt.TtmlLyricsParser.parse(cantoneseAmll, "zh-Hans")
+            }
+            val alignedCantonese = LyricKtPronunciation.align(parsedCantonese)
+            assertTrue(alignedCantonese.lines[0].main.let {
+                it.pronunciation.isNotBlank() || it.tokens.any { tok -> tok.pronunciation.isNotBlank() }
+            })
+        } finally { TestPluginContext.current.close() }
+    }
 }

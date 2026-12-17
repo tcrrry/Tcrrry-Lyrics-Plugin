@@ -5,8 +5,11 @@ internal object LyricsSourceMenuPolicy {
     const val AMPP = "AM++"
     const val NATIVE = "Apple Music 原生"
     const val AUTHOR = "AM++ 作者整理库"
+    const val LRCLIB = "LRCLIB"
     val thirdPartySources = listOf("QQ音乐", "网易云音乐", "酷狗音乐")
+    val allThirdPartySources = thirdPartySources + listOf(LRCLIB)
     val sources = thirdPartySources + listOf(AMPP)
+    val selectableSources = sources + listOf(LRCLIB)
     fun normalize(source: String?): String? = when (source) {
         NATIVE, AUTHOR, "AM-Lyrics", "AM++ · AM-Lyrics", AMPP -> AMPP
         else -> source
@@ -15,7 +18,7 @@ internal object LyricsSourceMenuPolicy {
         "APPLE_NATIVE", NATIVE, AUTHOR, "AM-Lyrics", "AM++ · AM-Lyrics", AMPP -> AMPP
         com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS -> AMPP
         else -> if (applied?.startsWith("ampp:") == true) AMPP else applied?.takeIf { it.startsWith("desktop-lyrics:") }
-            ?.substringAfter(':')?.takeIf { it in thirdPartySources }
+            ?.substringAfter(':')?.takeIf { it in allThirdPartySources }
     }
     fun next(applied: String?, selected: String?, order: List<String> = sources): String {
         val list = if (order.isEmpty()) sources else order

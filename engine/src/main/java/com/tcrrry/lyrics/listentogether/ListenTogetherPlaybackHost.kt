@@ -111,8 +111,15 @@ internal class ListenTogetherPlaybackHost(
         val provider = loader.loadClass("${PREFIX}queue.PlaybackQueueItemProvider")
         val providerBuilder = loader.loadClass("${PREFIX}queue.StorePlaybackQueueItemProvider\$Builder")
         owner = accessibleField(serviceType, "x")
-        manager = accessibleField(serviceType, if (context.hostVersionCode in setOf(1629L, 1631L)) "P" else "Q")
-        facade = accessibleField(serviceType, "M")
+        manager = accessibleField(
+            serviceType,
+            when (context.hostVersionCode) {
+                1635L -> "M"
+                1629L, 1631L -> "P"
+                else -> "Q"
+            },
+        )
+        facade = accessibleField(serviceType, if (context.hostVersionCode == 1635L) "L" else "M")
         controller = accessibleField(manager.type, "h")
         getItem = queue.getMethod("getItem")
         queueId = queue.getMethod("getPlaybackQueueId")

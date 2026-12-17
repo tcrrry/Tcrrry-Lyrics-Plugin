@@ -559,7 +559,9 @@ internal object CrossSourceAuxiliary {
         manualOffsetMs: Long = 0L,
         forceAlign: Boolean = false,
     ): String {
-        val normalizedSource = TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(sourceTtml)
+        val normalizedSource = TtmlSubtitleTrack.cleanRedundantPronunciation(
+            TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(sourceTtml),
+        )
         val targetRows = rows(primary)
         val otherRows = rows(normalizedSource)
         if (targetRows.isEmpty() || otherRows.isEmpty()) return primary

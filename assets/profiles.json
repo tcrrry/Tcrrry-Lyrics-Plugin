@@ -51,6 +51,11 @@
       "versionName": "7.1.0-beta",
       "versionCode": 1631,
       "asset": "applemusic-1631.json"
+    },
+    {
+      "versionName": "7.1.0",
+      "versionCode": 1635,
+      "asset": "applemusic-1635.json"
     }
   ]
 }

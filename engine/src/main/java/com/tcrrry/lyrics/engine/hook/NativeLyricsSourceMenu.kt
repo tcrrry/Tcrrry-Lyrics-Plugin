@@ -341,14 +341,15 @@ internal object NativeLyricsSourceMenu {
     }
 
     fun install(loader: ClassLoader, currentId: () -> Long?, openSettings: (Activity) -> Unit, build: TargetBuild = TargetBuild.UNKNOWN) {
-        val host1629 = build.versionCode in setOf(1629L, 1631L) && build.versionName == "7.1.0-beta"
+        val host1635 = build.versionCode == 1635L && build.versionName == "7.1.0"
+        val host1629 = host1635 || (build.versionCode in setOf(1629L, 1631L) && build.versionName == "7.1.0-beta")
         NativeLyricsPronunciation.install(loader)
         if (!host1629) NativeLyricsPronunciationSubtitle.install(loader, build)
         val fragment = loader.lyricsClass("com.apple.android.music.player.fragment.PlayerLyricsViewFragment")
         val boundAnchorSupported = host1629 || (((build.versionCode in setOf(1609L,1613L) && build.versionName == "7.0.0-beta") || (build.versionCode == 1614L && build.versionName == "7.0.0") || (build.versionCode == 1622L && build.versionName == "7.0.1") ||
                 (build.versionCode == 1626L && build.versionName == "7.0.3")))
-        val anchorField = if (host1629) "l0" else "o0"
-        val bindingField = if (host1629) "h0" else "n0"
+        val anchorField = if (host1635) "i0" else if (host1629) "l0" else "o0"
+        val bindingField = if (host1635) "e0" else if (host1629) "h0" else "n0"
         val boundButton: ((Any) -> View?)? = if (boundAnchorSupported) {
             runCatching {
                 val binding = fragment.lyricsDeclaredField(bindingField).apply { isAccessible = true }

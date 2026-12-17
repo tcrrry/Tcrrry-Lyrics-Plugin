@@ -1,0 +1,198 @@
+{
+  "fragmentLyricsRuntime": {
+    "methods": {
+      "createView": {
+        "owner": "com.apple.android.music.player.fragment.PlayerLyricsViewFragment",
+        "name": "onCreateView",
+        "parameters": [
+          "android.view.LayoutInflater",
+          "android.view.ViewGroup",
+          "android.os.Bundle"
+        ],
+        "returns": "android.view.View",
+        "static": false
+      },
+      "resume": {
+        "owner": "com.apple.android.music.player.fragment.PlayerLyricsViewFragment",
+        "name": "onResume",
+        "parameters": [],
+        "returns": "void",
+        "static": false
+      },
+      "destroyView": {
+        "owner": "com.apple.android.music.player.fragment.PlayerLyricsViewFragment",
+        "name": "onDestroyView",
+        "parameters": [],
+        "returns": "void",
+        "static": false
+      },
+      "getView": {
+        "owner": "androidx.fragment.app.g",
+        "name": "getView",
+        "parameters": [],
+        "returns": "android.view.View",
+        "static": false
+      }
+    },
+    "fields": {
+      "binding": {
+        "owner": "com.apple.android.music.player.fragment.PlayerLyricsViewFragment",
+        "name": "e0",
+        "type": "yj8"
+      },
+      "recycler": {
+        "owner": "yj8",
+        "name": "X",
+        "type": "androidx.recyclerview.widget.RecyclerView"
+      },
+      "gradients": {
+        "owner": "yj8",
+        "name": "d0",
+        "type": "com.apple.android.music.common.views.AlphaGradientFrameLayout"
+      },
+      "installedPointer": {
+        "owner": "com.apple.android.music.player.fragment.PlayerLyricsViewFragment",
+        "name": "Y0",
+        "type": "com.apple.android.music.ttml.javanative.model.SongInfo$SongInfoPtr"
+      }
+    }
+  },
+  "lyricsComponent": {
+    "methods": {
+      "mediaBrowser": {
+        "owner": "ezc$c",
+        "name": "getMediaBrowser",
+        "parameters": [],
+        "returns": "yyc",
+        "static": false
+      },
+      "mediaPosition": {
+        "owner": "d1d",
+        "name": "getCurrentPosition",
+        "parameters": [],
+        "returns": "long",
+        "static": false
+      },
+      "isPlaying": {
+        "owner": "d1d",
+        "name": "isPlaying",
+        "parameters": [],
+        "returns": "boolean",
+        "static": false
+      },
+      "playWhenReady": {
+        "owner": "d1d",
+        "name": "getPlayWhenReady",
+        "parameters": [],
+        "returns": "boolean",
+        "static": false
+      },
+      "seek": {
+        "owner": "d1d",
+        "name": "seekTo",
+        "parameters": [
+          "long"
+        ],
+        "returns": "void",
+        "static": false
+      },
+      "play": {
+        "owner": "d1d",
+        "name": "play",
+        "parameters": [],
+        "returns": "void",
+        "static": false
+      },
+      "playerEvents": {
+        "owner": "com.apple.android.music.player.fragment.b$d",
+        "name": "onEvents",
+        "parameters": [
+          "ktf",
+          "ktf$b"
+        ],
+        "returns": "void",
+        "static": false
+      },
+      "hasPlayerEvent": {
+        "owner": "l18",
+        "name": "a",
+        "parameters": [
+          "[I"
+        ],
+        "returns": "boolean",
+        "static": false
+      },
+      "addChromeScrollListener": {
+        "owner": "androidx.recyclerview.widget.RecyclerView",
+        "name": "j",
+        "parameters": [
+          "androidx.recyclerview.widget.RecyclerView$s"
+        ],
+        "returns": "void",
+        "static": false
+      },
+      "removeChromeScrollListener": {
+        "owner": "androidx.recyclerview.widget.RecyclerView",
+        "name": "l0",
+        "parameters": [
+          "androidx.recyclerview.widget.RecyclerView$s"
+        ],
+        "returns": "void",
+        "static": false
+      },
+      "chromeScrollState": {
+        "owner": "v7",
+        "name": "a",
+        "parameters": [
+          "androidx.recyclerview.widget.RecyclerView",
+          "int"
+        ],
+        "returns": "void",
+        "static": false
+      },
+      "chromeScrolled": {
+        "owner": "v7",
+        "name": "c",
+        "parameters": [
+          "androidx.recyclerview.widget.RecyclerView",
+          "int",
+          "int"
+        ],
+        "returns": "void",
+        "static": false
+      }
+    },
+    "fields": {
+      "listenerFragment": {
+        "owner": "com.apple.android.music.player.fragment.b$d",
+        "name": "b",
+        "type": "com.apple.android.music.player.fragment.b"
+      },
+      "playerEventFlags": {
+        "owner": "ktf$b",
+        "name": "a",
+        "type": "l18"
+      },
+      "chromeScrollListeners": {
+        "owner": "androidx.recyclerview.widget.RecyclerView",
+        "name": "G0",
+        "type": "java.util.ArrayList"
+      },
+      "nativeAdapter": {
+        "owner": "com.apple.android.music.player.fragment.PlayerLyricsViewFragment",
+        "name": "g0",
+        "type": "gkl"
+      },
+      "translationSelected": {
+        "owner": "gkl",
+        "name": "d",
+        "type": "boolean"
+      },
+      "pronunciationSelected": {
+        "owner": "gkl",
+        "name": "e",
+        "type": "boolean"
+      }
+    }
+  }
+}

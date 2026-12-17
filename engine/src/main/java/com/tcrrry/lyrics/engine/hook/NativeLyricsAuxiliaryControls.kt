@@ -21,19 +21,33 @@ internal object NativeLyricsAuxiliaryControls {
 
     internal fun pageLookupFor(ttml: String): NativeSubtitleLookup {
         cachedPageLookup?.takeIf { it.ttml === ttml || it.ttml == ttml }?.let { return it.lookup }
-        return NativeSubtitleLookup(ttml).also { cachedPageLookup = CachedLookup(ttml, it) }
+        val sanitized = if (com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation.fromTtml(ttml)?.primaryPronunciation == true) {
+            ttml
+        } else {
+            TtmlSubtitleTrack.cleanRedundantPronunciation(ttml)
+        }
+        return NativeSubtitleLookup(sanitized).also { cachedPageLookup = CachedLookup(ttml, it) }
     }
 
     private fun isHost1629(): Boolean =
         PluginLifetime.alive &&
-            PluginLifetime.context.hostVersionCode in setOf(1629L, 1631L) &&
-            PluginLifetime.context.hostVersionName == "7.1.0-beta"
+            ((PluginLifetime.context.hostVersionCode in setOf(1629L, 1631L) &&
+                PluginLifetime.context.hostVersionName == "7.1.0-beta") ||
+                (PluginLifetime.context.hostVersionCode == 1635L &&
+                    PluginLifetime.context.hostVersionName == "7.1.0"))
 
-    internal fun setterClassName(host1629: Boolean = isHost1629()): String =
-        if (host1629 && PluginLifetime.alive && PluginLifetime.context.hostVersionCode == 1631L) "k8c" else if (host1629) "h7c" else NativeLyricsHostContract.className("ja.i0")
+    internal fun setterClassName(host1629: Boolean = isHost1629()): String = when {
+        host1629 && PluginLifetime.alive && PluginLifetime.context.hostVersionCode == 1635L -> "o7c"
+        host1629 && PluginLifetime.alive && PluginLifetime.context.hostVersionCode == 1631L -> "k8c"
+        host1629 -> "h7c"
+        else -> NativeLyricsHostContract.className("ja.i0")
+    }
 
-    internal fun adapterFieldName(host1629: Boolean = isHost1629()): String =
-        if (host1629) "j0" else "p0"
+    internal fun adapterFieldName(host1629: Boolean = isHost1629()): String = when {
+        host1629 && PluginLifetime.alive && PluginLifetime.context.hostVersionCode == 1635L -> "g0"
+        host1629 -> "j0"
+        else -> "p0"
+    }
 
     internal fun predicateMethodNames(host1629: Boolean = isHost1629()): List<Pair<String, Boolean>> =
         if (host1629) listOf("r2" to true, "s2" to false) else listOf("t2" to true, "u2" to false)

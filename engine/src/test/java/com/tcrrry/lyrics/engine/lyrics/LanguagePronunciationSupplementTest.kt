@@ -191,4 +191,12 @@ class LanguagePronunciationSupplementTest {
         assertNull(engine.providerUnits("僕の聲","boku no koe"))
     }
 
+    @Test fun cantoneseOptInOverridesProviderMandarinPinyinWithCantonese() {
+        val text = "我爱你"
+        val source = Result(lyrics = "[00:01]$text", romanizedLyrics = "[00:01]wo ai ni", source = "QQ音乐")
+        val dictionary = LanguagePronunciationSupplement.Cantonese(listOf("我\tngo5\n爱\toi3\n你\tnei5")) { it }
+        val filled = LanguagePronunciationSupplement.fill(source, false, true, null, dictionary)
+        assertTrue(filled.romanizedLyrics.contains("o oi nei"))
+        assertFalse(filled.romanizedLyrics.contains("wo ai ni"))
+    }
 }

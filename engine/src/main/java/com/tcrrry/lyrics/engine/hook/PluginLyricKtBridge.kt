@@ -1,14 +1,19 @@
 package com.tcrrry.lyrics.engine.hook
 
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.recyclerview.widget.RecyclerView
+import com.tcrrry.lyrics.engine.ModuleConstants
 import com.tcrrry.lyrics.engine.config.TargetConfigClient
+import com.tcrrry.lyrics.lyrickt.LyricTypography
 import com.tcrrry.lyrics.lyrickt.NativeLyricsView
 import com.tcrrry.lyrics.lyrickt.TtmlLyricsParser
 import com.tcrrry.lyrics.plugin.PluginLifetime
@@ -37,6 +42,7 @@ internal class PluginLyricKtBridge(
     private val documents = WeakHashMap<Any, Document>()
     private val offers = WeakHashMap<Any, Offer>()
     private val replay = WeakHashMap<View, Session>()
+    private val replayingTouch = ThreadLocal<Boolean>()
     private val suppressedNative = WeakHashMap<View, Session>()
     private val sessionsByParent = WeakHashMap<FrameLayout, Session>()
     private lateinit var lifecycle: FragmentProfileMembers
@@ -63,6 +69,7 @@ internal class PluginLyricKtBridge(
         val runtime = PluginLifetime.context
         val profile = when (runtime.hostVersionCode to runtime.hostVersionName) {
             1626L to "7.0.3" -> "7.0.3-1626.json"
+            1635L to "7.1.0" -> "7.1.0-1635.json"
             1631L to "7.1.0-beta" -> "7.1.0-beta-1631.json"
             1629L to "7.1.0-beta" -> "7.1.0-beta-1629.json"
             else -> return false
@@ -111,13 +118,19 @@ internal class PluginLyricKtBridge(
         })
         // The host can replay gestures into its hidden RecyclerView; both occupy the same slot.
         hook(ViewGroup::class.java.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java), before = { call ->
+            if (replayingTouch.get() == true) return@hook
             val session = replay[call.thisObject as? View] ?: return@hook
             val event = call.args[0] as MotionEvent
-            if (com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane.isActiveIn(session.parent)) {
-                call.result = com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane.dispatchTouch(session.parent, event)
-                return@hook
+            replayingTouch.set(true)
+            try {
+                if (com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane.isActiveIn(session.parent)) {
+                    call.result = com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane.dispatchTouch(session.parent, event)
+                    return@hook
+                }
+                call.result = session.view.dispatchTouchEvent(event)
+            } finally {
+                replayingTouch.remove()
             }
-            call.result = session.view.dispatchTouchEvent(event)
         })
         hook(View::class.java.getDeclaredMethod("setVisibility", Int::class.javaPrimitiveType), before = { call ->
             if (suppressedNative.isEmpty() && sessionsByParent.isEmpty()) return@hook
@@ -393,7 +406,9 @@ internal class PluginLyricKtBridge(
     private inner class Session(fragment: Any, private val root: View, private val native: View,
                                 val parent: FrameLayout) : AutoCloseable {
         private val fragmentRef = WeakReference(fragment)
-        val view = NativeLyricsView(root.context, theme = typefaceTheme, applyViewportFade = false)
+        val view = NativeLyricsView(root.context, theme = typefaceTheme, applyViewportFade = false).apply {
+            isNestedScrollingEnabled = false
+        }
         private val contentTransition = LyricsContentTransition()
         var document: Document? = null
             private set
@@ -460,9 +475,19 @@ internal class PluginLyricKtBridge(
             override fun onViewAttachedToWindow(v: View) = start()
             override fun onViewDetachedFromWindow(v: View) { main.removeCallbacks(tick) }
         }
+        private val viewportLayoutListener = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (l != oldL || t != oldT || r != oldR || b != oldB) {
+                updateViewport()
+            }
+        }
+        private var lastAppliedViewport: Pair<Float?, LyricTypography>? = null
+        private val rootLoc = IntArray(2)
+        private val artLoc = IntArray(2)
         init {
             sessionsByParent[parent] = this
             root.addOnAttachStateChangeListener(attachment)
+            root.addOnLayoutChangeListener(viewportLayoutListener)
+            parent.addOnLayoutChangeListener(viewportLayoutListener)
             view.onFollowRecovery = { detail -> ModernXposedRuntime.log("LyricKt follow recovered song=${document?.id} $detail") }
             com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane.registerHost(parent, native, view)
             suppressAllCompeting(includeNative = isWaitingForSong(currentSong.current()?.details?.appleMusicId))
@@ -588,9 +613,95 @@ internal class PluginLyricKtBridge(
 
         fun applyHostStyle(fontChanged: Boolean = false) {
             if (disposed) return
-            view.setTypography(hostStyle.typography)
+            updateViewport()
             view.setFontWeight(hostStyle.weight)
             if (fontChanged) view.refreshTypeface()
+        }
+
+        private fun updateViewport() {
+            if (disposed) return
+            val ctx = root.context
+            val config = ctx.resources.configuration
+            val isDualPaneHost = (root.parent as? View)?.id == FragmentDualPanePolicy.RIGHT_HOST_ID
+            val isTabletLandscape = isDualPaneHost ||
+                TabletModeQualifier.isOfficialTabletLandscape(ctx) ||
+                (config.orientation == Configuration.ORIENTATION_LANDSCAPE && config.smallestScreenWidthDp >= 600)
+            if (!isTabletLandscape) {
+                val target = null to hostStyle.typography
+                if (lastAppliedViewport != target) {
+                    lastAppliedViewport = target
+                    view.setViewport(null, hostStyle.typography)
+                }
+                return
+            }
+            val laidOut = view.isAttachedToWindow && view.width > 0 && view.height > 0
+            val lyricWidth = if (laidOut) view.width else (parent.width - parent.paddingLeft - parent.paddingRight)
+            val lyricHeight = if (laidOut) view.height else (parent.height - parent.paddingTop - parent.paddingBottom)
+            if (lyricWidth <= 1 || lyricHeight <= 1) return
+
+            val rootView = root.rootView
+            val playerId = ctx.resources.getIdentifier("player_root", "id", ModuleConstants.RESOURCE_PACKAGE)
+                .takeIf { it != 0 } ?: ctx.resources.getIdentifier("player_root", "id", ctx.packageName)
+            val playerView = if (playerId != 0) rootView.findViewById<View>(playerId) ?: rootView else rootView
+            val playerWidth = (playerView.width.takeIf { it > 1 } ?: rootView.width.takeIf { it > 1 } ?: ctx.resources.displayMetrics.widthPixels).toFloat()
+            val playerHeight = (playerView.height.takeIf { it > 1 } ?: rootView.height.takeIf { it > 1 } ?: ctx.resources.displayMetrics.heightPixels).toFloat()
+
+            val artworkId = ctx.resources.getIdentifier("fullplayerSongImage", "id", ModuleConstants.RESOURCE_PACKAGE)
+                .takeIf { it != 0 } ?: ctx.resources.getIdentifier("fullplayerSongImage", "id", ctx.packageName)
+            val altArtworkId = ctx.resources.getIdentifier("artwork_image", "id", ModuleConstants.RESOURCE_PACKAGE)
+                .takeIf { it != 0 } ?: ctx.resources.getIdentifier("artwork_image", "id", ctx.packageName)
+            val artwork = (if (artworkId != 0) rootView.findViewById<View>(artworkId) else null)
+                ?.takeIf { it.isShown && it.width > 1 && it.height > 1 }
+                ?: (if (altArtworkId != 0) rootView.findViewById<View>(altArtworkId) else null)
+                    ?.takeIf { it.isShown && it.width > 1 && it.height > 1 }
+
+            val focusCenter = if (artwork != null) {
+                artwork.getLocationOnScreen(artLoc)
+                val top = if (laidOut) {
+                    view.getLocationOnScreen(rootLoc)
+                    rootLoc[1]
+                } else {
+                    parent.getLocationOnScreen(rootLoc)
+                    rootLoc[1] + parent.paddingTop
+                }
+                val center = artLoc[1] - top + artwork.height * artwork.scaleY / 2f
+                kotlin.math.round(center).toFloat().coerceIn(0f, lyricHeight.toFloat())
+            } else {
+                kotlin.math.round(lyricHeight * 0.42f).coerceIn(0f, lyricHeight.toFloat())
+            }
+
+            val metrics = ctx.resources.displayMetrics
+            val density = metrics.density.coerceAtLeast(1f)
+            val referenceScale = 1.5f
+            val mainPx = maxOf(maxOf(playerHeight * 0.05f, playerWidth * 0.025f), 14f * referenceScale)
+            val mainDp = mainPx / density
+            val minimumSubline = 10f * referenceScale
+            val backgroundPx = maxOf(mainPx * 0.7f, minimumSubline)
+            val rightPadding = if (playerWidth <= 1600f * referenceScale || playerHeight <= 1000f * referenceScale) 0.08f else 0.15f
+
+            @Suppress("DEPRECATION")
+            fun sp(px: Float): Float = if (Build.VERSION.SDK_INT >= 34) {
+                TypedValue.deriveDimension(TypedValue.COMPLEX_UNIT_SP, px, metrics)
+            } else px / (density * config.fontScale.coerceAtLeast(0.5f))
+
+            val tabletTypography = LyricTypography(
+                mainTextSizeSp = sp(mainPx),
+                backgroundTextSizeSp = sp(backgroundPx),
+                translationTextSizeSp = sp(maxOf(mainPx * 0.5f, minimumSubline)),
+                pronunciationTextSizeSp = sp(mainPx * 0.5f),
+                backgroundTranslationTextSizeSp = sp(maxOf(backgroundPx * 0.5f, minimumSubline)),
+                backgroundPronunciationTextSizeSp = sp(backgroundPx * 0.5f),
+                lineSpacingDp = (mainDp * 0.8f - 12f).coerceAtLeast(0f),
+                leftContentInsetDp = mainDp,
+                rightContentInsetDp = mainDp + lyricWidth / density * rightPadding,
+                textSizeOffsetSp = hostStyle.typography.textSizeOffsetSp,
+                lineSpacingOffsetDp = hostStyle.typography.lineSpacingOffsetDp,
+            )
+            val target = focusCenter to tabletTypography
+            if (lastAppliedViewport != target) {
+                lastAppliedViewport = target
+                view.setViewport(focusCenter, tabletTypography)
+            }
         }
 
         fun observeExternalSeek(player: Any?, target: Long) {
@@ -631,8 +742,9 @@ internal class PluginLyricKtBridge(
             parse?.cancel()
             parse = worker.launch {
                 try {
+                    val sanitizedXml = TtmlSubtitleTrack.cleanRedundantPronunciation(next.xml)
                     val localizedXml = ChineseLyricsDisplay.render(
-                        next.xml,
+                        sanitizedXml,
                         com.tcrrry.lyrics.engine.lyrics.LyricsPreference.simplifiedChinese(root.context),
                     )
                     val song = LyricKtPronunciation.align(TtmlLyricsParser.parse(localizedXml, Locale.getDefault().toLanguageTag()))
@@ -775,6 +887,7 @@ internal class PluginLyricKtBridge(
             suppressCompetingChildren()
             syncHostAppearance(fragment)
             view.setPreparedSong(song, sample.position, sample.playing)
+            updateViewport()
             view.onSeek = { target ->
                 cancelQueuedSeek(); pendingSeek = null; queuedSeek = target
                 armSeekDeadline()
@@ -919,7 +1032,10 @@ internal class PluginLyricKtBridge(
 
         override fun close() {
             if (disposed) return
-            disposed = true; main.removeCallbacks(tick); root.removeOnAttachStateChangeListener(attachment)
+            disposed = true; main.removeCallbacks(tick)
+            root.removeOnAttachStateChangeListener(attachment)
+            root.removeOnLayoutChangeListener(viewportLayoutListener)
+            parent.removeOnLayoutChangeListener(viewportLayoutListener)
             if (sessionsByParent[parent] === this) sessionsByParent.remove(parent)
             com.tcrrry.lyrics.engine.ui.ListenTogetherLyricsChatPane.unregisterHost(parent)
             contentTransition.close()

@@ -34,9 +34,63 @@ internal object LyricKtPronunciation {
         }
     }.getOrNull()?.takeIf(String::isNotBlank)
 
-    fun align(song: LyricSong): LyricSong {
-        val japanese = isJapaneseSong(song)
+    private fun voiceSourceText(voice: LyricVoice): String =
+        voice.tokens.joinToString("") { it.text + if (it.spaceAfter) " " else "" }
+            .ifBlank { voice.text }
+
+    private fun voiceFullPronunciation(voice: LyricVoice): String =
+        voice.pronunciation.ifBlank {
+            voice.tokens.mapNotNull { tok ->
+                tok.pronunciation.ifBlank {
+                    tok.ruby.joinToString("") { it.text }
+                }.trim().takeIf(String::isNotEmpty)
+            }.joinToString(" ")
+        }
+
+    internal fun sanitizePronunciation(song: LyricSong): LyricSong {
+        val hasHangul = song.lines.any { line ->
+            hangulRegex.containsMatchIn(voiceSourceText(line.main)) ||
+                hangulRegex.containsMatchIn(voiceSourceText(line.background))
+        }
+        val effectiveLang = song.language.takeUnless { it.equals("ko", ignoreCase = true) && !hasHangul }
+        val pairs = ArrayList<Pair<String, String?>>(song.lines.size * 2)
+        for (line in song.lines) {
+            for (voice in listOf(line.main, line.background)) {
+                val src = voiceSourceText(voice)
+                if (src.isNotBlank()) {
+                    pairs += src to voiceFullPronunciation(voice).takeIf(String::isNotBlank)
+                }
+            }
+        }
+        val scope = com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.classifySong(
+            pairs,
+            rootLanguage = effectiveLang,
+            transliterationLanguage = null,
+        )
+        fun cleanVoice(voice: LyricVoice): LyricVoice {
+            val src = voiceSourceText(voice)
+            val pron = voiceFullPronunciation(voice)
+            if (src.isBlank() || pron.isBlank() || isReversedPrimaryVoice(src, pron)) return voice
+            if (com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.usable(src, pron, scope) != null) {
+                return voice
+            }
+            return voice.copy(
+                pronunciation = "",
+                tokens = voice.tokens.map {
+                    if (it.pronunciation.isEmpty() && it.ruby.isEmpty() && it.kanaRuby.isEmpty()) it
+                    else it.copy(pronunciation = "", ruby = emptyList(), kanaRuby = emptyList())
+                },
+            )
+        }
         return song.copy(lines = song.lines.map { line ->
+            line.copy(main = cleanVoice(line.main), background = cleanVoice(line.background))
+        })
+    }
+
+    fun align(song: LyricSong): LyricSong {
+        val sanitized = sanitizePronunciation(song)
+        val japanese = isJapaneseSong(sanitized)
+        return sanitized.copy(lines = sanitized.lines.map { line ->
             val mainVoice = if (song.timing != "Word") {
                 spatialVoice(line.main, isJapanese = japanese, allowOfflineFallback = true)
             } else {

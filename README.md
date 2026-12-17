@@ -1,17 +1,23 @@
 # Tcrrry 歌词增强
 
-当前正式版 **1.4.8**，适配 AM++ 1.7.4／Apple Music 7.1.0 beta（1631）、AM++ 1.7.2／Apple Music 7.1.0 beta（1629）与 AM++ 1.7.1／Apple Music 7.0.3（1626）。三版均支持 LyricKt 歌词界面。较早宿主继续使用原有歌词路径，部分功能依赖宿主版本。
+当前正式版 **1.4.9**，适配 AM++ 1.7.5／Apple Music 7.1.0（1635）、AM++ 1.7.4／Apple Music 7.1.0 beta（1631）、AM++ 1.7.2／Apple Music 7.1.0 beta（1629）与 AM++ 1.7.1／Apple Music 7.0.3（1626）。四版均支持 LyricKt 歌词界面。较早宿主继续使用原有歌词路径，部分功能依赖宿主版本。
 
-[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.4.8.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.8/Tcrrry-Lyrics-Plugin-1.4.8.zip)
+[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.4.9.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.9/Tcrrry-Lyrics-Plugin-1.4.9.zip)
 [![下载翻译插件 ZIP](docs/images/downloads/translation-zip.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
 
-[1.4.8 发布说明](docs/RELEASE-1.4.8.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
+[1.4.9 发布说明](docs/RELEASE-1.4.9.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
 
 只需要歌词功能，导入歌词 ZIP 即可。需要离线机器翻译，再导入并启用翻译 ZIP；两个文件都在 AM++ 插件管理器导入，**无需安装翻译 APK**。中文模型内置，其他语言按需下载；下载语言包需要开启代理，下载完成后可离线使用。
 
 ## 一起听
 
-在 Apple Music 1626、1629 或 1631 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+在 Apple Music 1626、1629、1631 或 1635 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+
+## 1.4.9 更新
+
+- AM++ SDK v2 与 Apple Music 1635 正式适配：升级至 `apiVersion: 2` / `formatVersion: 2`（`ampp-plugin-api-v2`），新增 Apple Music 7.1.0（1635）完整宿主配置与 LyricKt 映射。
+- 新增内置实时人声分离（Sing）：支持 NPU/GPU/CPU 推理、模型管理与删除、实时缓存监视器；默认双向滑块（中点原曲、下推伴奏、上推纯人声），支持全滑块单击取消、长按触发滑动调节、双击打开双轨混音浮窗及下滑防收起保护；支持智能「保留双声道和声」、杜比全景声非立体声提示、与 AudioEnhancer／自动过渡避让共存，以及“唱歌”与音质徽标即时切换显示。
+- 歌词源与体验修复：恢复 LrcLib 按需兜底歌词源（仅四源均无结果时显示）；修复歌词页上翻后偶发无法下翻与平板字体/定位异常；歌单「更多」菜单新增「插播」与「添加到队尾」并修正定位。
 
 ## 1.4.8 更新
 

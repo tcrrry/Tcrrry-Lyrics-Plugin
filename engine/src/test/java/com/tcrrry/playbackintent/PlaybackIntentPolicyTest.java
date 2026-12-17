@@ -71,6 +71,9 @@ public class PlaybackIntentPolicyTest {
         assertTrue(PlaybackIntentPolicy.supportsHost("com.apple.android.music","7.1.0-beta",1629));
         assertTrue(PlaybackIntentPolicy.supportsHost("com.apple.android.music","7.1.0-beta",1631));
         assertTrue(PlaybackIntentPolicy.supportsHost("com.tcrrry.ampplyrics.coexist","7.1.0-beta",1631));
+        assertTrue(PlaybackIntentPolicy.supportsHost("com.apple.android.music","7.1.0",1635));
+        assertTrue(PlaybackIntentPolicy.supportsHost("com.tcrrry.ampplyrics.coexist","7.1.0",1635));
+        assertFalse(PlaybackIntentPolicy.supportsHost("com.apple.android.music","7.1.0-beta",1635));
         assertFalse(PlaybackIntentPolicy.supportsHost("com.apple.android.music","7.1.0-beta",1632));
     }
     @Test public void conflictResolutionFollowsLatestModeIntent() {

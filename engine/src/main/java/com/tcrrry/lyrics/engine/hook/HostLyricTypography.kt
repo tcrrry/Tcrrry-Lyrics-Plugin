@@ -2,6 +2,7 @@ package com.tcrrry.lyrics.engine.hook
 
 import android.content.Context
 import android.graphics.Typeface
+import android.os.Build
 import com.tcrrry.lyrics.lyrickt.DefaultLyricInkTheme
 import com.tcrrry.lyrics.lyrickt.LyricInkTheme
 import com.tcrrry.lyrics.lyrickt.LyricTypography
@@ -108,9 +109,26 @@ internal class HostLyricTypefaceTheme : LyricInkTheme by DefaultLyricInkTheme {
         }
 
     override fun typeface(context: Context, sizeSp: Float, weight: Int, exactWeight: Boolean): Typeface? {
-        val font = base ?: return DefaultLyricInkTheme.typeface(context, sizeSp, weight, exactWeight)
+        val font = base
+        if (font == null) {
+            if (!exactWeight && weight >= 700) {
+                return if (Build.VERSION.SDK_INT >= 28) {
+                    runCatching { Typeface.create(Typeface.DEFAULT_BOLD, weight.coerceIn(700, 1000), false) }
+                        .getOrDefault(Typeface.DEFAULT_BOLD)
+                } else {
+                    Typeface.DEFAULT_BOLD
+                }
+            }
+            return DefaultLyricInkTheme.typeface(context, sizeSp, weight, exactWeight)
+        }
         return variants.getOrPut(weight) {
-            runCatching { Typeface.create(font, weight.coerceIn(1, 1000), false) }.getOrDefault(font)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    Typeface.create(font, weight.coerceIn(1, 1000), false)
+                } else {
+                    Typeface.create(font, if (weight >= 700) Typeface.BOLD else Typeface.NORMAL)
+                }
+            }.getOrDefault(font)
         }
     }
 }

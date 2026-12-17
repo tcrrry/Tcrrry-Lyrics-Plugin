@@ -10,7 +10,8 @@ final class PlaybackIntentPolicy {
                 || code == 1614L && "7.0.0".equals(version)
                 || code == 1622L && "7.0.1".equals(version)
                 || code == 1626L && "7.0.3".equals(version)
-                || (code == 1629L || code == 1631L) && "7.1.0-beta".equals(version))
+                || (code == 1629L || code == 1631L) && "7.1.0-beta".equals(version)
+                || code == 1635L && "7.1.0".equals(version))
                 && ("com.apple.android.music".equals(pkg) || "com.tcrrry.ampplyrics.coexist".equals(pkg));
     }
 

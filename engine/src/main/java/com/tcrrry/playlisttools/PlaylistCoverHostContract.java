@@ -64,7 +64,9 @@ public final class PlaylistCoverHostContract {
     final Method imageCacheClearPid2Method;
 
     public PlaylistCoverHostContract(ClassLoader loader, boolean host1629) throws Exception {
-        boolean host1631 = host1629 && com.tcrrry.lyrics.plugin.PluginLifetime.INSTANCE.getContext().getHostVersionCode() == 1631L;
+        long hostCode = com.tcrrry.lyrics.plugin.PluginLifetime.INSTANCE.getContext().getHostVersionCode();
+        boolean host1635 = host1629 && hostCode == 1635L;
+        boolean host1631 = host1629 && hostCode == 1631L;
         Class<?> collectionItemViewClass = loader.loadClass("com.apple.android.music.model.CollectionItemView");
         Class<?> baseContentItemClass = loader.loadClass("com.apple.android.music.model.BaseContentItem");
         playlistCollectionItemClass = loader.loadClass("com.apple.android.music.model.PlaylistCollectionItem");
@@ -76,8 +78,8 @@ public final class PlaylistCoverHostContract {
         populateCoversDataMethod = method(editViewModelClass, "populateCoversData", void.class, false, boolean.class);
         setCoverSelectedMethod = method(editViewModelClass, "setCoverSelected", void.class, false, int.class);
 
-        Class<?> coverInitStateClass = loader.loadClass(host1631 ? "e35$d" : host1629 ? "i25$d" : "n7.a$d");
-        Class<?> editSessionInterface = loader.loadClass(host1631 ? "gvc" : host1629 ? "xtc" : "J9.a");
+        Class<?> coverInitStateClass = loader.loadClass(host1635 ? "c35$d" : host1631 ? "e35$d" : host1629 ? "i25$d" : "n7.a$d");
+        Class<?> editSessionInterface = loader.loadClass(host1635 ? "suc" : host1631 ? "gvc" : host1629 ? "xtc" : "J9.a");
         playlistImageUrlField = field(editViewModelClass, "playlistImageUrl", String.class, false);
         initStateField = field(editViewModelClass, "initState", coverInitStateClass, false);
         pidField = field(editViewModelClass, "pid", long.class, false);
@@ -89,7 +91,7 @@ public final class PlaylistCoverHostContract {
         newPidField = field(newPlaylistViewModelClass, "persistentId", long.class, false);
         newPlaylistImageUrlField = field(newPlaylistViewModelClass, "playlistImageUrl", String.class, false);
 
-        Class<?> propertyEnumClass = loader.loadClass(host1631 ? "ebi$a" : host1629 ? "r8i$a" : "J6.f$a");
+        Class<?> propertyEnumClass = loader.loadClass(host1635 ? "mai$a" : host1631 ? "ebi$a" : host1629 ? "r8i$a" : "J6.f$a");
         propArtworkUrl = field(propertyEnumClass, "PLAYLIST_ARTWORK_URL", propertyEnumClass, true).get(null);
         propCoverRecipe = field(propertyEnumClass, "PLAYLIST_COVER_ARTWORK_RECIPE", propertyEnumClass, true).get(null);
 
@@ -97,9 +99,9 @@ public final class PlaylistCoverHostContract {
         Class<?> errorCodeClass = loader.loadClass("com.apple.android.medialibrary.results.SVMediaError$a");
         svMediaErrorCodeMethod = method(svMediaErrorClass, "code", errorCodeClass, false);
 
-        Class<?> sessionImplA = loader.loadClass(host1631 ? "kvc" : host1629 ? "auc" : "I9.d");
-        Class<?> sessionImplQ = loader.loadClass(host1631 ? "sbi" : host1629 ? "e9i" : "J6.q");
-        Class<?> j6Interface = loader.loadClass(host1631 ? "ebi" : host1629 ? "r8i" : "J6.f");
+        Class<?> sessionImplA = loader.loadClass(host1635 ? "wuc" : host1631 ? "kvc" : host1629 ? "auc" : "I9.d");
+        Class<?> sessionImplQ = loader.loadClass(host1635 ? "abi" : host1631 ? "sbi" : host1629 ? "e9i" : "J6.q");
+        Class<?> j6Interface = loader.loadClass(host1635 ? "mai" : host1631 ? "ebi" : host1629 ? "r8i" : "J6.f");
         sessionGetPropertyMethod = method(editSessionInterface, "getPlaylistProperty", String.class, false, propertyEnumClass);
         sessionJ9PidMethod = method(editSessionInterface, "playlistPersistentID", long.class, false);
         sessionJ6PidMethod = method(j6Interface, "playlistPersistentID", long.class, false);
@@ -120,7 +122,7 @@ public final class PlaylistCoverHostContract {
         mlArtworkObserverOnChangedMethod = method(mlArtworkObserverClass, "onChanged", void.class, false, String[].class);
         mlArtworkObserverItemField = field(mlArtworkObserverClass, "item", collectionItemViewClass, false);
 
-        Class<?> commonNClass = loader.loadClass(host1631 ? "gac" : host1629 ? "f9c" : "com.apple.android.music.common.N");
+        Class<?> commonNClass = loader.loadClass(host1635 ? "o9c" : host1631 ? "gac" : host1629 ? "f9c" : "com.apple.android.music.common.N");
         commonNResolveEntityKeyMethod = method(commonNClass, host1629 ? "h" : "s", String.class, true, mediaEntityClass);
 
         delegatingCollectionItemClass = loader.loadClass("com.apple.android.music.model.extensions.DelegatingCollectionItemView");
@@ -133,13 +135,13 @@ public final class PlaylistCoverHostContract {
 
         Class<?> pageControllerClass = loader.loadClass("com.apple.android.music.collection.mediaapi.controller.PlaylistPageController");
         Class<?> mutableLiveDataClass = loader.loadClass("androidx.lifecycle.MutableLiveData");
-        Class<?> epoxyHeaderModelClass = loader.loadClass(host1631 ? "kd5" : host1629 ? "lc5" : "com.airbnb.epoxy.l");
+        Class<?> epoxyHeaderModelClass = loader.loadClass(host1635 ? "hd5" : host1631 ? "kd5" : host1629 ? "lc5" : "com.airbnb.epoxy.l");
         playlistHeaderLiveImageUrlsField = field(pageControllerClass, "headerLiveImageUrls", mutableLiveDataClass, false);
         playlistAddHeaderModelMethod = method(pageControllerClass, "addHeaderModel", epoxyHeaderModelClass, false, mediaApiPlaylistClass);
         playlistCreateArtworkRecipeCoverMethod = method(pageControllerClass, "createArtworkRecipeCover", void.class, false, mediaApiPlaylistClass, recipeClass);
         liveDataPostValueMethod = method(mutableLiveDataClass, "postValue", void.class, false, Object.class);
 
-        Class<?> imageCacheClass = loader.loadClass(host1631 ? "ml9" : host1629 ? "yj9" : "i7.j");
+        Class<?> imageCacheClass = loader.loadClass((host1635 || host1631) ? "ml9" : host1629 ? "yj9" : "i7.j");
         imageCacheInstance = field(imageCacheClass, "INSTANCE", imageCacheClass, true).get(null);
         imageCacheClearPid1Method = method(imageCacheClass, host1629 ? "r" : "s", void.class, false, long.class);
         imageCacheClearPid2Method = method(imageCacheClass, host1629 ? "t" : "u", void.class, false, long.class);

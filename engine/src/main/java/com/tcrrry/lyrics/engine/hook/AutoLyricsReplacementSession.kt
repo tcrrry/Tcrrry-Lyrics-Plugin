@@ -78,7 +78,7 @@ internal fun createAutoLyricsRuntime(
         val selected = CurrentLyricsSourceStatus.selectedSource(application, id)
         val sourcePrefs = application.pluginPreferences("ampp-current-lyrics-source", Context.MODE_PRIVATE)
         val options = org.json.JSONArray().put(selected)
-        for (source in LyricsSourceMenuPolicy.sources) {
+        for (source in LyricsSourceMenuPolicy.selectableSources) {
             options.put(sourcePrefs.getString("version_${id}_$source", null))
                 .put(CurrentLyricsSourceStatus.excludedRecords(application, id, source).sorted().toString())
                 .put(CurrentLyricsSourceStatus.offsetMs(application, id, source))
@@ -100,6 +100,7 @@ internal fun createAutoLyricsRuntime(
         })
         options.put(com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty().joinToString(">"))
         options.put(com.tcrrry.lyrics.engine.lyrics.LyricsPreference.hideOpeningCredits(application))
+        options.put(com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lrclibFallbackEnabled(application))
         options.put(AuxiliarySourcePreference.translationSource(application, id).orEmpty())
         options.put(AuxiliarySourcePreference.pronunciationSource(application, id).orEmpty())
         options.put(AuxiliarySourcePreference.autoCrossSourceSupplement(application))
@@ -174,7 +175,7 @@ internal fun createAutoLyricsRuntime(
                 // two dictionary markers. The full cache policy still checks both.
                 val desktop = source?.startsWith("${CustomLyricsSources.DESKTOP_LYRICS}:") == true ||
                     (source == null && com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation.fromTtml(cached)
-                        ?.source in LyricsSourceMenuPolicy.thirdPartySources)
+                        ?.source in LyricsSourceMenuPolicy.allThirdPartySources)
                 if (desktop) {
                     val prefs = application.pluginPreferences("japanese_pronunciation", Context.MODE_PRIVATE)
                     if (!com.tcrrry.lyrics.engine.lyrics.JapanesePronunciationSupplement.cacheMatches(

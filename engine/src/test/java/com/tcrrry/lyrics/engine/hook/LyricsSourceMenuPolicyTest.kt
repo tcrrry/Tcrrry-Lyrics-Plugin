@@ -98,4 +98,18 @@ class LyricsSourceMenuPolicyTest {
         assertEquals("AM++ · AM-Lyrics", TtmlAuxiliaryOrigins.amppOriginCaption("author"))
         assertEquals("AM++ · 原生", TtmlAuxiliaryOrigins.amppOriginCaption("native"))
     }
+
+    @Test fun lrclibIsSelectableAndFallbackWithoutJoiningPrimaryFourTabs() {
+        assertFalse(LyricsSourceMenuPolicy.sources.contains(LyricsSourceMenuPolicy.LRCLIB))
+        assertTrue(LyricsSourceMenuPolicy.selectableSources.contains(LyricsSourceMenuPolicy.LRCLIB))
+        assertTrue(LyricsSourceMenuPolicy.allThirdPartySources.contains(LyricsSourceMenuPolicy.LRCLIB))
+        assertEquals(LyricsSourceMenuPolicy.LRCLIB, LyricsSourceMenuPolicy.provider("desktop-lyrics:LRCLIB"))
+        assertEquals(LyricsSourceMenuPolicy.LRCLIB, LyricsSourceMenuPolicy.caption("desktop-lyrics:LRCLIB"))
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        CurrentLyricsSourceStatus.selectSource(context, 99L, LyricsSourceMenuPolicy.LRCLIB)
+        assertEquals(LyricsSourceMenuPolicy.LRCLIB, CurrentLyricsSourceStatus.selectedSource(context, 99L))
+        val order = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.normalizeSourceOrder(listOf("QQ音乐", "LRCLIB", "网易云音乐"))
+        assertEquals(4, order.size)
+        assertFalse(order.contains(LyricsSourceMenuPolicy.LRCLIB))
+    }
 }

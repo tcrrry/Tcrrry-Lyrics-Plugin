@@ -98,6 +98,11 @@ internal object LyricsPreference {
         return AutoCloseable { values.unregisterOnSharedPreferenceChangeListener(listener) }
     }
     fun hideOpeningCredits(context: Context) = prefs(context).getBoolean("hide_opening_credits", false)
+    fun lrclibFallbackEnabled(context: Context) = prefs(context).getBoolean("lrclib_fallback_enabled", true)
+    fun updateLrclibFallbackEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("lrclib_fallback_enabled", enabled)
+            .putInt("revision", revision(context) + 1).apply()
+    }
     fun simplifiedChinese(context: Context) = prefs(context).getBoolean("simplified_chinese", false)
     fun normalizeSourceOrder(raw: List<String>): List<String> {
         val valid = LyricsSourceMenuPolicy.sources.toSet()

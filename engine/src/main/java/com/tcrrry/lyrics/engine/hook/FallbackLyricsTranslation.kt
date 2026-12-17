@@ -619,6 +619,26 @@ internal object TtmlSubtitleTrack {
             id to rows.getOrElse(index) { "" }
         }.toMap()
         val entries = auxiliaryEntries.findAll(track.value).toList()
+        val langAttrRegex = Regex("""\bxml:lang\s*=\s*(["'])(.*?)\1""", RegexOption.IGNORE_CASE)
+        val rootLang = TtmlOriginalLanguage.read(ttml) ?: root.find(ttml)?.value?.let { tag ->
+            langAttrRegex.find(tag)?.groupValues?.get(2)
+        }
+        val trackLang = Regex("""<transliteration\b([^>]*)>""", RegexOption.IGNORE_CASE).find(track.value)?.groupValues?.get(1)?.let { attrs ->
+            langAttrRegex.find(attrs)?.groupValues?.get(2)
+        }
+        val hasHangul = rows.any { Regex("[가-힣]").containsMatchIn(it) }
+        val effectiveRootLang = rootLang?.takeUnless { it.equals("ko", ignoreCase = true) && !hasHangul }
+        val effectiveTrackLang = trackLang?.takeUnless { it.equals("ko-Latn", ignoreCase = true) && !hasHangul }
+        val pronByKey = entries.mapNotNull { entry ->
+            val id = auxiliaryFor.find(entry.groupValues[1])?.groupValues?.get(2) ?: return@mapNotNull null
+            val plain = LyricsAuxiliaryText.plain(entry.groupValues[2]).takeIf(String::isNotBlank) ?: return@mapNotNull null
+            id to plain
+        }.toMap()
+        val scopePairs = paragraphs.mapIndexed { index, match ->
+            val id = key.find(match.groupValues[1])?.groupValues?.get(2) ?: "TcrrryL${index + 1}"
+            rows.getOrElse(index) { "" } to pronByKey[id]
+        }
+        val songScope = PronunciationSubtitlePolicy.classifySong(scopePairs, effectiveRootLang, effectiveTrackLang)
         var block = track.value
         var changed = false
         var usefulCount = 0
@@ -627,7 +647,7 @@ internal object TtmlSubtitleTrack {
             val plain = LyricsAuxiliaryText.plain(entry.groupValues[2])
             if (plain.isBlank()) return@forEach
             val orig = id?.let(originalByKey::get)
-            if (orig != null && PronunciationSubtitlePolicy.usable(orig, plain) == null) {
+            if (orig != null && PronunciationSubtitlePolicy.usable(orig, plain, songScope) == null) {
                 val start = entry.range.first + entry.value.indexOf('>') + 1
                 val end = entry.range.first + entry.value.lastIndexOf('<')
                 if (start in 0..end && end <= block.length) {
@@ -654,11 +674,14 @@ internal object TtmlSubtitleTrack {
             ).marker()
             result = result.replace(Regex("<!--tcrrry-lyrics-v1 .*?-->"), updated)
         }
+        TtmlAuxiliaryOrigins.read(result)?.takeIf { it.pronunciation.isNotEmpty() }?.let { origins ->
+            result = origins.copy(pronunciation = emptySet()).attach(result)
+        }
         if (auxiliaryBlock(result, pronunciation = false) == null) {
             val tag = root.find(result)
             if (tag != null &&
                 Regex("""\bxml:lang\s*=\s*["']ko["']""", RegexOption.IGNORE_CASE).containsMatchIn(tag.value) &&
-                rows.none { Regex("[가-힣]").containsMatchIn(it) }) {
+                !hasHangul) {
                 val origLang = TtmlOriginalLanguage.read(ttml)?.takeUnless { it.equals("ko", ignoreCase = true) }
                 val updatedTag = if (origLang != null) {
                     tag.value.replace(Regex("""\bxml:lang\s*=\s*["']ko["']""", RegexOption.IGNORE_CASE), "xml:lang=\"${escape(origLang)}\"")
@@ -722,9 +745,22 @@ internal object TtmlSubtitleTrack {
     ): String? {
         val original = lines(ttml)
         if (!pronunciation && ChineseSubtitlePolicy.isChineseSong(original)) return null
+        val pronScope = if (pronunciation) {
+            val langAttrRegex = Regex("""\bxml:lang\s*=\s*(["'])(.*?)\1""", RegexOption.IGNORE_CASE)
+            val rootLang = TtmlOriginalLanguage.read(ttml) ?: root.find(ttml)?.value?.let { tag ->
+                langAttrRegex.find(tag)?.groupValues?.get(2)
+            }
+            val hasHangul = original.any { Regex("[가-힣]").containsMatchIn(it) }
+            val effectiveRootLang = rootLang?.takeUnless { it.equals("ko", ignoreCase = true) && !hasHangul }
+            PronunciationSubtitlePolicy.classifySong(
+                original.mapIndexed { index, line -> line to translated[index] },
+                effectiveRootLang,
+                transliterationLanguage = null,
+            )
+        } else PronunciationSubtitlePolicy.SongPronunciationScope.OTHER
         val useful = translated.mapNotNull { (index, value) ->
             original.getOrNull(index)?.let {
-                if (pronunciation) PronunciationSubtitlePolicy.usable(it, value) else ChineseSubtitlePolicy.usable(it, value)
+                if (pronunciation) PronunciationSubtitlePolicy.usable(it, value, pronScope) else ChineseSubtitlePolicy.usable(it, value)
             }?.let { index to it }
         }.toMap()
         if (useful.isEmpty()) return null

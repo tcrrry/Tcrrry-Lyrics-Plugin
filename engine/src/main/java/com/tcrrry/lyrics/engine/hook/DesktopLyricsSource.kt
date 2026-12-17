@@ -30,8 +30,11 @@ internal class DesktopLyricsSource(
     private val orderProvider: () -> List<String> = {
         com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(context) ?: emptyList()
     }
-    private val repository by lazy { customRepository ?: DirectLyricsRepository(false, orderProvider) }
-    private val wordRepository by lazy { customRepository ?: DirectLyricsRepository(true, orderProvider) }
+    private val lrclibProvider: () -> Boolean = {
+        com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lrclibFallbackEnabled(context)
+    }
+    private val repository by lazy { customRepository ?: DirectLyricsRepository(false, orderProvider, lrclibProvider) }
+    private val wordRepository by lazy { customRepository ?: DirectLyricsRepository(true, orderProvider, lrclibProvider) }
     private val supplement = DesktopLyricsSupplement(context)
     private val completedTranslations = TranslationOutcomeCache()
     private val translationRevisions = ConcurrentHashMap<Long, Int>()
@@ -103,7 +106,8 @@ internal class DesktopLyricsSource(
         val selected = CurrentLyricsSourceStatus.selectedSource(context, track.appleMusicId)
         val excluded = selected?.let { CurrentLyricsSourceStatus.excludedRecords(context, track.appleMusicId, it) }.orEmpty()
         val customOrder = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(context).orEmpty()
-        val key = listOf(track.appleMusicId, track.title, track.artist, track.album, track.durationMs, selected, excluded.sorted(), com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(context), customOrder).joinToString("|")
+        val lrclibOn = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lrclibFallbackEnabled(context)
+        val key = listOf(track.appleMusicId, track.title, track.artist, track.album, track.durationMs, selected, excluded.sorted(), com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(context), customOrder, lrclibOn).joinToString("|")
         val result = if (selected == null) findAuto(track, key) else {
             val saved = TcrrryLyricsHistory.selected(context, track.appleMusicId, selected)
                 ?: TcrrryLyricsHistory.best(context, track.appleMusicId, selected, excluded,

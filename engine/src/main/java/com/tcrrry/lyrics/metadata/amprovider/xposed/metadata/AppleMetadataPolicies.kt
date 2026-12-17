@@ -640,7 +640,7 @@ internal fun expandAppleLyricsPronunciationLanguages(original: List<String>): Li
         original + listOf(
             "ja-Latn",
             "ko-Latn",
-            "zh-Latn",
+            "yue-Latn",
         )
     )
         .map(String::trim)

@@ -11,7 +11,7 @@
     "assets/host-profiles/7.0.0-beta-1606.json": "54f0450b098e95f637035fd35b4f3993e2ef4620357c5879cee4fbca913bc78e",
     "assets/host-profiles/7.0.3-1626.json": "a5cf9117940f44d6f566b7494dc4d82b5ea2fb89307f1f87370acec52c36e70d",
     "assets/host-profiles/7.0.1-1622.json": "75f39303d06e4d650de3a171420e98c788302a3af0a33c7ef476f1362abef350",
-    "assets/host-profiles/index.json": "84bc4fec2c97a37402dde6e1e4dd1bdf06aa69496d59f52abf01e9370698c426",
+    "assets/host-profiles/index.json": "38c07e9e089efd94d987aa33bc836f2d7a58d55eb6a497742aef0cdeec52454d",
     "assets/kuromoji/characterDefinitions.bin": "01c110da81135a32205da569b0378cab327b804c82341651bc55bd54b9d13370",
     "assets/kuromoji/connectionCosts.bin": "e5901a20a644adb0b1cc6b19029af47492aa51e8221547dbf3b500ce86206929",
     "assets/kuromoji/doubleArrayTrie.bin": "80d1c8ce6000d261351f4798e9bd38bc207b3c3c2a59b6caee63b42629dcb26c",
@@ -36,10 +36,14 @@
     "assets/host-profiles/7.1.0-beta-1629.json": "a37286431535086ececceb65968e947a162588489d4fdaf2d4d8dcca84df1f34",
     "assets/lyrickt/7.1.0-beta-1629.json": "d1a4d90ac98d9582f9ed3cf70f8f885f1291365701edd3d23f5aad53ceaec0db",
     "assets/applemusic-1629.json": "92f5c5f8f329dad2b7b2f9eb324f1d160e778642b64d6b66160e34b9c4a9ef10",
-    "assets/profiles.json": "44f3224e7a02e16701ce0aa63e53e40c9fc307f3a66f67cceeec5a6432697bd2",
+    "assets/profiles.json": "f1ea1575f2da062798787b075a95e0f37910bf514f5bc1d6e75c622b3d06df6a",
     "assets/host-profiles/7.1.0-beta-1631.json": "1e5557ebf1431d990009f078d0aa0ff82273265f9f74ae365f37e072fbe515fb",
-    "assets/lyrickt/7.1.0-beta-1631.json": "22be7d10909d8f6c95800088d4bcb4984da1bc615e2d6c48f4187c5d66382ae4",
-    "assets/applemusic-1631.json": "b3103e8dc023960ed6d8ab2758b53e9c57ce2dddb51fc45cf6c30e8d28c41991"
+    "assets/lyrickt/7.1.0-beta-1631.json": "06a42601143d29d0e3f714f1c01df2b133727999192adf0309e33bcccb77e716",
+    "assets/applemusic-1631.json": "b3103e8dc023960ed6d8ab2758b53e9c57ce2dddb51fc45cf6c30e8d28c41991",
+    "assets/host-profiles/7.1.0-1635.json": "87c741cf911b560990f8324adc8277ee91a3742cf7922fa0b00d6a5603189955",
+    "assets/lyrickt/7.1.0-1635.json": "cace7f607de7986b299915c90baa755f8a0b409fb6821e9807aff4484d98a4b2",
+    "assets/applemusic-1635.json": "8c8cf4a6c6272264e6a30209dd7861eb2974d01d2911c5a6d119b5a7d26541f9",
+    "lib/ampp-plugin-api-v2.jar": "8978a579467c1597b7c85ded33ea00f04745c9655bd87c76b0cfbc89c18874ae"
   },
   "authorAcceptanceSource": {
     "PluginPackages.kt": "17c15ba029df85d3d041259a02b7b02e10a913911c1a80f053016e8f7d138a6f",

@@ -1,6 +1,7 @@
 package com.tcrrry.lyrics.engine.hook
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -101,5 +102,32 @@ class TtmlSubtitleTrackTest {
         assertTrue(NativeLyricsPronunciationSubtitle.hasManagedPronunciation(mixedPointer))
         assertEquals("gaa soeng bat sei dik", NativeLyricsPronunciationSubtitle.lineSubtitles(mixedPointer, "加上不死的")?.pronunciation)
         assertEquals(null, NativeLyricsPronunciationSubtitle.lineSubtitles(mixedPointer, "Still remember")?.pronunciation)
+    }
+    @Test fun `cleanRedundantPronunciation strips native zh-Latn and Mandarin transliterations`() {
+        val marker = com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation("QQ音乐", true, false, false, false, true).marker()
+        val nativeZhLatn = "<?xml version=\"1.0\" encoding=\"utf-8\"?>$marker<!--tcrrry-aux-v1 translation= pronunciation=native-->" +
+            "<tt xml:lang=\"zh-Hans\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\"><head><metadata><iTunesMetadata>" +
+            "<transliterations><transliteration xml:lang=\"zh-Latn\"><text for=\"L1\">wǒ ài nǐ</text><text for=\"L2\">la</text></transliteration></transliterations>" +
+            "</iTunesMetadata></metadata></head>" +
+            "<body><div><p itunes:key=\"L1\">我爱你</p><p itunes:key=\"L2\">啦</p></div></body></tt>"
+        val cleaned = TtmlSubtitleTrack.cleanRedundantPronunciation(nativeZhLatn)
+        assertFalse(cleaned.contains("<transliterations>"))
+        assertFalse(cleaned.contains("wǒ ài nǐ"))
+        assertFalse(cleaned.contains(">la<"))
+        assertEquals(false, com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation.fromTtml(cleaned)?.pronunciation)
+        assertTrue(TtmlAuxiliaryOrigins.read(cleaned)?.pronunciation?.isEmpty() == true)
+
+        val mandarinPointer = Any()
+        NativeLyricsPronunciationSubtitle.remember(mandarinPointer, nativeZhLatn)
+        assertFalse(NativeLyricsPronunciationSubtitle.hasManagedPronunciation(mandarinPointer))
+    }
+    @Test fun `cleanRedundantPronunciation preserves yue-Latn and Cantonese readings`() {
+        val yueTtml = "<tt xml:lang=\"zh-Hant\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\"><head><metadata><iTunesMetadata>" +
+            "<transliterations><transliteration xml:lang=\"yue-Latn\"><text for=\"L1\">gaa1 soeng2 bat1 sei2 dik1</text><text for=\"L2\">maa1 maa1</text></transliteration></transliterations>" +
+            "</iTunesMetadata></metadata></head>" +
+            "<body><div><p itunes:key=\"L1\">加上不死的</p><p itunes:key=\"L2\">媽媽</p></div></body></tt>"
+        val cleaned = TtmlSubtitleTrack.cleanRedundantPronunciation(yueTtml)
+        assertTrue(cleaned.contains("<transliterations>"))
+        assertEquals(mapOf(0 to "gaa1 soeng2 bat1 sei2 dik1", 1 to "maa1 maa1"), TtmlSubtitleTrack.subtitleValues(cleaned, true))
     }
 }

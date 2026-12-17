@@ -40,11 +40,11 @@ internal object TcrrryLyricsSettingsUi {
     private var activeGuide: android.app.AlertDialog? = null
 
     private fun supportsLyricKtControls(): Boolean =
-        com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1626L, 1629L, 1631L)
+        com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1626L, 1629L, 1631L, 1635L)
 
     private fun supportsSettingsGlass(): Boolean =
         Build.VERSION.SDK_INT >= 33 &&
-            com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1609L, 1613L, 1614L, 1622L, 1626L, 1629L, 1631L)
+            com.tcrrry.lyrics.plugin.PluginLifetime.context.hostVersionCode in setOf(1609L, 1613L, 1614L, 1622L, 1626L, 1629L, 1631L, 1635L)
 
     fun render(activity: Activity, parent: LinearLayout, song: CurrentSongDetails?, refreshPage: () -> Unit,
         settings: ModuleSettings, onSettingsChanged: (ModuleSettings) -> Unit,
@@ -93,6 +93,9 @@ internal object TcrrryLyricsSettingsUi {
         var currentId = id
         var currentSong = song
         var discoveredBySource = emptyMap<String, List<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>>()
+        var lrclibItems = emptyList<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>()
+        var loadingLrclib = false
+        var lrclibBrowseError: String? = null
         var loadingSources = false
         var browseTriggered = false
         var browseError: String? = null
@@ -108,10 +111,15 @@ internal object TcrrryLyricsSettingsUi {
         val topBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val tabSlot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val sourcesContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val lrcLibSlot = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
         val bottomBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         body.addView(topBox)
         body.addView(tabSlot, fullMargin(activity, 10))
         body.addView(sourcesContainer, fullMargin(activity, 8))
+        body.addView(lrcLibSlot)
         body.addView(bottomBox)
 
         var renderedTabOrder: List<String>? = null
@@ -262,7 +270,7 @@ internal object TcrrryLyricsSettingsUi {
                     result.album.takeIf(String::isNotBlank),
                     formatDuration(result.durationMs).takeIf(String::isNotBlank),
                     if (com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.hasWordTiming(result)) "逐字" else "逐行",
-                    if (result.romanizedLyrics.isNotBlank() || result.romanizedWordLyrics.isNotBlank()) "自带发音" else "无发音",
+                    if (com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.hasUsablePronunciation(result.lyrics, result.romanizedLyrics, result.romanizedWordLyrics, result.wordLyrics)) "自带发音" else "无发音",
                     if (result.translatedLyrics.isNotBlank()) "自带译文" else "无译文",
                 ).joinToString(" · ")
                 addView(label(activity, meta, 12f, colors.secondary), fullMargin(activity, 4))
@@ -484,7 +492,7 @@ internal object TcrrryLyricsSettingsUi {
                     }
                     val stroke = if (highlighted) colors.primary else colors.outline
                     val hasWord = com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.hasWordTiming(result)
-                    val hasPron = result.romanizedLyrics.isNotBlank() || result.romanizedWordLyrics.isNotBlank()
+                    val hasPron = com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.hasUsablePronunciation(result.lyrics, result.romanizedLyrics, result.romanizedWordLyrics, result.wordLyrics)
                     val hasTrans = result.translatedLyrics.isNotBlank()
                     val snippet = com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.preview(result, hideCredits)
                         .lineSequence().map(String::trim).firstOrNull { it.isNotBlank() }.orEmpty()
@@ -581,6 +589,8 @@ internal object TcrrryLyricsSettingsUi {
             }
         }
 
+        var renderLrcLibSection: ((Boolean) -> Unit)? = null
+
         fun loadCandidates(forceRefresh: Boolean) {
             val reqId = currentId
             if (reqId <= 0L) return
@@ -596,7 +606,9 @@ internal object TcrrryLyricsSettingsUi {
                 btn.isEnabled = false
                 btn.alpha = .45f
             }
-            renderSourcesContainer(controlsActive, CurrentLyricsSourceStatus.selectedSource(activity, reqId))
+            val curSel = CurrentLyricsSourceStatus.selectedSource(activity, reqId)
+            renderSourcesContainer(controlsActive, curSel)
+            renderLrcLibSection?.invoke(controlsActive)
             browseWorker.execute {
                 val repo = com.tcrrry.lyrics.sources.DirectLyricsRepository()
                 val outcome = runCatching {
@@ -611,12 +623,14 @@ internal object TcrrryLyricsSettingsUi {
                             uiHandler.post {
                                 if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed || currentId != reqId) return@post
                                 discoveredBySource = discoveredBySource + (source to list)
+                                val activeNow = policy.lyricsReplacementEnabled(activity) && currentId > 0L
                                 if (source == activeTabSource) {
                                     renderSourcesContainer(
-                                        policy.lyricsReplacementEnabled(activity) && currentId > 0L,
+                                        activeNow,
                                         CurrentLyricsSourceStatus.selectedSource(activity, currentId),
                                     )
                                 }
+                                renderLrcLibSection?.invoke(activeNow)
                             }
                         },
                     )
@@ -636,6 +650,7 @@ internal object TcrrryLyricsSettingsUi {
                         btn.alpha = if (nowActive) 1f else .45f
                     }
                     renderSourcesContainer(nowActive, CurrentLyricsSourceStatus.selectedSource(activity, currentId))
+                    renderLrcLibSection?.invoke(nowActive)
                 }
             }
         }
@@ -776,6 +791,194 @@ internal object TcrrryLyricsSettingsUi {
             ensureTabBar(order)
             renderSourcesContainer(controlsActive, selected)
 
+            renderLrcLibSection = { ctrlActive ->
+                lrcLibSlot.removeAllViews()
+                if (currentId <= 0L) {
+                    lrcLibSlot.visibility = View.GONE
+                } else {
+                    val curSelected = CurrentLyricsSourceStatus.selectedSource(activity, currentId)
+                    val curApplied = CurrentLyricsSourceStatus.appliedSource(activity, currentId)
+                    val curAppliedProvider = LyricsSourceMenuPolicy.provider(curApplied)
+                    val curAppliedRec = CurrentLyricsSourceStatus.appliedRecordId(activity, currentId)
+                    val curSourcePrefs = activity.pluginPreferences("ampp-current-lyrics-source", Context.MODE_PRIVATE)
+                    val usingLrcLib = curAppliedProvider == LyricsSourceMenuPolicy.LRCLIB || curSelected == LyricsSourceMenuPolicy.LRCLIB
+                    val hostSnapshots = CurrentLyricsSourceStatus.availableHostSourcesProvider?.invoke(currentId).orEmpty()
+                    val amHasTimed = hostSnapshots.any { !it.isUntimed }
+                    val historyEntries = TcrrryLyricsHistory.entries(activity, currentId)
+                    val thirdPartyHasAny = LyricsSourceMenuPolicy.thirdPartySources.any { src ->
+                        mergeCandidates(src, historyEntries, discoveredBySource[src].orEmpty()).isNotEmpty()
+                    }
+                    val allFourMissing = !loadingSources && !amHasTimed && !thirdPartyHasAny
+
+                    if (!usingLrcLib && !allFourMissing) {
+                        lrcLibSlot.visibility = View.GONE
+                    } else {
+                        lrcLibSlot.visibility = View.VISIBLE
+                        val lrclibHistory = historyEntries.filter { it.source == LyricsSourceMenuPolicy.LRCLIB }
+                        val mergedLrcLib = mergeCandidates(LyricsSourceMenuPolicy.LRCLIB, lrclibHistory, lrclibItems)
+                        val lrcCard = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
+                            val fill = when {
+                                usingLrcLib && colors.dark -> 0x2AE8345C
+                                usingLrcLib -> colors.selected
+                                colors.dark -> 0x16FFFFFF
+                                else -> colors.raised
+                            }
+                            background = shape(activity, fill, 14, if (usingLrcLib) colors.primary else colors.outline)
+                            SettingsGlassMaterial.mark(this, SettingsGlassKind.Card, accent = usingLrcLib)
+                            val head = LinearLayout(activity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                val infoCol = LinearLayout(activity).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    addView(LinearLayout(activity).apply {
+                                        orientation = LinearLayout.HORIZONTAL
+                                        gravity = Gravity.CENTER_VERTICAL
+                                        addView(title(activity, "LRCLIB", 13.5f).apply {
+                                            setTextColor(if (usingLrcLib) colors.primary else colors.text)
+                                        })
+                                        if (usingLrcLib) {
+                                            addView(badgePill("当前使用", accent = true), LinearLayout.LayoutParams(-2, -2).apply {
+                                                marginStart = dp(activity, 6)
+                                            })
+                                        }
+                                    })
+                                    val subText = when {
+                                        loadingLrclib -> "检索中…"
+                                        lrclibBrowseError != null -> lrclibBrowseError!!
+                                        mergedLrcLib.isNotEmpty() -> "${mergedLrcLib.size} 条"
+                                        else -> null
+                                    }
+                                    if (subText != null) {
+                                        addView(label(activity, subText, 11.5f, colors.secondary), fullMargin(activity, 2))
+                                    }
+                                }
+                                addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                    marginEnd = dp(activity, 8)
+                                })
+                                addView(compactTagButton(
+                                    caption = if (loadingLrclib) "检索中" else if (mergedLrcLib.isEmpty()) "搜索" else "重搜",
+                                    accent = usingLrcLib,
+                                    enabled = ctrlActive && !loadingLrclib,
+                                ) {
+                                    val reqId = currentId
+                                    if (reqId <= 0L) return@compactTagButton
+                                    val track = CurrentLyricsSourceStatus.currentTrackProvider?.invoke(reqId)
+                                    val queryTitle = track?.title?.takeIf(String::isNotBlank) ?: currentSong?.title.orEmpty()
+                                    val queryArtist = track?.artist?.takeIf(String::isNotBlank) ?: currentSong?.artist.orEmpty()
+                                    if (queryTitle.isBlank()) return@compactTagButton
+                                    loadingLrclib = true
+                                    lrclibBrowseError = null
+                                    redraw()
+                                    browseWorker.execute {
+                                        val list = runCatching {
+                                            com.tcrrry.lyrics.sources.DirectLyricsRepository().browseLrcLib(
+                                                track = queryTitle,
+                                                artist = queryArtist,
+                                                album = track?.album.orEmpty(),
+                                                expectedDurationMs = track?.durationMs ?: 0L,
+                                                limit = 5,
+                                            )
+                                        }
+                                        uiHandler.post {
+                                            if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed || currentId != reqId) return@post
+                                            loadingLrclib = false
+                                            list.onSuccess {
+                                                lrclibItems = it
+                                                if (it.isEmpty()) lrclibBrowseError = "暂无结果"
+                                            }.onFailure { err ->
+                                                lrclibBrowseError = err.message?.take(60) ?: "检索失败"
+                                            }
+                                            redraw()
+                                        }
+                                    }
+                                })
+                            }
+                            addView(head)
+                            val lrcActiveId = if (curAppliedProvider == LyricsSourceMenuPolicy.LRCLIB) {
+                                (curAppliedRec ?: curSourcePrefs.getString("record_${currentId}_${LyricsSourceMenuPolicy.LRCLIB}", null))
+                                    ?.takeIf(String::isNotBlank)
+                            } else null
+                            mergedLrcLib.take(3).forEach { result ->
+                                val isActive = lrcActiveId != null && result.recordId == lrcActiveId
+                                val isPending = !isActive && pendingSelection == (result.source to result.recordId)
+                                val hi = isActive || isPending
+                                val itemCard = LinearLayout(activity).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                                    background = shape(
+                                        activity,
+                                        when {
+                                            hi && colors.dark -> 0x36E8345C
+                                            hi -> colors.selected
+                                            colors.dark -> 0x1EFFFFFF
+                                            else -> colors.raised
+                                        },
+                                        11,
+                                        if (hi) colors.primary else colors.outline,
+                                    )
+                                    SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = hi)
+                                    isClickable = true
+                                    isFocusable = true
+                                    isEnabled = ctrlActive
+                                    alpha = if (ctrlActive) 1f else .45f
+                                    val rowTop = LinearLayout(activity).apply {
+                                        orientation = LinearLayout.HORIZONTAL
+                                        gravity = Gravity.CENTER_VERTICAL
+                                        addView(title(activity, result.title.ifBlank { currentSong?.title.orEmpty() }, 13.5f).apply {
+                                            setTextColor(if (hi) colors.primary else colors.text)
+                                            maxLines = 1
+                                            ellipsize = android.text.TextUtils.TruncateAt.END
+                                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                                        formatDuration(result.durationMs).takeIf(String::isNotBlank)?.let { dur ->
+                                            addView(label(activity, dur, 11f, colors.secondary).apply {
+                                                setPadding(dp(activity, 6), 0, dp(activity, if (hi) 6 else 0), 0)
+                                            })
+                                        }
+                                        if (isActive) addView(badgePill("当前使用", accent = true))
+                                        else if (isPending) addView(badgePill("切换中…", accent = true))
+                                    }
+                                    addView(rowTop)
+                                    val subMeta = listOfNotNull(
+                                        result.artist.takeIf(String::isNotBlank),
+                                        result.album.takeIf(String::isNotBlank),
+                                    ).joinToString(" · ")
+                                    if (subMeta.isNotBlank()) {
+                                        addView(label(activity, subMeta, 11.5f, colors.secondary).apply {
+                                            maxLines = 1
+                                            ellipsize = android.text.TextUtils.TruncateAt.END
+                                        }, fullMargin(activity, 2))
+                                    }
+                                    val hasTimed = result.lyrics.lineSequence().any { it.trim().startsWith("[") }
+                                    val snippet = com.tcrrry.lyrics.engine.lyrics.DesktopLyricsTtmlConverter.preview(
+                                        result,
+                                        policy.hideOpeningCredits(activity),
+                                    )
+                                        .lineSequence().map(String::trim).firstOrNull { it.isNotBlank() }.orEmpty()
+                                    addView(LinearLayout(activity).apply {
+                                        orientation = LinearLayout.HORIZONTAL
+                                        addView(badgePill(if (hasTimed) "逐行时间轴" else "纯文本", accent = hasTimed))
+                                        if (snippet.isNotBlank()) {
+                                            addView(label(activity, snippet, 11f, colors.muted).apply {
+                                                maxLines = 1
+                                                ellipsize = android.text.TextUtils.TruncateAt.END
+                                                setPadding(dp(activity, 8), 0, 0, 0)
+                                            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                                        }
+                                    }, fullMargin(activity, 4))
+                                    setOnClickListener { if (isEnabled) selectThirdPartyCandidate(result) }
+                                    setOnLongClickListener { showCandidatePreviewDialog(result); true }
+                                }
+                                addView(itemCard, fullMargin(activity, 6))
+                            }
+                        }
+                        lrcLibSlot.addView(lrcCard, fullMargin(activity, 10))
+                    }
+                }
+            }
+            renderLrcLibSection?.invoke(controlsActive)
+
             bottomBox.removeAllViews()
             val offsetValue = label(activity, formatOffset(provider?.let { CurrentLyricsSourceStatus.offsetMs(activity, currentId, it) } ?: 0),
                 14f, colors.text)
@@ -851,6 +1054,9 @@ internal object TcrrryLyricsSettingsUi {
                     currentId = nextId
                     currentSong = nextSong
                     discoveredBySource = emptyMap()
+                    lrclibItems = emptyList()
+                    loadingLrclib = false
+                    lrclibBrowseError = null
                     expandedTabs.clear()
                     browseError = null
                     loadingSources = false
@@ -980,7 +1186,7 @@ internal object TcrrryLyricsSettingsUi {
         return body
     }
 
-    private fun settingsSlider(activity: Activity): SeekBar {
+    internal fun settingsSlider(activity: Activity): SeekBar {
         val colors = SettingsUiTheme.colors(activity)
         val thickness = dp(activity, 8)
         fun capsule(color: Int) = GradientDrawable().apply {
@@ -1225,6 +1431,23 @@ internal object TcrrryLyricsSettingsUi {
         }
         body.addView(speedRow, fullMargin(activity, 14))
 
+        val singRow = menuRow(activity, "人声分离（Sing）", com.tcrrry.lyrics.sing.SingCoordinator.menuSummary(activity)) {}
+        var singSummaryView: TextView? = null
+        run {
+            val leftCol = (singRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
+            singSummaryView = leftCol?.getChildAt(1) as? TextView
+        }
+        singRow.setOnClickListener { view ->
+            SettingsDialogMotion.from(view) {
+                showSingSettings(activity) {
+                    val summary = com.tcrrry.lyrics.sing.SingCoordinator.menuSummary(activity)
+                    singSummaryView?.text = summary
+                    singRow.contentDescription = "人声分离（Sing），$summary"
+                }
+            }
+        }
+        body.addView(singRow, fullMargin(activity, 14))
+
         val exportRow = menuRow(activity, "导出播放列表", com.tcrrry.lyrics.plugin.MoreToolsCoordinator.exportMenuSummary(activity)) {}
         var exportSummaryView: TextView? = null
         run {
@@ -1313,7 +1536,7 @@ internal object TcrrryLyricsSettingsUi {
         if (!initial.supported) {
             val banner = label(
                 activity,
-                "当前宿主版本暂不支持一起听（目前仅适配 Apple Music 7.0.3 / 1626 与 7.1.0-beta / 1629、1631），不影响歌词功能",
+                "当前宿主版本暂不支持一起听（目前仅适配 Apple Music 7.0.3 / 1626、7.1.0-beta / 1629、1631 与 7.1.0 / 1635），不影响歌词功能",
                 12.5f,
                 colors.primary,
             ).apply {
@@ -2384,7 +2607,7 @@ internal object TcrrryLyricsSettingsUi {
         dialog.show()
 
         if (!coordinator.is1626Supported()) {
-            statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626 与 7.1.0-beta / 1629、1631）"
+            statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626、7.1.0-beta / 1629、1631 与 7.1.0 / 1635）"
             return
         }
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -3332,7 +3555,7 @@ internal object TcrrryLyricsSettingsUi {
         fun reloadPlaylists() {
             if (closed || busy) return
             if (!coordinator.is1626Supported()) {
-                statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626 与 7.1.0-beta / 1629、1631）"
+                statusView.text = "当前 Apple Music 版本暂不支持歌单读取（仅适配 7.0.3 / 1626、7.1.0-beta / 1629、1631 与 7.1.0 / 1635）"
                 updateBusy(false)
                 return
             }
@@ -4868,7 +5091,7 @@ internal object TcrrryLyricsSettingsUi {
         }
     }
 
-    private fun showChoiceBubble(activity: Activity, heading: String, choices: List<String>, selected: Int,
+    internal fun showChoiceBubble(activity: Activity, heading: String, choices: List<String>, selected: Int,
         choose: (Int) -> Unit) {
         val body = card(activity).apply { addView(title(activity, heading, 20f)) }
         val dialog = bubbleDialog(activity, body, compact = true)
@@ -4880,7 +5103,7 @@ internal object TcrrryLyricsSettingsUi {
         dialog.show()
     }
 
-    private fun menuRow(activity: Activity, heading: String, summary: String, click: () -> Unit): View =
+    internal fun menuRow(activity: Activity, heading: String, summary: String, click: () -> Unit): View =
         LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -5043,7 +5266,7 @@ internal object TcrrryLyricsSettingsUi {
         override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
     }
 
-    private fun segmentedChoice(activity: Activity, heading: String, choices: List<String>,
+    internal fun segmentedChoice(activity: Activity, heading: String, choices: List<String>,
         selected: Int, inlineGlass: Boolean = false, choose: (Int) -> Unit): View = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
         addView(title(activity, heading, 15f))
@@ -6098,7 +6321,7 @@ internal object TcrrryLyricsSettingsUi {
                                 .platformOverride(activity, reqId, src)
                             val transPick = items.firstOrNull { it.translatedLyrics.isNotBlank() }
                             val pronPick = items.firstOrNull {
-                                it.romanizedLyrics.isNotBlank() || it.romanizedWordLyrics.isNotBlank()
+                                com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.hasUsablePronunciation(it.lyrics, it.romanizedLyrics, it.romanizedWordLyrics, it.wordLyrics)
                             }
                             for (pick in listOfNotNull(transPick, pronPick).distinctBy { it.recordId }) {
                                 val cacheKey = "$docHash|${pick.source}|${pick.recordId}|${ov.offsetMs}|${ov.forceAlign}"
@@ -6151,7 +6374,8 @@ internal object TcrrryLyricsSettingsUi {
             if (hostHas) return true
             val hostDocsHas = CurrentLyricsSourceStatus.hostDocumentsProvider?.invoke(currentId).orEmpty().any { raw ->
                 val norm = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(raw)
-                com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(norm, isPronunciation).values.any { it.isNotBlank() }
+                val cleaned = if (isPronunciation) com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.cleanRedundantPronunciation(norm) else norm
+                com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(cleaned, isPronunciation).values.any { it.isNotBlank() }
             }
             if (hostDocsHas) return true
             val appliedProvider = LyricsSourceMenuPolicy.provider(CurrentLyricsSourceStatus.appliedSource(activity, currentId))
@@ -6164,7 +6388,8 @@ internal object TcrrryLyricsSettingsUi {
                         return true
                     }
                     val norm = com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(rawDoc)
-                    if (com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(norm, isPronunciation).values.any { it.isNotBlank() }) {
+                    val cleaned = if (isPronunciation) com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.cleanRedundantPronunciation(norm) else norm
+                    if (com.tcrrry.lyrics.engine.hook.TtmlSubtitleTrack.subtitleValues(cleaned, isPronunciation).values.any { it.isNotBlank() }) {
                         return true
                     }
                 }
@@ -6263,7 +6488,7 @@ internal object TcrrryLyricsSettingsUi {
                 }
             }
             val auxCandidates = candidates.filter {
-                if (isPronunciation) it.romanizedLyrics.isNotBlank() || it.romanizedWordLyrics.isNotBlank()
+                if (isPronunciation) com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.hasUsablePronunciation(it.lyrics, it.romanizedLyrics, it.romanizedWordLyrics, it.wordLyrics)
                 else it.translatedLyrics.isNotBlank()
             }
             if (auxCandidates.isEmpty()) {
@@ -6377,7 +6602,7 @@ internal object TcrrryLyricsSettingsUi {
                 )[source] ?: 0
                 val candidates = candidatesForPlatform(source)
                 val auxCandidates = candidates.filter {
-                    if (isPronunciation) it.romanizedLyrics.isNotBlank() || it.romanizedWordLyrics.isNotBlank()
+                    if (isPronunciation) com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.hasUsablePronunciation(it.lyrics, it.romanizedLyrics, it.romanizedWordLyrics, it.wordLyrics)
                     else it.translatedLyrics.isNotBlank()
                 }
                 val activeCand = ov.recordId?.let { recId -> candidates.firstOrNull { it.recordId == recId } }
@@ -6530,7 +6755,7 @@ internal object TcrrryLyricsSettingsUi {
                         val visible = if (expandedList || candidates.size <= 3) candidates else candidates.take(3)
                         visible.forEachIndexed { idx, cand ->
                             val hasKind = if (isPronunciation) {
-                                cand.romanizedLyrics.isNotBlank() || cand.romanizedWordLyrics.isNotBlank()
+                                com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.hasUsablePronunciation(cand.lyrics, cand.romanizedLyrics, cand.romanizedWordLyrics, cand.wordLyrics)
                             } else cand.translatedLyrics.isNotBlank()
                             val selectedThis = cand.recordId == activeCand?.recordId
                             val cAnalysis = if (hasKind && !rawDoc.isNullOrBlank()) {
@@ -6624,7 +6849,7 @@ internal object TcrrryLyricsSettingsUi {
                 val candidates = candidatesForPlatform(source)
                 val chosenCand = ov.recordId?.let { recId -> candidates.firstOrNull { it.recordId == recId } }
                     ?: candidates.firstOrNull {
-                        if (isPronunciation) it.romanizedLyrics.isNotBlank() || it.romanizedWordLyrics.isNotBlank()
+                        if (isPronunciation) com.tcrrry.lyrics.engine.lyrics.PronunciationSubtitlePolicy.hasUsablePronunciation(it.lyrics, it.romanizedLyrics, it.romanizedWordLyrics, it.wordLyrics)
                         else it.translatedLyrics.isNotBlank()
                     }
                 if (chosenCand != null) {
@@ -7439,7 +7664,7 @@ internal object TcrrryLyricsSettingsUi {
         dialog.show()
     }
 
-    private fun card(activity: Activity) = LinearLayout(activity).apply {
+    internal fun card(activity: Activity) = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(activity, 18), dp(activity, 18), dp(activity, 18), dp(activity, 18))
         val colors = SettingsUiTheme.colors(activity)
@@ -7449,18 +7674,18 @@ internal object TcrrryLyricsSettingsUi {
         SettingsGlassMaterial.mark(this, SettingsGlassKind.Card)
     }
 
-    private fun title(activity: Activity, value: String, size: Float) = label(activity, value, size, SettingsUiTheme.colors(activity).text).apply {
+    internal fun title(activity: Activity, value: String, size: Float) = label(activity, value, size, SettingsUiTheme.colors(activity).text).apply {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 
-    private fun label(activity: Activity, value: String, size: Float, color: Int) = TextView(activity).apply {
+    internal fun label(activity: Activity, value: String, size: Float, color: Int) = TextView(activity).apply {
         text = value
         textSize = size
         setTextColor(color)
         setSingleLine(false)
     }
 
-    private fun chip(activity: Activity, value: String, selected: Boolean = false) = TextView(activity).apply {
+    internal fun chip(activity: Activity, value: String, selected: Boolean = false) = TextView(activity).apply {
         text = value
         textSize = 13f
         gravity = Gravity.CENTER
@@ -7473,7 +7698,7 @@ internal object TcrrryLyricsSettingsUi {
     }
 
     /** Equal-width controls keep their full labels and independent touch targets. */
-    private fun pairedActions(activity: Activity, first: View, second: View): LinearLayout =
+    internal fun pairedActions(activity: Activity, first: View, second: View): LinearLayout =
         LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             isBaselineAligned = false
@@ -7485,7 +7710,7 @@ internal object TcrrryLyricsSettingsUi {
             })
         }
 
-    private fun action(activity: Activity, value: String, emphasized: Boolean = false, click: () -> Unit) =
+    internal fun action(activity: Activity, value: String, emphasized: Boolean = false, click: () -> Unit) =
         chip(activity, value, emphasized).apply {
             minimumHeight = dp(activity, 48)
             if (emphasized) { setTextColor(SettingsUiTheme.colors(activity).onPrimary); background = shape(activity, SettingsUiTheme.colors(activity).filledAccent, 12, SettingsUiTheme.colors(activity).filledAccent) }
@@ -7499,17 +7724,17 @@ internal object TcrrryLyricsSettingsUi {
             setOnClickListener { SettingsDialogMotion.from(it, click) }
         }
 
-    private fun shape(activity: Activity, color: Int, radius: Int, stroke: Int) = GradientDrawable().apply {
+    internal fun shape(activity: Activity, color: Int, radius: Int, stroke: Int) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(activity, radius).toFloat()
         setStroke(dp(activity, 1), stroke)
     }
 
-    private fun fullMargin(activity: Activity, top: Int) = LinearLayout.LayoutParams(
+    internal fun fullMargin(activity: Activity, top: Int) = LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
     ).apply { topMargin = dp(activity, top) }
 
     private fun formatOffset(value: Int): String = String.format(Locale.US, "%+.1fs", value / 1000f)
-    private fun dp(activity: Activity, value: Int) = (activity.resources.displayMetrics.density * value + 0.5f).toInt()
-    private fun toast(activity: Activity, message: String) = Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+    internal fun dp(activity: Activity, value: Int) = (activity.resources.displayMetrics.density * value + 0.5f).toInt()
+    internal fun toast(activity: Activity, message: String) = Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
 }

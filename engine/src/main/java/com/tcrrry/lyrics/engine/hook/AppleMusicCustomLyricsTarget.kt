@@ -90,7 +90,12 @@ internal class AppleMusicCustomLyricsTarget(
         val parseReplacement: (String) -> Any? = { ttml ->
             parsingReplacement.set(true)
             try {
-                parser.parse(ChineseLyricsDisplay.render(ttml,
+                val sanitized = if (com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation.fromTtml(ttml)?.primaryPronunciation == true) {
+                    ttml
+                } else {
+                    TtmlSubtitleTrack.cleanRedundantPronunciation(ttml)
+                }
+                parser.parse(ChineseLyricsDisplay.render(sanitized,
                     com.tcrrry.lyrics.engine.lyrics.LyricsPreference.simplifiedChinese(application)))
             } finally { parsingReplacement.remove() }
         }
@@ -412,7 +417,9 @@ internal class AppleMusicCustomLyricsTarget(
             ThreadPoolExecutor.DiscardOldestPolicy(),
         )
         fun fastPrepareHost(raw: HostLyricsDocument): HostLyricsDocument {
-            val normalized = TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(raw.ttml)
+            val normalized = TtmlSubtitleTrack.cleanRedundantPronunciation(
+                TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(raw.ttml),
+            )
             val prepared = if (TtmlAuxiliaryOrigins.read(normalized) == null) {
                 TtmlAuxiliaryOrigins.original(raw.provenance, normalized).attach(normalized)
             } else normalized
@@ -643,7 +650,9 @@ internal class AppleMusicCustomLyricsTarget(
                     explicit: Boolean,
                     active: Boolean,
                 ): CurrentLyricsSourceStatus.HostSourceSnapshot {
-                    val normalized = TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(rawTtml)
+                    val normalized = TtmlSubtitleTrack.cleanRedundantPronunciation(
+                        TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(rawTtml),
+                    )
                     val previewLine = TtmlSubtitleTrack.lines(normalized)
                         .firstOrNull { it.isNotBlank() }
                         .orEmpty()

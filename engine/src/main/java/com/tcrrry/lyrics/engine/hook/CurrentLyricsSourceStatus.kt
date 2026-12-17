@@ -8,7 +8,7 @@ import com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation
 /** The source actually handed to Apple's lyric view for the current song. */
 internal object CurrentLyricsSourceStatus {
     private const val PREFS = "ampp-current-lyrics-source"
-    private val SOURCES = LyricsSourceMenuPolicy.sources.toSet()
+    private val SOURCES = LyricsSourceMenuPolicy.selectableSources.toSet()
     private data class SourceCycle(val id: Long, val ticket: Long, val source: String, val remaining: List<String>)
     private val cycleSequence = java.util.concurrent.atomic.AtomicLong()
     private var sourceCycle: SourceCycle? = null
@@ -152,7 +152,7 @@ internal object CurrentLyricsSourceStatus {
     }
 
     fun rememberMatchResult(context: Context, id: Long, result: com.tcrrry.lyrics.sources.DirectLyricsRepository.Result) {
-        if (id <= 0L || result.source !in LyricsSourceMenuPolicy.thirdPartySources) return
+        if (id <= 0L || result.source !in LyricsSourceMenuPolicy.allThirdPartySources) return
         val detail = "歌名：${result.title.ifBlank { "未提供" }}\n歌手：${result.artist.ifBlank { "未提供" }}\n" +
             "专辑：${result.album.ifBlank { "未提供" }}\n时长：${result.durationMs / 1000.0} 秒\n" +
             "平台 ID：${result.recordId.ifBlank { "未提供" }}\n匹配评分：${result.score}"
@@ -225,7 +225,7 @@ internal object CurrentLyricsSourceStatus {
     fun excludeCurrentRecord(context: Context, id: Long): Boolean {
         val prefs = context.pluginPreferences(PREFS, Context.MODE_PRIVATE)
         val source = LyricsSourceMenuPolicy.provider(appliedSource(context, id)) ?: return false
-        if (source !in LyricsSourceMenuPolicy.thirdPartySources) return false
+        if (source !in LyricsSourceMenuPolicy.allThirdPartySources) return false
         if (selectedSource(context, id)?.let { it != source } == true) return false
         val record = (prefs.getString("applied_record_id", null)
             ?: prefs.getString("record_${id}_$source", null))?.takeIf(String::isNotBlank)
@@ -272,7 +272,7 @@ internal object CurrentLyricsSourceStatus {
         if (id <= 0L || source.isBlank()) return
         val normalized = TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(ttml)
         val presentation = DesktopLyricsPresentation.fromTtml(ttml) ?: DesktopLyricsPresentation.fromTtml(normalized)
-        val effectiveSource = if (source.startsWith("ampp:")) source else presentation?.source?.takeIf { it in LyricsSourceMenuPolicy.thirdPartySources }
+        val effectiveSource = if (source.startsWith("ampp:")) source else presentation?.source?.takeIf { it in LyricsSourceMenuPolicy.allThirdPartySources }
             ?.let { "desktop-lyrics:$it" } ?: source
         val metadata = TtmlTimingPolicy.metadataOf(normalized)
         val untimed = TtmlTimingPolicy.isExplicitlyUntimed(normalized)

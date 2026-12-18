@@ -417,4 +417,70 @@ class SingPortTest {
         assertFalse(SingPipelineHooks.shouldSuppressQualityBadge(karaokeViewPresent = false, karaokeVisible = false, fallbackAvoidanceActive = false))
         assertTrue(SingPipelineHooks.VOCAL_LONG_PRESS_EXTRA_DELAY_MS in 120L..300L)
     }
+
+    @Test
+    fun curatedModelCatalogPins9703FirstAndFiltersLegacyAndDeadUrlVersions() {
+        val catalog = SingModelCatalog.builtInCatalog()
+        assertEquals(
+            listOf("uvr_mdxnet_1", "uvr_mdxnet_kara_2", "apple_sing"),
+            catalog.models.take(3).map { it.id }
+        )
+
+        val defaultVisible = SingModelCatalog.visibleModelsForUi(
+            models = catalog.models,
+            selectedModelId = "uvr_mdxnet_1"
+        )
+        assertEquals(listOf("uvr_mdxnet_1", "uvr_mdxnet_kara_2", "apple_sing"), defaultVisible.map { it.id })
+
+        val withLegacyLocal = SingModelCatalog.visibleModelsForUi(
+            models = catalog.models,
+            selectedModelId = "uvr_mdxnet_1",
+            hasLocalFiles = { it.id == "uvr_mdxnet_voc_ft" }
+        )
+        assertEquals(
+            listOf("uvr_mdxnet_1", "uvr_mdxnet_kara_2", "apple_sing", "uvr_mdxnet_voc_ft"),
+            withLegacyLocal.map { it.id }
+        )
+
+        val vocFt = catalog.models.first { it.id == "uvr_mdxnet_voc_ft" }
+        val profile = SingDeviceProfile(
+            socName = "Dimensity 9400",
+            primaryAbi = "arm64-v8a",
+            supportedAbis = listOf("arm64-v8a"),
+            isArm64 = true,
+            isQualcomm = false,
+            hexagonArch = null,
+            supportsQnnHtp = false,
+            supportsHtpFp16 = false,
+            cpuCores = 8,
+            recommendedThreads = 4,
+            isMediaTek = true
+        )
+        val primary = SingModelCatalog.primaryDisplayVersion(
+            model = vocFt,
+            profile = profile,
+            target = SingConfig.HardwareTarget.AUTO,
+            selectedModelId = "uvr_mdxnet_1",
+            selectedVersionFile = ""
+        )
+        assertEquals("UVR-MDX-NET-Voc_FT.onnx", primary?.fileName)
+
+        val advDefault = SingModelCatalog.advancedDisplayVersions(
+            model = vocFt,
+            selectedModelId = "uvr_mdxnet_1",
+            selectedVersionFile = ""
+        )
+        assertEquals(listOf("UVR-MDX-NET-Voc_FT.onnx"), advDefault.map { it.fileName })
+
+        val advWithLocal = SingModelCatalog.advancedDisplayVersions(
+            model = vocFt,
+            selectedModelId = "uvr_mdxnet_1",
+            selectedVersionFile = "",
+            isLocalVersion = { it.fileName == "UVR-MDX-NET-Voc_FT_fp16.mnn" }
+        )
+        assertEquals(
+            listOf("UVR-MDX-NET-Voc_FT_fp16.mnn", "UVR-MDX-NET-Voc_FT.onnx"),
+            advWithLocal.map { it.fileName }
+        )
+    }
 }

@@ -137,6 +137,92 @@ object SingModelCatalog {
     const val REMOTE_CATALOG_URL = HF_BASE_URL + "models.json"
     const val REMOTE_LFS_TREE_URL = "https://huggingface.co/api/models/Francasio/sing-android-weights-db/tree/main"
 
+    @JvmField
+    val CURATED_MODEL_IDS: List<String> = listOf(
+        "uvr_mdxnet_1",
+        "uvr_mdxnet_kara_2",
+        "apple_sing"
+    )
+
+    @JvmStatic
+    fun isCuratedModel(modelId: String): Boolean =
+        CURATED_MODEL_IDS.any { it.equals(modelId, ignoreCase = true) }
+
+    /**
+     * Filters catalog models for the settings UI: always shows the 3 curated mainline models
+     * (in curated priority order, pinning 9703 first), plus any legacy model that is currently
+     * selected or already has a local/reused file on disk.
+     */
+    @JvmStatic
+    fun visibleModelsForUi(
+        models: List<SingModelEntry>,
+        selectedModelId: String,
+        hasLocalFiles: (SingModelEntry) -> Boolean = { false }
+    ): List<SingModelEntry> {
+        val byId = LinkedHashMap<String, SingModelEntry>(models.size)
+        for (m in models) {
+            byId.putIfAbsent(m.id.lowercase(), m)
+        }
+        val out = ArrayList<SingModelEntry>(models.size)
+        val seen = HashSet<String>()
+        for (curatedId in CURATED_MODEL_IDS) {
+            val match = byId[curatedId] ?: continue
+            out.add(match)
+            seen.add(match.id.lowercase())
+        }
+        for (m in models) {
+            val key = m.id.lowercase()
+            if (key in seen) continue
+            if (m.id.equals(selectedModelId, ignoreCase = true) || hasLocalFiles(m)) {
+                out.add(m)
+                seen.add(key)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Picks the single version shown in simple mode for [model]:
+     * prefers the currently selected version, then an already-local version,
+     * then the device-recommended downloadable version.
+     */
+    @JvmStatic
+    fun primaryDisplayVersion(
+        model: SingModelEntry,
+        profile: SingDeviceProfile,
+        target: SingConfig.HardwareTarget,
+        selectedModelId: String,
+        selectedVersionFile: String,
+        isLocalVersion: (SingModelVersion) -> Boolean = { false }
+    ): SingModelVersion? {
+        if (model.versions.isEmpty()) return null
+        if (model.id.equals(selectedModelId, ignoreCase = true) && selectedVersionFile.isNotBlank()) {
+            model.versions.firstOrNull { it.fileName == selectedVersionFile }?.let { return it }
+        }
+        val recommended = selectRecommendedVersion(model, profile, target)
+        if (isLocalVersion(recommended)) return recommended
+        model.versions.firstOrNull { isLocalVersion(it) }?.let { return it }
+        if (recommended.url.isNotBlank()) return recommended
+        return model.versions.firstOrNull { it.url.isNotBlank() } ?: recommended
+    }
+
+    /**
+     * Returns versions shown in the expanded advanced format/precision list, hiding
+     * dead-URL placeholders unless the user already selected or has them locally.
+     */
+    @JvmStatic
+    fun advancedDisplayVersions(
+        model: SingModelEntry,
+        selectedModelId: String,
+        selectedVersionFile: String,
+        isLocalVersion: (SingModelVersion) -> Boolean = { false }
+    ): List<SingModelVersion> =
+        model.versions.filter { ver ->
+            ver.url.isNotBlank() ||
+                (model.id.equals(selectedModelId, ignoreCase = true) && ver.fileName == selectedVersionFile) ||
+                isLocalVersion(ver)
+        }
+
     val KNOWN_SHA256: Map<String, Pair<Long, String>> = linkedMapOf(
         "UVR_MDXNET_1_9703_qdq16.onnx" to (14953687L to "c19f65e7dffc1491649b2db28840c68fc0605bf1c4a0be2ea363b36f2d68c982"),
         "UVR_MDXNET_1_9703_fp16.onnx" to (14871285L to "05cf0ad7faec2ef445bba2ded5278cc8140a328cfae24738989490ddefdf6a54"),
@@ -200,6 +286,85 @@ object SingModelCatalog {
     fun builtInCatalog(): SingCatalogSnapshot = SingCatalogSnapshot(
         version = CATALOG_VERSION,
         models = listOf(
+            SingModelEntry(
+                id = "uvr_mdxnet_1",
+                name = "UVR-MDX-NET 1 9703",
+                description = "默认推荐 · 全能主力，底噪极低、算力轻，稳跑高质量 2× / 极致 4×",
+                fftSize = 6144,
+                numBins = 2048,
+                compensation = 1.035f,
+                isInstrumental = false,
+                isTimeDomain = false,
+                isVrModel = false,
+                keepsBackingVocals = false,
+                blockSize = 0,
+                sampleRate = 44100,
+                versions = listOf(
+                    ver("fp16", "UVR_MDXNET_1_9703_fp16.onnx", "onnx", "ONNX FP16（骁龙 8 Gen 2/3/Elite/小米 17 NPU 推荐）"),
+                    ver("qdq16", "UVR_MDXNET_1_9703_qdq16.onnx", "onnx", "ONNX INT16 QDQ（骁龙 888/8 Gen 1 NPU）"),
+                    ver("fp32", "UVR_MDXNET_1_9703.onnx", "onnx", "ONNX FP32（CPU XNNPACK 通用回退）"),
+                    ver("fp16", "UVR_MDXNET_1_9703_fp16.mnn", "mnn", "MNN FP16（GPU OpenCL/Vulkan 加速）"),
+                    ver("fp32", "UVR_MDXNET_1_9703_fp32.mnn", "mnn", "MNN FP32（高精度 GPU/CPU）")
+                )
+            ),
+            SingModelEntry(
+                id = "uvr_mdxnet_kara_2",
+                name = "UVR-MDX-NET Karaoke 2",
+                description = "卡拉 OK 专用 · 消除主唱同时保留自然和声与伴唱",
+                fftSize = 7680,
+                numBins = 3072,
+                compensation = 1.035f,
+                isInstrumental = false,
+                isTimeDomain = false,
+                isVrModel = false,
+                keepsBackingVocals = true,
+                blockSize = 0,
+                sampleRate = 44100,
+                versions = listOf(
+                    ver("fp16", "UVR_MDXNET_KARA_2_fp16.onnx", "onnx", "ONNX FP16（高通 NPU 推荐）"),
+                    ver("qdq16", "UVR_MDXNET_KARA_2_qdq16.onnx", "onnx", "ONNX INT16 QDQ"),
+                    ver("fp32", "UVR_MDXNET_KARA_2.onnx", "onnx", "ONNX FP32（CPU XNNPACK 回退）"),
+                    ver("fp16", "UVR_MDXNET_KARA_2_fp16.mnn", "mnn", "MNN FP16（GPU 加速）")
+                )
+            ),
+            SingModelEntry(
+                id = "apple_sing",
+                name = "Apple Sing (Vi-NNet 原生参考引擎)",
+                description = "极速低延迟（约 0.37 秒缓冲）· 纯 CPU 轻量运行，老设备兜底",
+                fftSize = 0,
+                numBins = 0,
+                compensation = 1.0f,
+                isInstrumental = false,
+                isTimeDomain = true,
+                isVrModel = false,
+                keepsBackingVocals = false,
+                blockSize = 4096,
+                sampleRate = 44100,
+                versions = listOf(
+                    ver("fp32", "vi_nnet_fp32.vinet", "vinet", "Native NEON FP32（无需 NPU，极低启动延迟）")
+                )
+            ),
+            SingModelEntry(
+                id = "kim_inst",
+                name = "Kim Instrumental",
+                description = "高质量伴奏提取模型，人声消除更干净（计算量较大）",
+                fftSize = 7680,
+                numBins = 3072,
+                compensation = 1.035f,
+                isInstrumental = true,
+                isTimeDomain = false,
+                isVrModel = false,
+                keepsBackingVocals = false,
+                blockSize = 0,
+                sampleRate = 44100,
+                versions = listOf(
+                    ver("fp16", "Kim_Inst_fp16.onnx", "onnx", "ONNX FP16（高通 NPU 旗舰推荐）"),
+                    ver("qdq16", "Kim_Inst_qdq16.onnx", "onnx", "ONNX INT16 QDQ（旧款高通 NPU）"),
+                    ver("fp32", "Kim_Inst.onnx", "onnx", "ONNX FP32（CPU XNNPACK 回退）"),
+                    ver("fp16", "Kim_Inst_fp16.mnn", "mnn", "MNN FP16（GPU OpenCL/Vulkan 加速）"),
+                    ver("fp32", "Kim_Inst_fp32.mnn", "mnn", "MNN FP32（高精度 GPU/CPU）")
+                )
+            ),
             SingModelEntry(
                 id = "uvr_mdxnet_voc_ft",
                 name = "UVR-MDX-NET Voc FT (纯人声旗舰)",
@@ -277,48 +442,6 @@ object SingModelCatalog {
                 )
             ),
             SingModelEntry(
-                id = "uvr_mdxnet_1",
-                name = "UVR-MDX-NET 1 9703",
-                description = "均衡的人声/伴奏分离模型，速度快且质量高（推荐日常使用）",
-                fftSize = 6144,
-                numBins = 2048,
-                compensation = 1.035f,
-                isInstrumental = false,
-                isTimeDomain = false,
-                isVrModel = false,
-                keepsBackingVocals = false,
-                blockSize = 0,
-                sampleRate = 44100,
-                versions = listOf(
-                    ver("fp16", "UVR_MDXNET_1_9703_fp16.onnx", "onnx", "ONNX FP16（骁龙 8 Gen 2/3/Elite/小米 17 NPU 推荐）"),
-                    ver("qdq16", "UVR_MDXNET_1_9703_qdq16.onnx", "onnx", "ONNX INT16 QDQ（骁龙 888/8 Gen 1 NPU）"),
-                    ver("fp32", "UVR_MDXNET_1_9703.onnx", "onnx", "ONNX FP32（CPU XNNPACK 通用回退）"),
-                    ver("fp16", "UVR_MDXNET_1_9703_fp16.mnn", "mnn", "MNN FP16（GPU OpenCL/Vulkan 加速）"),
-                    ver("fp32", "UVR_MDXNET_1_9703_fp32.mnn", "mnn", "MNN FP32（高精度 GPU/CPU）")
-                )
-            ),
-            SingModelEntry(
-                id = "kim_inst",
-                name = "Kim Instrumental",
-                description = "高质量伴奏提取模型，人声消除更干净（计算量较大）",
-                fftSize = 7680,
-                numBins = 3072,
-                compensation = 1.035f,
-                isInstrumental = true,
-                isTimeDomain = false,
-                isVrModel = false,
-                keepsBackingVocals = false,
-                blockSize = 0,
-                sampleRate = 44100,
-                versions = listOf(
-                    ver("fp16", "Kim_Inst_fp16.onnx", "onnx", "ONNX FP16（高通 NPU 旗舰推荐）"),
-                    ver("qdq16", "Kim_Inst_qdq16.onnx", "onnx", "ONNX INT16 QDQ（旧款高通 NPU）"),
-                    ver("fp32", "Kim_Inst.onnx", "onnx", "ONNX FP32（CPU XNNPACK 回退）"),
-                    ver("fp16", "Kim_Inst_fp16.mnn", "mnn", "MNN FP16（GPU OpenCL/Vulkan 加速）"),
-                    ver("fp32", "Kim_Inst_fp32.mnn", "mnn", "MNN FP32（高精度 GPU/CPU）")
-                )
-            ),
-            SingModelEntry(
                 id = "vr_3b_44100",
                 name = "12_SP-UVR-3B (VR 3-Band)",
                 description = "3 频段 VR 架构分离模型，人声细节自然、伪影极少",
@@ -356,43 +479,6 @@ object SingModelCatalog {
                     ver("qdq16", "UVR_MDXNET_KARA_qdq16.onnx", "onnx", "ONNX INT16 QDQ"),
                     ver("fp32", "UVR_MDXNET_KARA.onnx", "onnx", "ONNX FP32（CPU XNNPACK 回退）"),
                     ver("fp16", "UVR_MDXNET_KARA_fp16.mnn", "mnn", "MNN FP16（GPU 加速）")
-                )
-            ),
-            SingModelEntry(
-                id = "uvr_mdxnet_kara_2",
-                name = "UVR-MDX-NET Karaoke 2",
-                description = "新一代卡拉 OK 主唱分离模型，保留和声且人声抑制更彻底",
-                fftSize = 7680,
-                numBins = 3072,
-                compensation = 1.035f,
-                isInstrumental = false,
-                isTimeDomain = false,
-                isVrModel = false,
-                keepsBackingVocals = true,
-                blockSize = 0,
-                sampleRate = 44100,
-                versions = listOf(
-                    ver("fp16", "UVR_MDXNET_KARA_2_fp16.onnx", "onnx", "ONNX FP16（高通 NPU 推荐）"),
-                    ver("qdq16", "UVR_MDXNET_KARA_2_qdq16.onnx", "onnx", "ONNX INT16 QDQ"),
-                    ver("fp32", "UVR_MDXNET_KARA_2.onnx", "onnx", "ONNX FP32（CPU XNNPACK 回退）"),
-                    ver("fp16", "UVR_MDXNET_KARA_2_fp16.mnn", "mnn", "MNN FP16（GPU 加速）")
-                )
-            ),
-            SingModelEntry(
-                id = "apple_sing",
-                name = "Apple Sing (Vi-NNet 原生参考引擎)",
-                description = "Apple Sing 时域流式低延迟参考引擎（约 0.37 秒缓冲），使用 Native NEON 引擎在全平台运行",
-                fftSize = 0,
-                numBins = 0,
-                compensation = 1.0f,
-                isInstrumental = false,
-                isTimeDomain = true,
-                isVrModel = false,
-                keepsBackingVocals = false,
-                blockSize = 4096,
-                sampleRate = 44100,
-                versions = listOf(
-                    ver("fp32", "vi_nnet_fp32.vinet", "vinet", "Native NEON FP32（无需 NPU，极低启动延迟）")
                 )
             )
         )
@@ -479,7 +565,7 @@ object SingModelCatalog {
             (it.id == "uvr_mdxnet_voc_ft" || it.id == "kim_vocal_2") && it.id !in existingIds
         }
         if (builtInSpecialists.isEmpty()) return snapshot
-        return snapshot.copy(models = builtInSpecialists + snapshot.models)
+        return snapshot.copy(models = snapshot.models + builtInSpecialists)
     }
 
     /**

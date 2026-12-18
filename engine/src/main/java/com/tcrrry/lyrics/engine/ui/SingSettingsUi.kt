@@ -357,12 +357,16 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
         ui.fullMargin(activity, 14),
     )
 
-    val qualityModes = listOf(SingConfig.QualityMode.STANDARD, SingConfig.QualityMode.HIGH)
+    val qualityModes = listOf(
+        SingConfig.QualityMode.STANDARD,
+        SingConfig.QualityMode.HIGH,
+        SingConfig.QualityMode.ULTRA,
+    )
     activeSection.addView(
         ui.segmentedChoice(
             activity,
             "分离精度档位",
-            listOf("标准 1×", "高质量 2×"),
+            listOf("标准 1×", "高质量 2×", "极致 4×"),
             qualityModes.indexOf(initCfg.qualityMode).coerceAtLeast(0),
             inlineGlass = true,
         ) { idx ->
@@ -692,7 +696,7 @@ internal fun showSingModelDialog(activity: Activity, onChanged: () -> Unit = {})
     val body = ui.card(activity)
     body.addView(ui.title(activity, "神经网络分离模型", 20f))
     body.addView(
-        ui.label(activity, "优先自动复用设备已下载或 AudioEnhancer 中的模型与运行库，无需重复占用空间。", 12f, colors.secondary),
+        ui.label(activity, "已精选 3 款主力模型并自动匹配本机最佳精度；优先复用已下载模型，无需重复占用空间。", 12f, colors.secondary),
         ui.fullMargin(activity, 4),
     )
 
@@ -725,8 +729,10 @@ internal fun showSingModelDialog(activity: Activity, onChanged: () -> Unit = {})
     downloadWrap.addView(ui.action(activity, "取消下载") { controller.cancelDownload() }, ui.fullMargin(activity, 6))
     body.addView(downloadWrap, ui.fullMargin(activity, 8))
 
+    var showAdvancedVariants = false
     val modelsContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     body.addView(modelsContainer, ui.fullMargin(activity, 10))
+    lateinit var advancedToggleBtn: TextView
 
     fun confirmDeleteModel(ver: SingModelVersion) {
         val confirmBody = ui.card(activity).apply {
@@ -764,8 +770,17 @@ internal fun showSingModelDialog(activity: Activity, onChanged: () -> Unit = {})
             downloadWrap.visibility = View.GONE
         }
 
+        fun isLocalVersion(ver: SingModelVersion): Boolean =
+            controller.modelManager.quickIntegrityCheck(ver) != SingModelIntegrity.MISSING ||
+                controller.modelManager.isDeletableLocally(ver)
+
         modelsContainer.removeAllViews()
-        state.catalog.models.forEach { entry ->
+        val visibleModels = SingModelCatalog.visibleModelsForUi(
+            models = state.catalog.models,
+            selectedModelId = state.config.selectedModelId,
+        ) { entry -> entry.versions.any(::isLocalVersion) }
+
+        visibleModels.forEach { entry ->
             val modelBox = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(ui.dp(activity, 12), ui.dp(activity, 10), ui.dp(activity, 12), ui.dp(activity, 10))
@@ -778,10 +793,35 @@ internal fun showSingModelDialog(activity: Activity, onChanged: () -> Unit = {})
                 )
                 SettingsGlassMaterial.mark(this, SettingsGlassKind.Button, accent = isCurrentModel)
             }
-            modelBox.addView(ui.title(activity, "${entry.name} · ${entry.familyName}", 14.5f))
+            val titleSuffix = when {
+                entry.isDefaultModel -> "（推荐）"
+                !SingModelCatalog.isCuratedModel(entry.id) -> "（已存旧模型）"
+                else -> ""
+            }
+            modelBox.addView(ui.title(activity, "${entry.name}$titleSuffix · ${entry.familyName}", 14.5f))
             modelBox.addView(ui.label(activity, entry.description, 12f, colors.secondary), ui.fullMargin(activity, 3))
 
-            entry.versions.forEach { ver ->
+            val versionsToRender = if (showAdvancedVariants) {
+                SingModelCatalog.advancedDisplayVersions(
+                    model = entry,
+                    selectedModelId = state.config.selectedModelId,
+                    selectedVersionFile = state.config.selectedVersionFile,
+                    isLocalVersion = ::isLocalVersion,
+                )
+            } else {
+                listOfNotNull(
+                    SingModelCatalog.primaryDisplayVersion(
+                        model = entry,
+                        profile = controller.deviceProfile,
+                        target = state.config.hardwareTarget,
+                        selectedModelId = state.config.selectedModelId,
+                        selectedVersionFile = state.config.selectedVersionFile,
+                        isLocalVersion = ::isLocalVersion,
+                    ),
+                )
+            }
+
+            versionsToRender.forEach { ver ->
                 val integrity = controller.modelManager.quickIntegrityCheck(ver)
                 val deletableLocally = controller.modelManager.isDeletableLocally(ver)
                 val reusedSiblingOnly = controller.modelManager.isReusedFromSiblingOnly(ver)
@@ -794,7 +834,19 @@ internal fun showSingModelDialog(activity: Activity, onChanged: () -> Unit = {})
                     orientation = LinearLayout.VERTICAL
                     setPadding(0, ui.dp(activity, 8), 0, ui.dp(activity, 2))
                 }
-                verWrap.addView(ui.label(activity, "${ver.shortDisplayTitle} · ${ver.sizeFormatted}", 12.5f, colors.text))
+                val versionPrefix = if (!showAdvancedVariants) {
+                    if (state.config.selectedModelId == entry.id &&
+                        state.config.selectedVersionFile.isNotBlank() &&
+                        state.config.selectedVersionFile == ver.fileName
+                    ) {
+                        "当前版本："
+                    } else {
+                        "自动匹配："
+                    }
+                } else {
+                    ""
+                }
+                verWrap.addView(ui.label(activity, "$versionPrefix${ver.shortDisplayTitle} · ${ver.sizeFormatted}", 12.5f, colors.text))
 
                 val actionRow = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -855,9 +907,14 @@ internal fun showSingModelDialog(activity: Activity, onChanged: () -> Unit = {})
                         )
                     }
                 } else {
-                    val dlCaption = if (integrity == SingModelIntegrity.MISSING) "下载" else "重下"
+                    val canDownload = !state.isDownloading && ver.url.isNotBlank()
+                    val dlCaption = when {
+                        ver.url.isBlank() -> "无下载地址"
+                        integrity == SingModelIntegrity.MISSING -> "下载"
+                        else -> "重下"
+                    }
                     actionRow.addView(
-                        makeCompactBtn(dlCaption, selectedStyle = true, enabled = !state.isDownloading) {
+                        makeCompactBtn(dlCaption, selectedStyle = ver.url.isNotBlank(), enabled = canDownload) {
                             controller.downloadModelAsync(entry, ver, autoSelect = true)
                         },
                     )
@@ -879,6 +936,13 @@ internal fun showSingModelDialog(activity: Activity, onChanged: () -> Unit = {})
             modelsContainer.addView(modelBox, ui.fullMargin(activity, 8))
         }
     }
+
+    advancedToggleBtn = ui.action(activity, "高级：手动选择格式与精度 ▾") {
+        showAdvancedVariants = !showAdvancedVariants
+        advancedToggleBtn.text = if (showAdvancedVariants) "收起格式与精度选项 ▴" else "高级：手动选择格式与精度 ▾"
+        renderModels(controller.state())
+    }
+    body.addView(advancedToggleBtn, ui.fullMargin(activity, 8))
 
     val footer = LinearLayout(activity).apply {
         orientation = LinearLayout.HORIZONTAL

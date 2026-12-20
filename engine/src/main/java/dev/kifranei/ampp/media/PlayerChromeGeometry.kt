@@ -19,4 +19,23 @@ internal object PlayerChromeGeometry {
         val progress = if (nativeCollapse.isFinite()) nativeCollapse.coerceIn(0f, 1f) else 1f
         return system + (collapsed - system) * progress
     }
+
+    /**
+     * Only clip upper screen-matched corners while the player sheet is actively sliding in focus.
+     * At full expansion (>= 0.999f) or when the window loses focus (e.g. pulling down the
+     * notification shade or entering Recents where the system scales/blurs the window), return
+     * 0f for all corners so the player background stays full-bleed with no black corner triangles.
+     */
+    fun activeCornerRadii(
+        systemCorners: Boolean,
+        portrait: Boolean,
+        expansion: Float,
+        hasWindowFocus: Boolean,
+        systemTopRadius: Float,
+    ): Pair<Float, Float> {
+        if (!systemCorners || !portrait || systemTopRadius <= 0f) return 0f to 0f
+        val fullyExpanded = expansion.isFinite() && expansion >= 0.999f
+        if (fullyExpanded || !hasWindowFocus) return 0f to 0f
+        return systemTopRadius to 0f
+    }
 }

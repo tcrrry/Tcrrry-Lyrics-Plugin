@@ -49,7 +49,10 @@ internal class PlayerPageChromeIntegration(
         fun remove(root: View, state: ChromeState) {
             root.removeOnAttachStateChangeListener(state.attachListener)
             root.removeOnLayoutChangeListener(state.layoutListener)
-            state.tree?.takeIf { it.isAlive }?.removeOnPreDrawListener(state.preDrawListener)
+            state.tree?.takeIf { it.isAlive }?.let { observer ->
+                observer.removeOnPreDrawListener(state.preDrawListener)
+                observer.removeOnWindowFocusChangeListener(state.focusListener)
+            }
             if (root.foreground === state.foreground) root.foreground = state.originalForeground
             state.background?.let { layer ->
                 if (layer.outlineProvider === state.outlineProvider) {
@@ -80,11 +83,18 @@ internal class PlayerPageChromeIntegration(
             val alpha = if (showHandle) PlayerChromeGeometry.handleAlpha(state.expansion, fullscreen,
                 root.resources.configuration.screenWidthDp) else 0
             state.foreground.update(inset, alpha)
-            val radius = if (systemCorners && portrait) SystemWindowGeometry.topCornerRadius(root) else 0f
-            val bottomRadius = if (radius > 0f) SystemWindowGeometry.bottomCornerRadius(root) else 0f
+            val manageCorners = systemCorners && portrait
+            val systemTopRadius = if (manageCorners) SystemWindowGeometry.topCornerRadius(root) else 0f
+            val (radius, bottomRadius) = PlayerChromeGeometry.activeCornerRadii(
+                systemCorners = systemCorners,
+                portrait = portrait,
+                expansion = state.expansion,
+                hasWindowFocus = root.hasWindowFocus(),
+                systemTopRadius = systemTopRadius,
+            )
             state.page?.let { page ->
                 val background = page.background
-                if (radius > 0f && background is GradientDrawable) {
+                if (manageCorners && background is GradientDrawable) {
                     if (background !== state.pageBackground) {
                         state.originalPageBackground = background
                         state.pageBackground = background.constantState?.newDrawable(page.resources)?.mutate() as? GradientDrawable
@@ -102,15 +112,16 @@ internal class PlayerPageChromeIntegration(
                         }
                         if (page.background !== rounded) page.background = rounded
                     }
-                } else if (radius <= 0f && background === state.pageBackground && background != null) {
+                } else if (!manageCorners && background === state.pageBackground && background != null) {
                     page.background = state.originalPageBackground
                 }
             }
             val layer = state.background
             if (layer != null) {
-                if (radius > 0f) {
+                if (manageCorners) {
                     val currentPath = backgroundPath.get(layer)
                     if (currentPath !== state.path) state.originalPath = currentPath as? Path
+                    val hasCornerClip = radius > 0f || bottomRadius > 0f
                     if (state.outlineProvider.radius != radius || state.bottomRadius != bottomRadius || state.pathWidth != layer.width ||
                         state.pathHeight != layer.height || currentPath !== state.path) {
                         state.outlineProvider.radius = radius
@@ -118,14 +129,18 @@ internal class PlayerPageChromeIntegration(
                         state.outlineProvider.bottomRadius = bottomRadius
                         state.pathWidth = layer.width; state.pathHeight = layer.height
                         state.path.reset()
-                        state.path.addRoundRect(RectF(0f, 0f, layer.width.toFloat(), layer.height.toFloat()),
-                            floatArrayOf(radius, radius, radius, radius, bottomRadius, bottomRadius, bottomRadius, bottomRadius), Path.Direction.CW)
+                        if (hasCornerClip) {
+                            state.path.addRoundRect(RectF(0f, 0f, layer.width.toFloat(), layer.height.toFloat()),
+                                floatArrayOf(radius, radius, radius, radius, bottomRadius, bottomRadius, bottomRadius, bottomRadius), Path.Direction.CW)
+                        } else {
+                            state.path.addRect(0f, 0f, layer.width.toFloat(), layer.height.toFloat(), Path.Direction.CW)
+                        }
                         backgroundPath.set(layer, state.path)
                         layer.invalidateOutline(); layer.invalidate()
                         state.motion?.invalidateOutline()
                     }
                     if (layer.outlineProvider !== state.outlineProvider) layer.outlineProvider = state.outlineProvider
-                    if (!layer.clipToOutline) layer.clipToOutline = true
+                    if (layer.clipToOutline != hasCornerClip) layer.clipToOutline = hasCornerClip
                 } else {
                     if (backgroundPath.get(layer) === state.path) backgroundPath.set(layer, state.originalPath)
                     if (layer.outlineProvider === state.outlineProvider) {
@@ -153,15 +168,25 @@ internal class PlayerPageChromeIntegration(
             if (showHandle) root.foreground = state.foreground
             val refresh = { if (scope.isActive) update(root, state) }
             state.preDrawListener = ViewTreeObserver.OnPreDrawListener { refresh(); true }
+            state.focusListener = ViewTreeObserver.OnWindowFocusChangeListener { refresh() }
             fun listen() {
-                state.tree?.takeIf { it.isAlive }?.removeOnPreDrawListener(state.preDrawListener)
-                state.tree = root.viewTreeObserver.also { it.addOnPreDrawListener(state.preDrawListener) }
+                state.tree?.takeIf { it.isAlive }?.let { observer ->
+                    observer.removeOnPreDrawListener(state.preDrawListener)
+                    observer.removeOnWindowFocusChangeListener(state.focusListener)
+                }
+                state.tree = root.viewTreeObserver.also {
+                    it.addOnPreDrawListener(state.preDrawListener)
+                    it.addOnWindowFocusChangeListener(state.focusListener)
+                }
             }
             state.layoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refresh() }
             state.attachListener = object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(view: View) { listen(); refresh() }
                 override fun onViewDetachedFromWindow(view: View) {
-                    state.tree?.takeIf { it.isAlive }?.removeOnPreDrawListener(state.preDrawListener)
+                    state.tree?.takeIf { it.isAlive }?.let { observer ->
+                        observer.removeOnPreDrawListener(state.preDrawListener)
+                        observer.removeOnWindowFocusChangeListener(state.focusListener)
+                    }
                     state.tree = null
                 }
             }
@@ -221,16 +246,31 @@ internal class PlayerPageChromeIntegration(
                     if (system <= 0f) return
                     val view = param.args[0] as View
                     val outline = param.args[1] as android.graphics.Outline
-                    val radius = PlayerChromeGeometry.motionRadius(system, collapsedRadius.getFloat(native), motionProgress.getFloat(native))
+                    val state = installed[root]
+                    val (activeTop, _) = PlayerChromeGeometry.activeCornerRadii(
+                        systemCorners = systemCorners,
+                        portrait = true,
+                        expansion = state?.expansion ?: 1f,
+                        hasWindowFocus = root.hasWindowFocus(),
+                        systemTopRadius = system,
+                    )
+                    val radius = PlayerChromeGeometry.motionRadius(activeTop, collapsedRadius.getFloat(native), motionProgress.getFloat(native))
                     // Keep the provider's native type: AM casts it during every slide.
-                    // Only the upper corners follow the system; preserve native lower corners.
+                    // Only the upper corners follow the system while sliding; at full expansion / unfocused
+                    // keep upper corners square so notification-shade scaling never exposes black triangles.
                     if (Build.VERSION.SDK_INT >= 33) {
                         val bottom = outline.radius.coerceAtLeast(0f)
-                        val path = installed[root]?.motionPath ?: return
-                        path.reset()
-                        path.addRoundRect(RectF(0f, 0f, view.width.toFloat(), view.height.toFloat()),
-                            floatArrayOf(radius, radius, radius, radius, bottom, bottom, bottom, bottom), Path.Direction.CW)
-                        outline.setPath(path)
+                        if (radius <= 0f && bottom <= 0f) {
+                            outline.setRect(0, 0, view.width, view.height)
+                        } else {
+                            val path = state?.motionPath ?: return
+                            path.reset()
+                            path.addRoundRect(RectF(0f, 0f, view.width.toFloat(), view.height.toFloat()),
+                                floatArrayOf(radius, radius, radius, radius, bottom, bottom, bottom, bottom), Path.Direction.CW)
+                            outline.setPath(path)
+                        }
+                    } else if (radius <= 0f) {
+                        outline.setRect(0, 0, view.width, view.height)
                     } else {
                         outline.setRoundRect(0, 0, view.width, view.height + kotlin.math.ceil(radius).toInt(), radius)
                     }
@@ -280,6 +320,7 @@ internal class PlayerPageChromeIntegration(
         val decorPosition = IntArray(2)
         var tree: ViewTreeObserver? = null
         lateinit var preDrawListener: ViewTreeObserver.OnPreDrawListener
+        lateinit var focusListener: ViewTreeObserver.OnWindowFocusChangeListener
         lateinit var attachListener: View.OnAttachStateChangeListener
         lateinit var layoutListener: View.OnLayoutChangeListener
     }
@@ -350,7 +391,7 @@ private class PlayerPageOutlineProvider : ViewOutlineProvider() {
     var bottomRadius: Float = 0f
 
     override fun getOutline(view: View, outline: android.graphics.Outline) {
-        if (radius <= 0f || view.width <= 0 || view.height <= 0) {
+        if ((radius <= 0f && bottomRadius <= 0f) || view.width <= 0 || view.height <= 0) {
             outline.setRect(0, 0, view.width, view.height)
             return
         }

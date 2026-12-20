@@ -45,4 +45,20 @@ internal object LyricsSourceMenuPolicy {
         }
     }
     fun canAct(menuSongId: Long, currentSongId: Long?): Boolean = menuSongId > 0 && menuSongId == currentSongId
+
+    /**
+     * Keep the 4-tab picker clean on well-covered tracks, and surface LRCLIB whenever
+     * regular timed-lyrics coverage is scarce (<= 1 timed source across AM++ and the 3 Chinese sources).
+     */
+    fun shouldShowLrcLibFallback(
+        usingLrcLib: Boolean,
+        loadingSources: Boolean,
+        amHasTimed: Boolean,
+        thirdPartyTimedSources: Int,
+    ): Boolean {
+        if (usingLrcLib) return true
+        if (loadingSources) return false
+        val timedTotal = (if (amHasTimed) 1 else 0) + thirdPartyTimedSources.coerceAtLeast(0)
+        return timedTotal <= 1
+    }
 }

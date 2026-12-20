@@ -112,4 +112,16 @@ class LyricsSourceMenuPolicyTest {
         assertEquals(4, order.size)
         assertFalse(order.contains(LyricsSourceMenuPolicy.LRCLIB))
     }
+
+    @Test fun lrcLibFallbackSurfacesWhenTimedSourcesAreScarce() {
+        assertTrue(LyricsSourceMenuPolicy.shouldShowLrcLibFallback(usingLrcLib = true, loadingSources = true, amHasTimed = true, thirdPartyTimedSources = 3))
+        assertFalse(LyricsSourceMenuPolicy.shouldShowLrcLibFallback(usingLrcLib = false, loadingSources = true, amHasTimed = false, thirdPartyTimedSources = 0))
+        // Well-covered tracks (>= 2 timed sources) keep the 4-tab picker clean.
+        assertFalse(LyricsSourceMenuPolicy.shouldShowLrcLibFallback(usingLrcLib = false, loadingSources = false, amHasTimed = true, thirdPartyTimedSources = 1))
+        assertFalse(LyricsSourceMenuPolicy.shouldShowLrcLibFallback(usingLrcLib = false, loadingSources = false, amHasTimed = false, thirdPartyTimedSources = 2))
+        // Scarce timed coverage (<= 1 timed source across AM++ and Chinese sources) reveals LRCLIB.
+        assertTrue(LyricsSourceMenuPolicy.shouldShowLrcLibFallback(usingLrcLib = false, loadingSources = false, amHasTimed = true, thirdPartyTimedSources = 0))
+        assertTrue(LyricsSourceMenuPolicy.shouldShowLrcLibFallback(usingLrcLib = false, loadingSources = false, amHasTimed = false, thirdPartyTimedSources = 1))
+        assertTrue(LyricsSourceMenuPolicy.shouldShowLrcLibFallback(usingLrcLib = false, loadingSources = false, amHasTimed = false, thirdPartyTimedSources = 0))
+    }
 }

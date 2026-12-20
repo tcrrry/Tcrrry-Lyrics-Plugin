@@ -110,4 +110,26 @@ class OutputDeviceModelsTest {
         assertEquals(OutputDeviceIcon.WIRED, AudioOutputRouting.presentation(AudioOutputRoute(AudioOutputKind.HEADPHONES, "WH-1000XM5")).icon)
         assertEquals("USB DAC", AudioOutputRouting.presentation(AudioOutputRoute(AudioOutputKind.HEADPHONES, "USB DAC")).name)
     }
+
+    @Test fun outputLabelAnchorsToIconCenterRegardlessOfButtonHeightAndSupportsTwoLines() {
+        val density = 3f
+        // Two buttons whose 24dp route icon shares the exact same visual center Y=2220px,
+        // even though Lyrics button is 48dp (144px) tall and Queue button is 56dp (168px) tall with different padding.
+        val lyricsPlacement = AudioOutputLabelGeometry.place(
+            buttonLeft = 468, buttonTop = 2148, buttonWidth = 144, buttonHeight = 144,
+            paddingLeft = 0, paddingTop = 0, paddingRight = 0, paddingBottom = 0,
+            parentWidth = 1080, parentHeight = 2400, measuredLabelHeight = 84, density = density,
+        )
+        val queuePlacement = AudioOutputLabelGeometry.place(
+            buttonLeft = 468, buttonTop = 2136, buttonWidth = 144, buttonHeight = 168,
+            paddingLeft = 0, paddingTop = 0, paddingRight = 0, paddingBottom = 0,
+            parentWidth = 1080, parentHeight = 2400, measuredLabelHeight = 84, density = density,
+        )
+        assertEquals(lyricsPlacement.top, queuePlacement.top)
+        assertEquals(lyricsPlacement.left, queuePlacement.left)
+        // Icon center 2220 + 12dp (36px) + 2dp gap (6px) = 2262px (closer to icon than old bottom-3dp = 2283px)
+        assertEquals(2262, lyricsPlacement.top)
+        assertEquals(432, lyricsPlacement.width) // 144dp * 3
+        assertEquals(84, lyricsPlacement.height)
+    }
 }

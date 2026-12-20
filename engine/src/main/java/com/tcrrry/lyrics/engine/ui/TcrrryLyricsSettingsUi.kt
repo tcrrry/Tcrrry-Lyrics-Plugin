@@ -96,6 +96,7 @@ internal object TcrrryLyricsSettingsUi {
         var lrclibItems = emptyList<com.tcrrry.lyrics.sources.DirectLyricsRepository.Result>()
         var loadingLrclib = false
         var lrclibBrowseError: String? = null
+        var lrclibAutoSearchedSongId = 0L
         var loadingSources = false
         var browseTriggered = false
         var browseError: String? = null
@@ -805,17 +806,62 @@ internal object TcrrryLyricsSettingsUi {
                     val hostSnapshots = CurrentLyricsSourceStatus.availableHostSourcesProvider?.invoke(currentId).orEmpty()
                     val amHasTimed = hostSnapshots.any { !it.isUntimed }
                     val historyEntries = TcrrryLyricsHistory.entries(activity, currentId)
-                    val thirdPartyHasAny = LyricsSourceMenuPolicy.thirdPartySources.any { src ->
-                        mergeCandidates(src, historyEntries, discoveredBySource[src].orEmpty()).isNotEmpty()
+                    val thirdPartyTimedSources = LyricsSourceMenuPolicy.thirdPartySources.count { src ->
+                        mergeCandidates(src, historyEntries, discoveredBySource[src].orEmpty()).any { candidate ->
+                            com.tcrrry.lyrics.sources.DirectLyricsRepository.isConfidentTimedCandidate(candidate)
+                        }
                     }
-                    val allFourMissing = !loadingSources && !amHasTimed && !thirdPartyHasAny
+                    val showLrcLib = LyricsSourceMenuPolicy.shouldShowLrcLibFallback(
+                        usingLrcLib = usingLrcLib,
+                        loadingSources = loadingSources,
+                        amHasTimed = amHasTimed,
+                        thirdPartyTimedSources = thirdPartyTimedSources,
+                    )
 
-                    if (!usingLrcLib && !allFourMissing) {
+                    if (!showLrcLib) {
                         lrcLibSlot.visibility = View.GONE
                     } else {
                         lrcLibSlot.visibility = View.VISIBLE
                         val lrclibHistory = historyEntries.filter { it.source == LyricsSourceMenuPolicy.LRCLIB }
                         val mergedLrcLib = mergeCandidates(LyricsSourceMenuPolicy.LRCLIB, lrclibHistory, lrclibItems)
+                        if (ctrlActive &&
+                            !loadingLrclib &&
+                            mergedLrcLib.isEmpty() &&
+                            lrclibAutoSearchedSongId != currentId &&
+                            policy.lrclibFallbackEnabled(activity)
+                        ) {
+                            val reqId = currentId
+                            val track = CurrentLyricsSourceStatus.currentTrackProvider?.invoke(reqId)
+                            val queryTitle = track?.title?.takeIf(String::isNotBlank) ?: currentSong?.title.orEmpty()
+                            val queryArtist = track?.artist?.takeIf(String::isNotBlank) ?: currentSong?.artist.orEmpty()
+                            if (queryTitle.isNotBlank()) {
+                                lrclibAutoSearchedSongId = reqId
+                                loadingLrclib = true
+                                lrclibBrowseError = null
+                                browseWorker.execute {
+                                    val list = runCatching {
+                                        com.tcrrry.lyrics.sources.DirectLyricsRepository().browseLrcLib(
+                                            track = queryTitle,
+                                            artist = queryArtist,
+                                            album = track?.album.orEmpty(),
+                                            expectedDurationMs = track?.durationMs ?: 0L,
+                                            limit = 5,
+                                        )
+                                    }
+                                    uiHandler.post {
+                                        if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed || currentId != reqId) return@post
+                                        loadingLrclib = false
+                                        list.onSuccess {
+                                            lrclibItems = it
+                                            if (it.isEmpty()) lrclibBrowseError = "暂无结果"
+                                        }.onFailure { err ->
+                                            lrclibBrowseError = err.message?.take(60) ?: "检索失败"
+                                        }
+                                        redraw()
+                                    }
+                                }
+                            }
+                        }
                         val lrcCard = LinearLayout(activity).apply {
                             orientation = LinearLayout.VERTICAL
                             setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
@@ -2796,12 +2842,16 @@ internal object TcrrryLyricsSettingsUi {
             coordinator.updateKifraneiConfig(activity) { copy(systemCorners = enabled) }
         }
         body.addView(systemCornersToggle, fullMargin(activity, 10))
-        if (chromeYielded) {
-            body.addView(
-                label(activity, "独立版 K 插件已接管播放页顶部把手/圆角，已自动让位", 12f, colors.secondary),
-                fullMargin(activity, 4),
-            )
-        }
+        body.addView(
+            label(
+                activity,
+                if (chromeYielded) "独立版 K 插件已接管播放页顶部把手/圆角，已自动让位"
+                else "滑动切换时贴合屏幕顶部圆角；全屏静止与下拉通知栏/多任务缩放时自动铺满四角，避免四边黑角",
+                12f,
+                colors.secondary,
+            ),
+            fullMargin(activity, 4),
+        )
 
         val volumeYielded = initialSnap.isYielded(dev.kifranei.ampp.media.KifraneiCapability.VOLUME_BAR)
         volumeBarToggle = binaryChoice(

@@ -483,4 +483,68 @@ class SingPortTest {
             advWithLocal.map { it.fileName }
         )
     }
+
+    @Test
+    fun wsaHoudiniProcessPinsArm64AndForcesCpuOnlyBackendChain() {
+        val abiFromPrimary = SingDeviceProfile.detectProcessAbi(
+            primaryCpuAbi = "arm64-v8a",
+            nativeLibraryDir = "/data/app/~~abc/com.apple.android.music/lib/arm64",
+            osArch = "x86_64",
+            supportedAbis = listOf("x86_64", "arm64-v8a", "x86", "armeabi-v7a"),
+        )
+        assertEquals("arm64-v8a", abiFromPrimary)
+
+        val abiFromNativeDir = SingDeviceProfile.detectProcessAbi(
+            primaryCpuAbi = null,
+            nativeLibraryDir = "/data/app/~~abc/com.apple.android.music/lib/arm64",
+            osArch = "x86_64",
+            supportedAbis = listOf("x86_64", "arm64-v8a"),
+        )
+        assertEquals("arm64-v8a", abiFromNativeDir)
+
+        val wsaProfile = SingDeviceProfile.classify(
+            socModel = "",
+            board = "windows",
+            hardware = "windows_x86_64 Subsystem for Android(TM)",
+            supportedAbis = listOf(abiFromPrimary),
+            cpuCores = 8,
+            nativeBridgeActive = true,
+        )
+        assertEquals("arm64-v8a", wsaProfile.primaryAbi)
+        assertEquals(listOf("arm64-v8a"), wsaProfile.supportedAbis)
+        assertTrue(wsaProfile.isEmulatedOrTranslated)
+        assertFalse(wsaProfile.supportsQnnHtp)
+        assertFalse(wsaProfile.supportsMediaTekApu)
+        assertEquals("arm64-v8a", SingRuntimeManager.resolveSupportedAbi(wsaProfile))
+
+        val mnnVersion = SingModelVersion(
+            precision = "fp16",
+            fileName = "UVR-MDX-NET-Inst_HQ_3_fp16.mnn",
+            format = "mnn",
+            sizeBytes = 100L,
+            sha256 = "",
+            description = "mnn",
+        )
+        assertEquals(
+            listOf(SingBackendPlanner.ProviderAttempt.MNN_CPU),
+            SingBackendPlanner.planFallbackChain(SingConfig.HardwareTarget.AUTO, mnnVersion, wsaProfile)
+        )
+        assertEquals(
+            listOf(SingBackendPlanner.ProviderAttempt.MNN_CPU),
+            SingBackendPlanner.planFallbackChain(SingConfig.HardwareTarget.GPU, mnnVersion, wsaProfile)
+        )
+
+        val onnxFp32 = SingModelVersion(
+            precision = "fp32",
+            fileName = "UVR-MDX-NET-Voc_FT.onnx",
+            format = "onnx",
+            sizeBytes = 100L,
+            sha256 = "",
+            description = "onnx",
+        )
+        assertEquals(
+            listOf(SingBackendPlanner.ProviderAttempt.ORT_XNNPACK, SingBackendPlanner.ProviderAttempt.ORT_CPU),
+            SingBackendPlanner.planFallbackChain(SingConfig.HardwareTarget.AUTO, onnxFp32, wsaProfile)
+        )
+    }
 }

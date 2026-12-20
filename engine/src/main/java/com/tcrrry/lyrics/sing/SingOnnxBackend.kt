@@ -57,6 +57,9 @@ object SingBackendPlanner {
             return listOf(ProviderAttempt.NATIVE_VINET)
         }
         if (version.isMnn) {
+            if (profile.isEmulatedOrTranslated) {
+                return listOf(ProviderAttempt.MNN_CPU)
+            }
             return when (target) {
                 SingConfig.HardwareTarget.NPU -> if (profile.supportsMediaTekApu) {
                     listOf(
@@ -106,6 +109,13 @@ object SingBackendPlanner {
 
         // ONNX model: build safe hardware-to-CPU fallback chain.
         val isFp32 = version.precision.equals("fp32", ignoreCase = true)
+        if (profile.isEmulatedOrTranslated) {
+            return if (isFp32) {
+                listOf(ProviderAttempt.ORT_XNNPACK, ProviderAttempt.ORT_CPU)
+            } else {
+                listOf(ProviderAttempt.ORT_CPU)
+            }
+        }
         val allowQnn = profile.supportsQnnHtp && (
             target == SingConfig.HardwareTarget.AUTO || target == SingConfig.HardwareTarget.NPU
         )

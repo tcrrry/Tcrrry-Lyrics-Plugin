@@ -4,9 +4,9 @@
   "id": "com.tcrrry.lyrics",
   "name": "Tcrrry 歌词增强",
   "author": "Tcrrry",
-  "versionName": "1.5.0",
-  "versionCode": 196,
+  "versionName": "1.5.1",
+  "versionCode": 197,
   "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
   "minAndroidApi": 31,
-  "description": "基于 AM++ SDK v2 与 Apple Music 7.1.0（1635）；修复后台返回歌词与歌曲不同步及视图回退、消除播放页切换与歌词菜单瞬时卡顿、修复平板切歌封面糊图，并包含内置实时人声分离（Sing）与 LrcLib 兜底。"
+  "description": "基于 AM++ SDK v2 与 Apple Music 7.1.0（1635）；修复冷门专辑歌词误匹配与评分门槛 LrcLib 智能兜底、修复 WSA/转译环境人声分离闪退与启动死循环、修复底部设备名跳动并支持两行显示，以及修复下拉通知栏缩放时的播放页四角黑块。"
 }

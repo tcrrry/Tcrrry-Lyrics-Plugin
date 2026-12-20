@@ -64,7 +64,8 @@ internal class SingController(
     }
 
     private val configStore = SingConfigStore(runtime.dataDirectory)
-    val deviceProfile: SingDeviceProfile = SingDeviceProfile.detect()
+    private val nativeInitLockFile = File(runtime.dataDirectory, "sing-native-init.lock")
+    val deviceProfile: SingDeviceProfile = SingDeviceProfile.detect(runtime.application)
     private val siblingCacheDir: File? =
         runtime.cacheDirectory?.parentFile?.let { File(it, ExternalSingConflictGuard.AUDIO_ENHANCER_PLUGIN_ID) }
     val runtimeManager: SingRuntimeManager = SingRuntimeManager(
@@ -173,8 +174,14 @@ internal class SingController(
             autoDisableDueToConflict()
         }
 
-        // Warm up backend asynchronously ONLY if a verified model is already present locally.
-        if (resolveConfiguredVersion(config)?.let { modelManager.isReady(it.second) } == true) {
+        // Warm up backend asynchronously ONLY if a verified model is already present locally
+        // and the previous process did not crash natively while loading Sing.
+        if (nativeInitLockFile.isFile) {
+            val crashedModel = runCatching { nativeInitLockFile.readText().trim() }.getOrDefault("")
+            runCatching { nativeInitLockFile.delete() }
+            lastError = "上次加载人声分离引擎${if (crashedModel.isNotBlank()) "（$crashedModel）" else ""}发生底层异常退出，已暂停启动自动加载以防止闪退；请在设置中重新下载或手动重试"
+            runtime.log("Sing 检测到上次原生加载崩溃锁，已跳过本次启动自动预加载: $crashedModel", null)
+        } else if (resolveConfiguredVersion(config)?.let { modelManager.isReady(it.second) } == true) {
             scheduleBackendInit()
         }
         publishState()
@@ -686,6 +693,10 @@ internal class SingController(
 
         initExecutor.execute {
             if (closed || !moduleEnabled || gen != initGeneration.get()) return@execute
+            runCatching {
+                nativeInitLockFile.parentFile?.mkdirs()
+                nativeInitLockFile.writeText("${entry.id}:${version.fileName}:${deviceProfile.primaryAbi}")
+            }
             try {
                 val file = modelManager.modelFile(version)
                 val backend = backendFactory.createBackend(entry, version, file, snapConfig)
@@ -712,6 +723,8 @@ internal class SingController(
                 lastError = "推理引擎初始化失败：${t.message ?: t.javaClass.simpleName}（不影响正常播放）"
                 runtime.log("Sing 推理后端初始化失败", t)
                 publishState()
+            } finally {
+                runCatching { nativeInitLockFile.delete() }
             }
         }
     }

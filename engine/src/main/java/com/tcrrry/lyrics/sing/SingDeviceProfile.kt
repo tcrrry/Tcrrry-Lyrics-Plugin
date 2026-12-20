@@ -5,6 +5,7 @@
  */
 package com.tcrrry.lyrics.sing
 
+import android.content.Context
 import android.os.Build
 import java.io.File
 
@@ -27,7 +28,8 @@ data class SingDeviceProfile @JvmOverloads constructor(
     val apuArch: String? = null,
     val gpuArch: String? = null,
     val supportsMediaTekApu: Boolean = false,
-    val isAllBigCore: Boolean = false
+    val isAllBigCore: Boolean = false,
+    val isEmulatedOrTranslated: Boolean = false
 ) {
     val recommendedOnnxPrecision: String
         get() = when {
@@ -52,6 +54,8 @@ data class SingDeviceProfile @JvmOverloads constructor(
                 append(gpuArch ?: "GPU")
                 append(" / ")
                 append(apuArch ?: "APU")
+            } else if (isEmulatedOrTranslated) {
+                append(" · 转译/模拟器 (CPU 安全模式)")
             } else if (isQualcomm) {
                 append(" · Qualcomm (GPU/CPU)")
             } else if (isMediaTek) {
@@ -130,7 +134,43 @@ data class SingDeviceProfile @JvmOverloads constructor(
         private val FP16_HEXAGON_ARCHS = setOf("V73", "V75", "V79", "V81")
 
         @JvmStatic
-        fun detect(): SingDeviceProfile {
+        fun detectProcessAbi(
+            primaryCpuAbi: String? = null,
+            nativeLibraryDir: String? = null,
+            osArch: String? = null,
+            supportedAbis: List<String> = emptyList(),
+        ): String {
+            fun normalizeAbi(raw: String?): String? = when (raw?.trim()?.lowercase()) {
+                "arm64-v8a", "arm64", "aarch64" -> "arm64-v8a"
+                "armeabi-v7a", "armeabi", "arm", "armv7l", "armv8l" -> "armeabi-v7a"
+                "x86_64", "amd64" -> "x86_64"
+                "x86", "i386", "i686" -> "x86"
+                else -> null
+            }
+            normalizeAbi(primaryCpuAbi)?.let { return it }
+            if (!nativeLibraryDir.isNullOrBlank()) {
+                val lower = nativeLibraryDir.replace('\\', '/').lowercase()
+                when {
+                    lower.endsWith("/arm64") || lower.contains("/arm64-v8a") -> return "arm64-v8a"
+                    lower.endsWith("/x86_64") || lower.contains("/x86_64") -> return "x86_64"
+                    lower.endsWith("/arm") || lower.contains("/armeabi-v7a") -> return "armeabi-v7a"
+                    lower.endsWith("/x86") || lower.contains("/x86/") -> return "x86"
+                }
+            }
+            normalizeAbi(osArch)?.let { return it }
+            return supportedAbis.firstOrNull { normalizeAbi(it) != null }?.let(::normalizeAbi) ?: "arm64-v8a"
+        }
+
+        private fun readSystemProperty(key: String): String = try {
+            val sp = Class.forName("android.os.SystemProperties")
+            sp.getMethod("get", String::class.java, String::class.java).invoke(null, key, "") as? String ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+
+        @JvmStatic
+        @JvmOverloads
+        fun detect(context: Context? = null): SingDeviceProfile {
             val socModel = try {
                 if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else ""
             } catch (_: Throwable) {
@@ -143,11 +183,33 @@ data class SingDeviceProfile @JvmOverloads constructor(
             }
             val board = try { Build.BOARD ?: "" } catch (_: Throwable) { "" }
             val hardware = try { Build.HARDWARE ?: "" } catch (_: Throwable) { "" }
-            val abis = try {
+            val model = try { Build.MODEL ?: "" } catch (_: Throwable) { "" }
+            val device = try { Build.DEVICE ?: "" } catch (_: Throwable) { "" }
+            val deviceAbis = try {
                 Build.SUPPORTED_ABIS?.toList().orEmpty()
             } catch (_: Throwable) {
                 emptyList()
             }
+            val appInfo = try { context?.applicationInfo } catch (_: Throwable) { null }
+            val appPrimaryAbi = try {
+                appInfo?.javaClass?.getField("primaryCpuAbi")?.get(appInfo) as? String
+            } catch (_: Throwable) {
+                null
+            }
+            val nativeLibDir = try { appInfo?.nativeLibraryDir } catch (_: Throwable) { null }
+            val osArch = try { System.getProperty("os.arch") } catch (_: Throwable) { null }
+            val nativeBridge = readSystemProperty("ro.dalvik.vm.native.bridge")
+            val processAbi = detectProcessAbi(
+                primaryCpuAbi = appPrimaryAbi,
+                nativeLibraryDir = nativeLibDir,
+                osArch = osArch,
+                supportedAbis = deviceAbis,
+            )
+            // Pin the running process ABI exclusively so Houdini/WSA arm64 processes
+            // never download or dlopen x86_64 native libraries.
+            val effectiveAbis = listOf(processAbi)
+            val translatedByAbi = processAbi.startsWith("arm") && deviceAbis.firstOrNull()?.startsWith("x86") == true
+            val bridgeActive = nativeBridge.isNotBlank() && nativeBridge != "0"
             val socId = readSysFile("/sys/devices/soc0/soc_id")
             val cpuInfo = readSysFile("/proc/cpuinfo", maxBytes = 8192)
             val cpu7MaxKhz = readSysFile("/sys/devices/system/cpu/cpu7/cpufreq/cpuinfo_max_freq")
@@ -157,12 +219,13 @@ data class SingDeviceProfile @JvmOverloads constructor(
                 socModel = socModel,
                 socManufacturer = socManufacturer,
                 board = board,
-                hardware = hardware,
+                hardware = listOf(hardware, model, device).filter(String::isNotBlank).joinToString(" "),
                 cpuInfo = cpuInfo,
                 socId = socId,
-                supportedAbis = abis,
+                supportedAbis = effectiveAbis,
                 cpuCores = cores,
-                primeMaxFreqKhz = cpu7MaxKhz
+                primeMaxFreqKhz = cpu7MaxKhz,
+                nativeBridgeActive = translatedByAbi || bridgeActive,
             )
         }
 
@@ -180,7 +243,8 @@ data class SingDeviceProfile @JvmOverloads constructor(
             socId: String = "",
             supportedAbis: List<String> = listOf("arm64-v8a"),
             cpuCores: Int = 8,
-            primeMaxFreqKhz: Long = 0L
+            primeMaxFreqKhz: Long = 0L,
+            nativeBridgeActive: Boolean = false
         ): SingDeviceProfile {
             val abis = supportedAbis.ifEmpty { listOf("arm64-v8a") }
             val primaryAbi = abis.first()
@@ -189,6 +253,15 @@ data class SingDeviceProfile @JvmOverloads constructor(
             val combined = listOf(socModel, socManufacturer, board, hardware, cpuInfo)
                 .joinToString(" ")
                 .uppercase()
+            val isEmulatedOrTranslated = nativeBridgeActive ||
+                combined.contains("WINDOWS_X86") ||
+                combined.contains("SUBSYSTEM FOR ANDROID") ||
+                combined.contains("HOUDINI") ||
+                combined.contains("NDK_TRANSLATION") ||
+                combined.contains("GOLDFISH") ||
+                combined.contains("RANCHU") ||
+                hardware.trim().equals("windows", ignoreCase = true) ||
+                board.trim().equals("windows", ignoreCase = true)
 
             var matchedSoc: String? = null
             var hexagonArch: String? = null
@@ -243,9 +316,9 @@ data class SingDeviceProfile @JvmOverloads constructor(
             val apuArch = matchedMtkSpec?.apuArch
             val gpuArch = matchedMtkSpec?.gpuArch
             val isAllBigCore = matchedMtkSpec?.isAllBigCore == true
-            val supportsQnnHtp = isArm64 && isQualcomm && hexagonArch != null
+            val supportsQnnHtp = !isEmulatedOrTranslated && isArm64 && isQualcomm && hexagonArch != null
             val supportsHtpFp16 = supportsQnnHtp && hexagonArch in FP16_HEXAGON_ARCHS
-            val supportsMediaTekApu = isArm64 && isMediaTek && apuArch != null
+            val supportsMediaTekApu = !isEmulatedOrTranslated && isArm64 && isMediaTek && apuArch != null
             val displaySoc = when {
                 socModel.isNotBlank() -> socModel.trim()
                 matchedSoc != null -> matchedSoc
@@ -279,7 +352,8 @@ data class SingDeviceProfile @JvmOverloads constructor(
                 apuArch = apuArch,
                 gpuArch = gpuArch,
                 supportsMediaTekApu = supportsMediaTekApu,
-                isAllBigCore = isAllBigCore
+                isAllBigCore = isAllBigCore,
+                isEmulatedOrTranslated = isEmulatedOrTranslated
             )
         }
 

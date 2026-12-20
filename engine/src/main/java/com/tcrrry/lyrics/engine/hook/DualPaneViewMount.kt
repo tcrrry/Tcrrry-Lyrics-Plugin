@@ -329,15 +329,25 @@ internal object ConstraintLayoutPane {
         )
         if (barrierId == 0) return null
         val nativeSizeByArtwork = WeakHashMap<View, Int>()
+        val lastParentWidthByArtwork = WeakHashMap<View, Int>()
         fun apply(): Boolean {
             if (!TabletModeQualifier.isEligible(playerRoot.context)) return true
             val artwork = playerHost.findViewById<View>(artworkId) ?: return false
             val barrier = playerHost.findViewById<View>(barrierId) ?: return false
             val parent = artwork.parent as? ViewGroup ?: return false
             if (parent.width <= 0 || parent.height <= 0 || artwork.width <= 0) return false
-            val nativeSizePx = nativeSizeByArtwork[artwork]
-                ?: artwork.width.takeIf { it > 0 }?.also { nativeSizeByArtwork[artwork] = it }
-                ?: return false
+            val prevParentWidth = lastParentWidthByArtwork[artwork]
+            if (prevParentWidth != null && prevParentWidth != parent.width) {
+                nativeSizeByArtwork.remove(artwork)
+            }
+            lastParentWidthByArtwork[artwork] = parent.width
+            val cachedSize = nativeSizeByArtwork[artwork]
+            val nativeSizePx = if (cachedSize != null && artwork.width <= cachedSize) {
+                cachedSize
+            } else {
+                artwork.width.also { nativeSizeByArtwork[artwork] = it }
+            }
+            if (nativeSizePx <= 0) return false
             val hostLocation = IntArray(2)
             val windowRootLocation = IntArray(2)
             val artworkLocation = IntArray(2)

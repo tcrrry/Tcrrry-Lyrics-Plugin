@@ -29,6 +29,24 @@ internal class PlayerBackgroundRecovery(private val build: TargetBuild) {
         val fade = PluginProfiles.field("player-background-fade")
         val pending = WeakHashMap<View, Boolean>()
         val scope = PluginScope()
+        val imageResName = names.getString("imageId")
+        val backgroundResName = names.getString("backgroundId")
+        val cachedImageId = java.util.concurrent.atomic.AtomicInteger(0)
+        val cachedBackgroundId = java.util.concurrent.atomic.AtomicInteger(0)
+        fun resolveImageId(view: View): Int {
+            val cached = cachedImageId.get()
+            if (cached != 0) return cached
+            val resolved = view.resources.getIdentifier(imageResName, "id", build.packageName)
+            if (resolved != 0) cachedImageId.set(resolved)
+            return resolved
+        }
+        fun resolveBackgroundId(view: View): Int {
+            val cached = cachedBackgroundId.get()
+            if (cached != 0) return cached
+            val resolved = view.resources.getIdentifier(backgroundResName, "id", build.packageName)
+            if (resolved != 0) cachedBackgroundId.set(resolved)
+            return resolved
+        }
         fun usable(bitmap: Bitmap?) = bitmap?.takeUnless(Bitmap::isRecycled)
         fun clear(view: View) {
             shader.set(view, null); previousShader.set(view, null); derived.set(view, null)
@@ -39,7 +57,7 @@ internal class PlayerBackgroundRecovery(private val build: TargetBuild) {
             if (!view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return
             // The foreground bitmap belongs to the current song even if an old loader's
             // cleared callback has emptied the background source after recreation.
-            val image = root?.findViewById<ImageView>(root.resources.getIdentifier(names.getString("imageId"), "id", build.packageName))
+            val image = root?.findViewById<ImageView>(resolveImageId(root))
             val foreground = (image?.drawable as? BitmapDrawable)?.bitmap
             val current = usable(source.get(view) as? Bitmap)
             fun picture(bitmap: Bitmap?) = usable(bitmap)?.takeIf { it.width > 1 && it.height > 1 }
@@ -75,7 +93,7 @@ internal class PlayerBackgroundRecovery(private val build: TargetBuild) {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val root = getView.invoke(param.thisObject) as? View ?: return
-                    val backgroundId = root.resources.getIdentifier(names.getString("backgroundId"), "id", build.packageName)
+                    val backgroundId = resolveBackgroundId(root)
                     val view = root.findViewById<View>(backgroundId) ?: return
                     root.post { if (scope.isActive) restore(view, root) }
                 }
@@ -84,9 +102,12 @@ internal class PlayerBackgroundRecovery(private val build: TargetBuild) {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val image = param.thisObject as? ImageView ?: return
-                    if (image.id != image.resources.getIdentifier(names.getString("imageId"), "id", build.packageName)) return
+                    if (image.id == View.NO_ID) return
+                    val targetImageId = resolveImageId(image)
+                    if (targetImageId == 0 || image.id != targetImageId) return
                     val root = image.rootView
-                    val backgroundId = root.resources.getIdentifier(names.getString("backgroundId"), "id", build.packageName)
+                    val backgroundId = resolveBackgroundId(root)
+                    if (backgroundId == 0) return
                     val view = root.findViewById<View>(backgroundId) ?: return
                     image.post { if (scope.isActive) restore(view, root) }
                 }

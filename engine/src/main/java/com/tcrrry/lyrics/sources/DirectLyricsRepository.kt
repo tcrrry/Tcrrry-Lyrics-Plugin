@@ -2790,6 +2790,6 @@ class DirectLyricsRepository @JvmOverloads constructor(
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
         private const val LRCLIB_BASE = "https://lrclib.net"
-        private const val LRCLIB_USER_AGENT = "Tcrrry-Lyrics-Plugin/1.4.9 (https://github.com/tcrrry)"
+        private const val LRCLIB_USER_AGENT = "Tcrrry-Lyrics-Plugin/1.5.0 (https://github.com/tcrrry)"
     }
 }

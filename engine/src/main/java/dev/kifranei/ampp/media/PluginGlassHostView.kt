@@ -28,18 +28,26 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /** Owns only module AndroidX objects. Never reads the host application's AndroidX owners. */
-class PluginGlassHostView(context: Context, bleedDp: Int = 32) : FrameLayout(context) {
+class PluginGlassHostView(
+    context: Context,
+    bleedDp: Int = 32,
+    private val reusable: Boolean = false,
+) : FrameLayout(context) {
     // Keep layout/hit bounds unchanged while giving Compose's RenderNode room for
     // the reference lens expansion and its shadow on every side.
     private val bleed = (bleedDp * resources.displayMetrics.density).roundToInt()
     private var owner = Owner()
     private var compositionScope: CoroutineScope? = null
     private var recomposer: Recomposer? = null
+    private var disposed = false
     val compose = ComposeView(context).apply {
         clipChildren = false
         clipToPadding = false
         id = View.generateViewId()
-        setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
+        setViewCompositionStrategy(
+            if (reusable) ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed
+            else ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool,
+        )
     }
 
     /** Fade the expanded drawing bounds, including shadows, without clipping to the hit bounds. */
@@ -83,6 +91,10 @@ class PluginGlassHostView(context: Context, bleedDp: Int = 32) : FrameLayout(con
     }
 
     override fun onAttachedToWindow() {
+        if (disposed) {
+            super.onAttachedToWindow()
+            return
+        }
         if (owner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
             owner = Owner()
             bindOwners()
@@ -90,28 +102,51 @@ class PluginGlassHostView(context: Context, bleedDp: Int = 32) : FrameLayout(con
         owner.registry.currentState = Lifecycle.State.RESUMED
         // WindowRecomposer searches the host's content root, whose obfuscated AndroidX
         // owners cannot satisfy our module's types. Keep recomposition inside this island.
-        val context = AndroidUiDispatcher.CurrentThread
-        val ownRecomposer = Recomposer(context).also { recomposer = it }
-        compositionScope = CoroutineScope(context + SupervisorJob()).also { scope ->
-            scope.launch { ownRecomposer.runRecomposeAndApplyChanges() }
+        if (recomposer == null) {
+            val context = AndroidUiDispatcher.CurrentThread
+            val ownRecomposer = Recomposer(context).also { recomposer = it }
+            compositionScope = CoroutineScope(context + SupervisorJob()).also { scope ->
+                scope.launch { ownRecomposer.runRecomposeAndApplyChanges() }
+            }
+            compose.setParentCompositionContext(ownRecomposer)
         }
-        compose.setParentCompositionContext(ownRecomposer)
         super.onAttachedToWindow()
     }
 
     fun foreground(active: Boolean) {
-        if (owner.lifecycle.currentState != Lifecycle.State.DESTROYED) {
+        if (!disposed && owner.lifecycle.currentState != Lifecycle.State.DESTROYED) {
             owner.registry.currentState = if (active) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
         }
     }
 
-    override fun onDetachedFromWindow() {
+    fun dispose() {
+        if (disposed) return
+        disposed = true
         compose.disposeComposition()
         recomposer?.cancel()
         compositionScope?.cancel()
         recomposer = null
         compositionScope = null
-        owner.registry.currentState = Lifecycle.State.DESTROYED
+        if (owner.lifecycle.currentState != Lifecycle.State.DESTROYED) {
+            owner.registry.currentState = Lifecycle.State.DESTROYED
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        if (reusable && !disposed) {
+            if (owner.lifecycle.currentState != Lifecycle.State.DESTROYED) {
+                owner.registry.currentState = Lifecycle.State.CREATED
+            }
+        } else {
+            compose.disposeComposition()
+            recomposer?.cancel()
+            compositionScope?.cancel()
+            recomposer = null
+            compositionScope = null
+            if (owner.lifecycle.currentState != Lifecycle.State.DESTROYED) {
+                owner.registry.currentState = Lifecycle.State.DESTROYED
+            }
+        }
         super.onDetachedFromWindow()
     }
 

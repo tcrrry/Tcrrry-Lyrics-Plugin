@@ -24,6 +24,9 @@ class DialogWindowBackdrop(
     private val activity: Activity,
     private val consumer: View,
     private val live: Boolean = false,
+    private val maxBufferDim: Float = 720f,
+    private val liveIntervalMs: Long = 100L,
+    private val reusable: Boolean = false,
 ) : Backdrop, AutoCloseable {
     private val source = activity.window.decorView
     private val main = Handler(Looper.getMainLooper())
@@ -31,7 +34,7 @@ class DialogWindowBackdrop(
     private val sourceHeight = source.height.also { check(it > 0) }
     // Blur does not need a full-resolution background. Two buffers keep PixelCopy
     // from writing into the bitmap currently presented by Compose.
-    private val scale = if (live) minOf(1f, 720f / maxOf(sourceWidth, sourceHeight)) else 1f
+    private val scale = if (live) minOf(1f, maxBufferDim.coerceAtLeast(120f) / maxOf(sourceWidth, sourceHeight)) else 1f
     private val bitmaps = Array(if (live) 2 else 1) {
         Bitmap.createBitmap((sourceWidth * scale).toInt().coerceAtLeast(1),
             (sourceHeight * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
@@ -39,14 +42,18 @@ class DialogWindowBackdrop(
     private var front = -1
     private var image by mutableStateOf<ImageBitmap?>(null)
     private var closed = false
+    private var paused = false
     private var copying = false
     private var frames = 0
     private var failures = 0
     private val sourcePosition = IntArray(2)
     private val targetPosition = IntArray(2)
     private val position = WindowBackdropPosition()
+    val sourceWidthPx: Int get() = sourceWidth
+    val sourceHeightPx: Int get() = sourceHeight
+    val isClosed: Boolean get() = closed
     private val frame = Runnable {
-        if (!closed && consumer.isAttachedToWindow && source.isAttachedToWindow &&
+        if (!closed && !paused && consumer.isAttachedToWindow && source.isAttachedToWindow &&
             !activity.isFinishing && !activity.isDestroyed) {
             requestCopy { success ->
                 if (!success && ++failures == 3) MediaRuntime.log("dialog_backdrop: live window copy temporarily unavailable")
@@ -55,17 +62,43 @@ class DialogWindowBackdrop(
         }
     }
     private val attached = object : View.OnAttachStateChangeListener {
-        override fun onViewAttachedToWindow(view: View) { schedule() }
-        override fun onViewDetachedFromWindow(view: View) { close() }
+        override fun onViewAttachedToWindow(view: View) {
+            if (!closed) {
+                paused = false
+                schedule()
+            }
+        }
+        override fun onViewDetachedFromWindow(view: View) {
+            if (reusable) pause() else close()
+        }
     }
     override val isCoordinatesDependent = true
 
     init { if (live) consumer.addOnAttachStateChangeListener(attached) }
 
+    fun pause() {
+        paused = true
+        main.removeCallbacks(frame)
+    }
+
     fun capture(ready: (Boolean) -> Unit) {
-        check(!closed && !copying)
+        if (reusable) {
+            if (closed) {
+                ready(false)
+                return
+            }
+            paused = false
+            if (copying) {
+                ready(image != null)
+                return
+            }
+        } else {
+            check(!closed && !copying)
+        }
         requestCopy { success ->
-            if (!success) close()
+            if (!success && (!reusable || frames == 0)) {
+                if (!reusable) close()
+            }
             ready(success)
             schedule()
         }
@@ -88,9 +121,9 @@ class DialogWindowBackdrop(
     }
 
     private fun schedule() {
-        if (!live || closed || copying || !consumer.isAttachedToWindow) return
+        if (!live || closed || paused || copying || !consumer.isAttachedToWindow) return
         main.removeCallbacks(frame)
-        main.postDelayed(frame, 100L)
+        main.postDelayed(frame, liveIntervalMs.coerceAtLeast(50L))
     }
 
     private fun requestCopy(ready: (Boolean) -> Unit) {

@@ -48,15 +48,32 @@ class LyricsPlugin : AmppPlugin() {
             context.log(line, null)
             PluginDiagnosticLog.record(line)
         }
-        requireActive("曲目信息",AppleMusicCurrentSongIdentityTarget(resolver,currentSong).install())
+        val identityTarget = AppleMusicCurrentSongIdentityTarget(resolver, currentSong)
+        requireActive("曲目信息", identityTarget.install())
         CurrentLyricsSourceStatus.currentSongProvider = { currentSong.current()?.details }
         CurrentLyricsSourceStatus.songChangeSubscriptionInstaller = { listener ->
             currentSong.addListener { cur -> listener(cur?.details) }
         }
         NativeLyricsSourceMenu.install(context.hostClassLoader,{currentSong.current()?.details?.appleMusicId},::openSettings,build)
-        val lyricKt = PluginLyricKtBridge(currentSong, config).takeIf { it.install() }
+        val lyricKt = PluginLyricKtBridge(currentSong, config).takeIf { it.install() }?.also {
+            it.reconcileSong = identityTarget::reconcile
+            it.fragmentSongId = identityTarget::fragmentItemId
+        }
         if (host1629 && lyricKt == null) throw PluginUnsupportedException("Apple Music ${context.hostVersionCode} 的 LyricKt 歌词桥未加载")
-        requireActive("歌词匹配",AppleMusicCustomLyricsTarget(context.application,config,resolver,currentSong,automatic,lyricKt).install())
+        requireActive(
+            "歌词匹配",
+            AppleMusicCustomLyricsTarget(
+                context.application,
+                config,
+                resolver,
+                currentSong,
+                automatic,
+                lyricKt,
+                reconcileSong = identityTarget::reconcile,
+                metadataType = identityTarget.metadataType,
+                converterMethod = identityTarget.converterMethod,
+            ).install(),
+        )
         val glowForegroundField = when (context.hostVersionCode) {
             1622L -> "Y"
             1626L -> "X"

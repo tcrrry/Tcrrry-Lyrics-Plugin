@@ -55,8 +55,11 @@ internal class PluginLyricKtBridge(
     private var closed = false
     @Volatile internal var shouldHoldNativeWhileLoading: ((Long) -> Boolean)? = null
     @Volatile internal var documentOverride: ((Long, String) -> String)? = null
+    @Volatile internal var reconcileSong: ((Any) -> Long?)? = null
+    @Volatile internal var fragmentSongId: ((Any) -> Long?)? = null
     private var latestReadyDocument: Document? = null
     private var waitingSongId: Long? = null
+    private var releasedWaitingSongId: Long? = null
     private val releaseWaitingTimeout = Runnable {
         val expired = waitingSongId
         if (expired != null && !closed) {
@@ -104,6 +107,7 @@ internal class PluginLyricKtBridge(
         })
         hook(lifecycle.method("resume"), after = { call ->
             val fragment = call.thisObject ?: return@hook
+            runCatching { reconcileSong?.invoke(fragment) }
             val root = lifecycle.method("getView").invoke(fragment) as? View ?: return@hook
             if (sessions[fragment] == null) attach(fragment, root)
             sessions[fragment]?.resume()
@@ -163,6 +167,7 @@ internal class PluginLyricKtBridge(
         })
         val subscription = currentSong.addListener { published -> onMain {
             val id = published?.details?.appleMusicId
+            if (id != releasedWaitingSongId) releasedWaitingSongId = null
             if (latestReadyDocument?.id != id) latestReadyDocument = null
             if (id != null && id > 0L) {
                 if (waitingSongId != id) {
@@ -239,6 +244,7 @@ internal class PluginLyricKtBridge(
 
     private fun armWaitingGate(id: Long) {
         if (id <= 0L) return
+        if (releasedWaitingSongId == id) releasedWaitingSongId = null
         waitingSongId = id
         main.removeCallbacks(releaseWaitingTimeout)
         main.postDelayed(releaseWaitingTimeout, WAITING_TIMEOUT_MS)
@@ -252,7 +258,8 @@ internal class PluginLyricKtBridge(
     }
 
     private fun isWaitingForSong(id: Long?): Boolean =
-        id != null && id > 0L && (waitingSongId == id || shouldHoldNativeWhileLoading?.invoke(id) == true)
+        id != null && id > 0L && id != releasedWaitingSongId &&
+            (waitingSongId == id || shouldHoldNativeWhileLoading?.invoke(id) == true)
 
     fun beginLoading(id: Long) = onMain {
         if (closed || id <= 0L || currentSong.current()?.details?.appleMusicId != id) return@onMain
@@ -272,6 +279,7 @@ internal class PluginLyricKtBridge(
         }
         if (currentSong.current()?.details?.appleMusicId != id) return@onMain
         if (latestReadyDocument?.id == id) return@onMain
+        releasedWaitingSongId = id
         sessions.values.toList().forEach { session ->
             if (!session.displaying && session.document?.id != id) {
                 session.releaseNativeOnly()
@@ -285,6 +293,7 @@ internal class PluginLyricKtBridge(
         if (currentSong.current()?.details?.appleMusicId != id) return@onMain
         if (!com.tcrrry.lyrics.engine.lyrics.TtmlInputPolicy.isAcceptable(xml)) return@onMain
         if (waitingSongId == id) clearWaitingGate()
+        if (releasedWaitingSongId == id) releasedWaitingSongId = null
         val resolved = documentOverride?.invoke(id, xml) ?: xml
         val doc = Document(id, resolved)
         if (latestReadyDocument == doc && sessions.isNotEmpty() &&
@@ -325,6 +334,9 @@ internal class PluginLyricKtBridge(
             }
             return@onMain
         }
+        if (currentSong.current()?.details?.appleMusicId != id) {
+            runCatching { reconcileSong?.invoke(fragment) }
+        }
         val offer = Offer(Document(id, documentOverride?.invoke(id, xml) ?: xml), WeakReference(pointer), SystemClock.uptimeMillis())
         offers[fragment] = offer
         acceptOffer(fragment, offer)
@@ -333,6 +345,9 @@ internal class PluginLyricKtBridge(
     private fun acceptOffer(fragment: Any, offer: Offer) {
         if (closed || offers[fragment] !== offer) return
         val pointer = offer.pointer.get()
+        if (pointer != null && currentSong.current()?.details?.appleMusicId != offer.document.id) {
+            runCatching { reconcileSong?.invoke(fragment) }
+        }
         val current = currentSong.current()?.details?.appleMusicId
         val reason = when {
             pointer == null -> "pointer released"
@@ -343,6 +358,7 @@ internal class PluginLyricKtBridge(
         if (reason == null) {
             offers.remove(fragment)
             if (waitingSongId == offer.document.id) clearWaitingGate()
+            if (releasedWaitingSongId == offer.document.id) releasedWaitingSongId = null
             documents[fragment] = offer.document
             ModernXposedRuntime.log("LyricKt document accepted song=${offer.document.id} session=${sessions[fragment] != null}")
             if (sessions[fragment] == null) {
@@ -364,6 +380,7 @@ internal class PluginLyricKtBridge(
     fun ownsDisplay(fragment: Any): Boolean = sessions[fragment]?.displaying == true
 
     private fun attach(fragment: Any, root: View) {
+        runCatching { reconcileSong?.invoke(fragment) }
         sessions.remove(fragment)?.close()
         runCatching {
             val binding = lifecycle.field("binding").get(fragment) ?: return
@@ -374,7 +391,13 @@ internal class PluginLyricKtBridge(
                 if (parent.getChildAt(index) is NativeLyricsView) parent.removeViewAt(index)
             }
             val currentId = currentSong.current()?.details?.appleMusicId
-            val readyDirect = latestReadyDocument?.takeIf { it.id == currentId }
+            val fragId = runCatching { fragmentSongId?.invoke(fragment) }.getOrNull()
+            val readyDirect = latestReadyDocument?.takeIf {
+                it.id == currentId && (fragId == null || fragId == currentId)
+            }
+            if (documents[fragment]?.id != currentId || (fragId != null && documents[fragment]?.id != fragId)) {
+                documents.remove(fragment)
+            }
             if (documents[fragment] == null && readyDirect != null) {
                 documents[fragment] = readyDirect
             }
@@ -481,6 +504,7 @@ internal class PluginLyricKtBridge(
             }
         }
         private var lastAppliedViewport: Pair<Float?, LyricTypography>? = null
+        private var lastReconcileAttemptAt = 0L
         private val rootLoc = IntArray(2)
         private val artLoc = IntArray(2)
         init {
@@ -505,11 +529,20 @@ internal class PluginLyricKtBridge(
         fun resume() {
             releaseSeek("page resumed")
             discontinuity = true
-            suppressAllCompeting(includeNative = owns || isWaitingForSong(currentSong.current()?.details?.appleMusicId))
+            val frag = fragmentRef.get()
+            if (frag != null) runCatching { reconcileSong?.invoke(frag) }
             val currentId = currentSong.current()?.details?.appleMusicId
-            val direct = latestReadyDocument?.takeIf { it.id == currentId }
+            val fragId = frag?.let { runCatching { fragmentSongId?.invoke(it) }.getOrNull() }
+            if (document != null && document?.id != currentId) {
+                reset(keepNativeSuppressed = isWaitingForSong(currentId))
+            } else {
+                suppressAllCompeting(includeNative = owns || isWaitingForSong(currentId))
+            }
+            val direct = latestReadyDocument?.takeIf {
+                it.id == currentId && (fragId == null || fragId == currentId)
+            }
             if (direct != null && document?.id != currentId) {
-                fragmentRef.get()?.let { documents[it] = direct }
+                frag?.let { documents[it] = direct }
                 submit(direct)
             }
             connectChromeScrollRelay()
@@ -834,6 +867,20 @@ internal class PluginLyricKtBridge(
             if (currentSong.current()?.details?.appleMusicId != doc.id) {
                 reset(keepNativeSuppressed = isWaitingForSong(currentSong.current()?.details?.appleMusicId))
                 return
+            }
+            val frag = fragmentRef.get()
+            val fragId = frag?.let { runCatching { fragmentSongId?.invoke(it) }.getOrNull() }
+            if (fragId != null && fragId != doc.id) {
+                val nowCheck = SystemClock.uptimeMillis()
+                if (nowCheck - lastReconcileAttemptAt >= 1_000L) {
+                    lastReconcileAttemptAt = nowCheck
+                    runCatching { reconcileSong?.invoke(frag) }
+                    val updatedId = currentSong.current()?.details?.appleMusicId
+                    if (updatedId != doc.id) {
+                        reset(keepNativeSuppressed = isWaitingForSong(updatedId))
+                        return
+                    }
+                }
             }
             suppressCompetingChildren()
             if (queuedSeek != null) return

@@ -56,15 +56,35 @@ internal class NativeLyricsPageIdentity(
     companion object {
         private const val PREFIX = "com.apple.android.music.playback.metadata."
 
-        fun resolve(fragment: Class<*>, seam: CurrentItemIdentitySeam, currentSong: CurrentSongIdentityCache): NativeLyricsPageIdentity? = runCatching {
+        fun resolve(
+            fragment: Class<*>,
+            seam: CurrentItemIdentitySeam,
+            currentSong: CurrentSongIdentityCache,
+            metadataTypeHint: Class<*>? = null,
+            converterHint: java.lang.reflect.Method? = null,
+        ): NativeLyricsPageIdentity? = runCatching {
             check(fragment.name == "com.apple.android.music.player.fragment.PlayerLyricsViewFragment")
             val browser = fragment.getMethod("getMediaBrowser").apply { isAccessible = true }
-            val metadata = browser.returnType.getMethod("i0").apply { isAccessible = true }
-            check(metadata.returnType.name == NativeLyricsHostContract.className("z3.w"))
-            val bundle = metadata.returnType.lyricsDeclaredField("J").apply { isAccessible = true }
-            check(bundle.type == Bundle::class.java)
-            val converter = lyricsClassForName("com.apple.android.music.player.P", false, fragment.classLoader)
-                .getDeclaredMethod("b", metadata.returnType).apply { isAccessible = true }
+            val targetMetaType = metadataTypeHint
+                ?: lyricsClassForName("z3.w", false, fragment.classLoader)
+            val metadata = runCatching {
+                browser.returnType.getMethod("i0").takeIf { it.returnType == targetMetaType }
+            }.getOrNull() ?: browser.returnType.methods.singleOrNull {
+                !Modifier.isStatic(it.modifiers) && it.parameterCount == 0 && it.returnType == targetMetaType
+            } ?: return@runCatching null
+            metadata.isAccessible = true
+            val bundle = runCatching {
+                targetMetaType.lyricsDeclaredField("J").takeIf { it.type == Bundle::class.java }
+            }.getOrNull() ?: generateSequence(targetMetaType as Class<*>?) { it.superclass }
+                .flatMap { it.declaredFields.asSequence() }
+                .filter { !Modifier.isStatic(it.modifiers) && it.type == Bundle::class.java }
+                .singleOrNull() ?: return@runCatching null
+            bundle.isAccessible = true
+            val converter = converterHint?.takeIf {
+                Modifier.isStatic(it.modifiers) && it.parameterTypes.contentEquals(arrayOf(targetMetaType))
+            }?.apply { isAccessible = true }
+                ?: lyricsClassForName("com.apple.android.music.player.P", false, fragment.classLoader)
+                    .getDeclaredMethod("b", targetMetaType).apply { isAccessible = true }
             check(Modifier.isStatic(converter.modifiers))
             val base = lyricsClassForName("com.apple.android.music.model.BaseContentItem", false, fragment.classLoader)
             val getId = base.getMethod("getId")

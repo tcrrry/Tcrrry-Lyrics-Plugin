@@ -398,6 +398,88 @@ class PluginLyricKtBridgeTest {
         assertEquals(1f, foreignHostModuleView.alpha, .001f)
     }
 
+    @Test fun backgroundResumeReconcilesStaleCurrentSongBeforeMountingOldLyrics() = fixture { bridge, song, fragment ->
+        val foreignHostModuleView = View(fragment.binding.parent.context).apply {
+            visibility = View.VISIBLE
+            alpha = 1f
+        }
+        fragment.binding.parent.addView(foreignHostModuleView, FrameLayout.LayoutParams(-1, -1))
+        val song1Xml = xml.replace("hello", "old song one")
+        val song2Xml = xml.replace("hello", "new song two")
+        bridge.shouldHoldNativeWhileLoading = { true }
+        bridge.onDocumentReady(1, song1Xml)
+        await { bridge.ownsDisplay(fragment) }
+
+        // Destroy view as happens in background; song changes to 2 while currentSong stays stale at 1.
+        val destroy = method(Fragment::class.java, "destroy")
+        TestPluginContext.current.callbacks.getValue(destroy).before(PluginCall(destroy, fragment, emptyArray(), null, null))
+        var liveSongId = 2L
+        bridge.fragmentSongId = { liveSongId }
+        bridge.reconcileSong = {
+            if (song.current()?.details?.appleMusicId != liveSongId) {
+                song.publish(Any(), CurrentSongDetails(liveSongId))
+            }
+            song.current()?.details?.appleMusicId
+        }
+
+        // Re-create view returning from background: must reconcile to 2 and NEVER mount song 1.
+        val create = method(Fragment::class.java, "create")
+        val createCall = PluginCall(create, fragment, emptyArray(), fragment.create(), null)
+        val createHook = TestPluginContext.current.callbacks.getValue(create)
+        createHook.before(createCall)
+        createHook.after(createCall)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2L, song.current()?.details?.appleMusicId)
+        assertFalse(bridge.ownsDisplay(fragment))
+        assertEquals(View.GONE, fragment.binding.native.visibility)
+        assertEquals(View.GONE, foreignHostModuleView.visibility)
+
+        // When song 2 is installed, it mounts immediately without waiting for timeout.
+        bridge.onInstalled(fragment, 2, fragment.pointer, song2Xml)
+        await { bridge.ownsDisplay(fragment) }
+        assertEquals(View.GONE, fragment.binding.native.visibility)
+        assertEquals(View.GONE, foreignHostModuleView.visibility)
+    }
+
+    @Test fun releasedWaitingGateOverridesHoldNativePredicateUntilDocumentReady() = fixture { bridge, song, fragment ->
+        val foreignHostModuleView = View(fragment.binding.parent.context).apply {
+            visibility = View.VISIBLE
+            alpha = 1f
+        }
+        fragment.binding.parent.addView(foreignHostModuleView, FrameLayout.LayoutParams(-1, -1))
+        bridge.shouldHoldNativeWhileLoading = { true }
+        song.publish(Any(), CurrentSongDetails(2))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(View.GONE, fragment.binding.native.visibility)
+        assertEquals(View.GONE, foreignHostModuleView.visibility)
+
+        // Lookup exhausted releases native fallback while keeping foreign host view suppressed.
+        bridge.onLookupExhausted(2)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(View.VISIBLE, fragment.binding.native.visibility)
+        assertEquals(View.GONE, foreignHostModuleView.visibility)
+
+        // Late ready document takes over display and suppresses both again.
+        bridge.onDocumentReady(2, xml.replace("hello", "late ready two"))
+        await { bridge.ownsDisplay(fragment) }
+        assertEquals(View.GONE, fragment.binding.native.visibility)
+        assertEquals(View.GONE, foreignHostModuleView.visibility)
+    }
+
+    @Test fun onInstalledReconcilesStaleCurrentSongImmediatelyWithoutDeferring() = fixture { bridge, song, fragment ->
+        var liveSongId = 2L
+        bridge.fragmentSongId = { liveSongId }
+        bridge.reconcileSong = {
+            if (song.current()?.details?.appleMusicId != liveSongId) {
+                song.publish(Any(), CurrentSongDetails(liveSongId))
+            }
+            song.current()?.details?.appleMusicId
+        }
+        bridge.onInstalled(fragment, 2, fragment.pointer, xml.replace("hello", "song two"))
+        await { bridge.ownsDisplay(fragment) }
+        assertEquals(2L, song.current()?.details?.appleMusicId)
+    }
+
     private fun deliver(bridge: PluginLyricKtBridge, fragment: Fragment) = bridge.onInstalled(fragment, 1, fragment.pointer, xml)
     private fun await(condition: () -> Boolean) {
         repeat(400) { shadowOf(Looper.getMainLooper()).idle(); if (condition()) return; Thread.sleep(5) }

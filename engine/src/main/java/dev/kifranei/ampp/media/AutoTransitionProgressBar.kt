@@ -174,10 +174,14 @@ internal object AutoTransitionProgressBar {
         "无损", "杜比", "Hi-Res", "Lossless", "Dolby", "Atmos", "空间音频", "Spatial",
         "母带", "高解析", "Digital Master", "Apple Digital",
     )
+    private val miniCoverIdCache = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+    private val headerTextIdCache = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
 
-    private fun isAudioBadge(text: String?): Boolean {
-        if (text.isNullOrBlank()) return false
-        return BADGE_KEYWORDS.any { text.contains(it, ignoreCase = true) }
+    private fun isAudioBadge(text: CharSequence?): Boolean {
+        if (text == null || text.isEmpty() || text.length > 48) return false
+        val value = text.toString()
+        if (value.isBlank()) return false
+        return BADGE_KEYWORDS.any { value.contains(it, ignoreCase = true) }
     }
 
     fun install(scope: PluginScope, packageName: String): Boolean {
@@ -197,13 +201,15 @@ internal object AutoTransitionProgressBar {
             )
             MediaRuntime.hookMethod(setText, object : PluginMethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (param.throwable != null) return
+                    if (param.throwable != null || ownText) return
+                    val raw = param.args[0] as? CharSequence ?: return
+                    val len = raw.length
+                    if (len == 0 || len > 80) return
                     val tv = param.thisObject as? TextView ?: return
-                    val text = param.args[0]?.toString() ?: return
-                    if (text.isBlank()) return
-                    if (isAudioBadge(text)) {
+                    if (len <= 48 && isAudioBadge(raw)) {
+                        val text = raw.toString()
                         if (!badgeViews.containsKey(tv)) badgeViews[tv] = text
-                        if (!active || ownText) return
+                        if (!active) return
                         param.result = null
                         main.post {
                             runCatching {
@@ -223,8 +229,8 @@ internal object AutoTransitionProgressBar {
                         }
                         return
                     }
-                    if (active && !ownText) {
-                        maybeAnimateHeaderTextChange(tv, text)
+                    if (active) {
+                        maybeAnimateHeaderTextChange(tv, raw.toString())
                     }
                 }
             }, scope)
@@ -248,12 +254,15 @@ internal object AutoTransitionProgressBar {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val view = param.thisObject as? View ?: return
-                    main.post {
-                        if (view is TextView && isAudioBadge(view.text?.toString())) {
-                            if (!badgeViews.containsKey(view)) badgeViews[view] = view.text?.toString() ?: ""
-                        }
-                        if (view.javaClass.name == "com.apple.android.music.common.MinimalSeekBar") {
-                            seekBars[view] = view.elevation
+                    val isSeekBar = view.javaClass.name == "com.apple.android.music.common.MinimalSeekBar"
+                    if (isSeekBar) {
+                        seekBars[view] = view.elevation
+                        return
+                    }
+                    if (view is TextView) {
+                        val txt = view.text
+                        if (txt != null && txt.length in 1..48 && isAudioBadge(txt)) {
+                            if (!badgeViews.containsKey(view)) badgeViews[view] = txt.toString()
                         }
                     }
                 }
@@ -263,7 +272,7 @@ internal object AutoTransitionProgressBar {
             val setVis = View::class.java.getDeclaredMethod("setVisibility", Int::class.javaPrimitiveType)
             MediaRuntime.hookMethod(setVis, object : PluginMethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (!active) return
+                    if (!active || badgeViews.isEmpty()) return
                     val v = param.thisObject as? View ?: return
                     if (!isBadgeTarget(v)) return
                     val target = param.args[0] as? Int ?: return
@@ -402,11 +411,15 @@ internal object AutoTransitionProgressBar {
             if (view.width !in 40..360 || view.height !in 40..360) return@handler
             val prev = view.drawable ?: return@handler
             if (incoming == null || incoming === prev || miniCoverAnimators[view] != null) return@handler
-            val entry = runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("")
-            if (entry == "artwork_image") return@handler
-            if (!(entry.contains("artwork", ignoreCase = true) ||
+            val viewId = view.id
+            if (viewId == View.NO_ID) return@handler
+            val isMiniCover = miniCoverIdCache.getOrPut(viewId) {
+                val entry = runCatching { view.resources.getResourceEntryName(viewId) }.getOrDefault("")
+                entry != "artwork_image" && (entry.contains("artwork", ignoreCase = true) ||
                     entry.contains("album", ignoreCase = true) ||
-                    entry.contains("cover", ignoreCase = true))) return@handler
+                    entry.contains("cover", ignoreCase = true))
+            }
+            if (!isMiniCover) return@handler
             val w = view.width
             val h = view.height
             val oldBmp = runCatching {
@@ -471,16 +484,19 @@ internal object AutoTransitionProgressBar {
         if (!tv.isShown || !tv.isAttachedToWindow || tv.id == View.NO_ID) return
         val maxHeightPx = (100f * tv.resources.displayMetrics.density).roundToInt()
         if (tv.height !in 1..maxHeightPx) return
-        val entry = runCatching { tv.resources.getResourceEntryName(tv.id) }.getOrDefault("")
-        val looksLikeHeader = entry.contains("title", ignoreCase = true) ||
-            entry.contains("subtitle", ignoreCase = true) ||
-            entry.contains("artist", ignoreCase = true) ||
-            entry.contains("song", ignoreCase = true)
+        val viewId = tv.id
+        val looksLikeHeader = headerTextIdCache.getOrPut(viewId) {
+            val entry = runCatching { tv.resources.getResourceEntryName(viewId) }.getOrDefault("")
+            (entry.contains("title", ignoreCase = true) ||
+                entry.contains("subtitle", ignoreCase = true) ||
+                entry.contains("artist", ignoreCase = true) ||
+                entry.contains("song", ignoreCase = true)) &&
+                !entry.contains("time", ignoreCase = true) &&
+                !entry.contains("duration", ignoreCase = true) &&
+                !entry.contains("lyrics", ignoreCase = true) &&
+                !entry.contains("badge", ignoreCase = true)
+        }
         if (!looksLikeHeader) return
-        if (entry.contains("time", ignoreCase = true) ||
-            entry.contains("duration", ignoreCase = true) ||
-            entry.contains("lyrics", ignoreCase = true) ||
-            entry.contains("badge", ignoreCase = true)) return
         val oldTrim = tv.text?.toString()?.trim().orEmpty()
         val newTrim = newText.trim()
         if (oldTrim.isEmpty() || newTrim.isEmpty() || oldTrim == newTrim) return

@@ -54,6 +54,76 @@ internal object NativeLyricsSourceMenu {
     private const val MENU_SCROLL_TAG = "tcrrry_lyrics_menu_scroll"
     private val PLUGIN_TAGS = setOf(ROW_TAG, SPLIT_ACTIONS_TAG, EMPHASIS_TAG, CHAT_TAG, CHAT_DIVIDER_TAG, DIVIDER_TAG)
     private val anchors = Collections.synchronizedMap(WeakHashMap<View, Int>())
+    private val cachedButtonId = java.util.concurrent.atomic.AtomicInteger(0)
+    private val cachedPopupMenuId = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var hasBackdropClass: Boolean? = null
+    private class ReusableGlassSurface(
+        val activityRef: WeakReference<Activity>,
+        val host: PluginGlassHostView,
+        val backdrop: DialogWindowBackdrop,
+    ) {
+        fun matches(activity: Activity, width: Int, height: Int): Boolean =
+            activityRef.get() === activity &&
+                !backdrop.isClosed &&
+                backdrop.sourceWidthPx == width &&
+                backdrop.sourceHeightPx == height &&
+                host.parent == null
+        fun dispose() {
+            (host.parent as? ViewGroup)?.removeView(host)
+            backdrop.close()
+            host.dispose()
+        }
+    }
+    @Volatile private var reusableSurface: ReusableGlassSurface? = null
+    @Volatile private var lifecycleCallbacksInstalled = false
+
+    private fun resolveButtonId(view: View): Int {
+        val cached = cachedButtonId.get()
+        if (cached != 0) return cached
+        val resolved = view.resources.getIdentifier("translations_button", "id", ModuleConstants.RESOURCE_PACKAGE)
+        if (resolved != 0) cachedButtonId.set(resolved)
+        return resolved
+    }
+
+    private fun resolvePopupMenuId(view: View): Int {
+        val cached = cachedPopupMenuId.get()
+        if (cached != 0) return cached
+        val resolved = view.resources.getIdentifier("translations_popup_menu", "id", ModuleConstants.RESOURCE_PACKAGE)
+        if (resolved != 0) cachedPopupMenuId.set(resolved)
+        return resolved
+    }
+
+    private fun ensureLifecycleCleanup(activity: Activity) {
+        if (lifecycleCallbacksInstalled) return
+        synchronized(this) {
+            if (lifecycleCallbacksInstalled) return
+            lifecycleCallbacksInstalled = true
+            activity.application?.registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(a: Activity, savedInstanceState: android.os.Bundle?) = Unit
+                override fun onActivityStarted(a: Activity) = Unit
+                override fun onActivityResumed(a: Activity) = Unit
+                override fun onActivityPaused(a: Activity) = Unit
+                override fun onActivityStopped(a: Activity) = Unit
+                override fun onActivitySaveInstanceState(a: Activity, outState: android.os.Bundle) = Unit
+                override fun onActivityDestroyed(a: Activity) {
+                    val current = reusableSurface ?: return
+                    if (current.activityRef.get() === a) {
+                        reusableSurface = null
+                        runCatching { current.dispose() }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun backdropAvailable(): Boolean {
+        hasBackdropClass?.let { return it }
+        val ok = runCatching {
+            Class.forName("com.kyant.backdrop.DrawBackdropModifierKt", false, NativeLyricsSourceMenu::class.java.classLoader)
+        }.isSuccess
+        hasBackdropClass = ok
+        return ok
+    }
 
     internal class MaxHeightMenuScrollView(
         context: Context,
@@ -108,6 +178,7 @@ internal object NativeLyricsSourceMenu {
         private val cornerPx = 22f * resources.displayMetrics.density
         private var glassHost: PluginGlassHostView? = null
         private var backdrop: DialogWindowBackdrop? = null
+        private var isReusableGlass = false
         private var motion: GlassPopupMotion.Controller? = null
         private var closed = false
         private var treeObserver: ViewTreeObserver? = null
@@ -169,22 +240,50 @@ internal object NativeLyricsSourceMenu {
             if (Build.VERSION.SDK_INT < 33 || activity.isFinishing || activity.isDestroyed) return
             val decor = activity.window?.decorView ?: return
             if (!decor.isAttachedToWindow || decor.width <= 0 || decor.height <= 0) return
-            val hasBackdrop = runCatching {
-                Class.forName("com.kyant.backdrop.DrawBackdropModifierKt", false, NativeLyricsSourceMenu::class.java.classLoader)
-            }.isSuccess
-            if (!hasBackdrop) return
-            val glassCtx = runCatching { settingsGlassContext(activity, dark = true) }.getOrNull() ?: return
-            val host = PluginGlassHostView(glassCtx, bleedDp = 0).apply {
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                isClickable = false
-                isFocusable = false
+            if (!backdropAvailable()) return
+            ensureLifecycleCleanup(activity)
+
+            val existing = reusableSurface
+            val surface: ReusableGlassSurface
+            val ownedReusable: Boolean
+            if (existing != null && existing.matches(activity, decor.width, decor.height)) {
+                surface = existing
+                ownedReusable = true
+            } else {
+                if (existing != null && existing.host.parent == null) {
+                    reusableSurface = null
+                    runCatching { existing.dispose() }
+                }
+                val glassCtx = runCatching { settingsGlassContext(activity, dark = true) }.getOrNull() ?: return
+                val canCache = existing == null || existing.host.parent == null
+                val host = PluginGlassHostView(glassCtx, bleedDp = 0, reusable = canCache).apply {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                    isClickable = false
+                    isFocusable = false
+                }
+                val liveBackdrop = runCatching {
+                    DialogWindowBackdrop(
+                        activity = activity,
+                        consumer = host,
+                        live = true,
+                        maxBufferDim = 480f,
+                        liveIntervalMs = 260L,
+                        reusable = canCache,
+                    )
+                }.getOrNull() ?: run {
+                    host.dispose()
+                    return
+                }
+                host.content {
+                    GlassPlayerMoreMenu(liveBackdrop, dark = true, cornerRadiusDp = 22f)
+                }
+                surface = ReusableGlassSurface(WeakReference(activity), host, liveBackdrop)
+                ownedReusable = canCache
+                if (canCache) reusableSurface = surface
             }
-            val liveBackdrop = runCatching {
-                DialogWindowBackdrop(activity, host, live = true)
-            }.getOrNull() ?: return
-            host.content {
-                GlassPlayerMoreMenu(liveBackdrop, dark = true, cornerRadiusDp = 22f)
-            }
+
+            val host = surface.host
+            val liveBackdrop = surface.backdrop
             val started = runCatching {
                 var readyResult = true
                 liveBackdrop.capture { ok ->
@@ -200,11 +299,13 @@ internal object NativeLyricsSourceMenu {
                 readyResult
             }.getOrDefault(false)
             if (!started) {
-                liveBackdrop.close()
+                if (ownedReusable && reusableSurface === surface) reusableSurface = null
+                runCatching { surface.dispose() }
                 return
             }
             glassHost = host
             backdrop = liveBackdrop
+            isReusableGlass = ownedReusable
             card.background = GradientDrawable().apply {
                 cornerRadius = cornerPx
                 setColor(0x522C2C2E)
@@ -258,10 +359,32 @@ internal object NativeLyricsSourceMenu {
             motion?.cancel()
             treeObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
             treeObserver = null
-            backdrop?.close()
+            val activeBackdrop = backdrop
+            val activeHost = glassHost
             backdrop = null
-            glassHost?.let { card.removeView(it) }
             glassHost = null
+            val activity = findActivity(context)
+            val keepWarm = isReusableGlass &&
+                activeBackdrop != null &&
+                activeHost != null &&
+                !activeBackdrop.isClosed &&
+                activity != null &&
+                !activity.isFinishing &&
+                !activity.isDestroyed &&
+                reusableSurface?.host === activeHost
+            if (keepWarm) {
+                activeBackdrop?.pause()
+                activeHost?.let { card.removeView(it) }
+            } else {
+                if (activeHost != null && reusableSurface?.host === activeHost) {
+                    reusableSurface = null
+                }
+                activeBackdrop?.close()
+                activeHost?.let {
+                    card.removeView(it)
+                    it.dispose()
+                }
+            }
         }
 
         override fun onAttachedToWindow() {
@@ -380,7 +503,7 @@ internal object NativeLyricsSourceMenu {
                 val model = field?.get(fragment) ?: return@runCatching null
                 NativeLyricsAuxiliaryControls.restorePronunciation(context, model)
             }.onFailure { ModernXposedRuntime.log("saved pronunciation visibility restoration failed", it) }
-            val id = root.resources.getIdentifier("translations_button", "id", ModuleConstants.RESOURCE_PACKAGE)
+            val id = resolveButtonId(root)
             val button = fragment?.let { boundButton?.invoke(it) } ?: root.findViewById<View>(id) ?: return
             registerAnchor(button)
             if (fragment != null) {
@@ -414,7 +537,7 @@ internal object NativeLyricsSourceMenu {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val root = runCatching { param.thisObject?.let { ModernXposedRuntime.callMethod(it, "getView") as? View } }.getOrNull()
                     ?: return
-                val id = root.resources.getIdentifier("translations_button", "id", ModuleConstants.RESOURCE_PACKAGE)
+                val id = resolveButtonId(root)
                 root.findViewById<View>(id)?.let(::unregisterAnchor)
             }
         })
@@ -532,8 +655,8 @@ internal object NativeLyricsSourceMenu {
                     val anchor = param.args.firstOrNull() as? View ?: return
                     val popup = param.thisObject as? PopupWindow ?: return
                     val menu = unwrapMenu(popup.contentView) ?: return
-                    val id = menu.resources.getIdentifier("translations_popup_menu", "id", ModuleConstants.RESOURCE_PACKAGE)
-                    val buttonId = anchor.resources.getIdentifier("translations_button", "id", ModuleConstants.RESOURCE_PACKAGE)
+                    val id = resolvePopupMenuId(menu)
+                    val buttonId = resolveButtonId(anchor)
                     if (id == 0 || menu.id != id || (!anchors.containsKey(anchor) && (buttonId == 0 || anchor.id != buttonId))) return
                     runCatching {
                         registerAnchor(anchor)
@@ -700,10 +823,12 @@ internal object NativeLyricsSourceMenu {
     ) {
         val context = menu.context
         val maxWidth = fixedMenuWidthPx(context)
-        menu.measure(
-            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-        )
+        if (expandedMenus[menu] == true || menu.isLayoutRequested || menu.measuredHeight <= 0 || menu.measuredWidth != maxWidth) {
+            menu.measure(
+                View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+        }
         val placement = resolveMenuPlacement(
             context = context,
             anchor = anchor,
@@ -766,10 +891,12 @@ internal object NativeLyricsSourceMenu {
         val context = menu.context
         val density = context.resources.displayMetrics.density
         val maxWidth = fixedMenuWidthPx(context)
-        menu.measure(
-            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-        )
+        if (expandedMenus[menu] == true || menu.isLayoutRequested || menu.measuredHeight <= 0 || menu.measuredWidth != maxWidth) {
+            menu.measure(
+                View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+        }
         if (expandedMenus[menu] != true) {
             val placement = resolveMenuPlacement(
                 context = context,

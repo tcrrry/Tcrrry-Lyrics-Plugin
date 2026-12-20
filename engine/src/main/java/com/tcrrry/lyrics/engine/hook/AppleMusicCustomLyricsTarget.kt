@@ -22,6 +22,9 @@ internal class AppleMusicCustomLyricsTarget(
     private val currentSong: CurrentSongIdentityCache,
     private val autoLyricsRuntime: AutoLyricsRuntime? = null,
     private val lyricKt: PluginLyricKtBridge? = null,
+    private val reconcileSong: ((Any) -> Long?)? = null,
+    private val metadataType: Class<*>? = null,
+    private val converterMethod: java.lang.reflect.Method? = null,
 ) : CustomLyricsTarget {
     @Volatile private var hostDocument: HostLyricsDocument? = null
     @Volatile private var enrichedHost: Pair<HostLyricsDocument, HostLyricsDocument>? = null
@@ -142,6 +145,7 @@ internal class AppleMusicCustomLyricsTarget(
         var pageHasReplacement: (Long) -> Boolean = { false }
         val userRefreshes = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
         val scheduledRefreshes = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+        val exhaustedLookupIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
         val configuredManualIds = runCatching {
             config.customLyricsManifest().entries
                 .filter { it.enabled && it.source != CustomLyricsSources.AUTO_CACHE }
@@ -188,7 +192,10 @@ internal class AppleMusicCustomLyricsTarget(
                                 session.readyReplacementFor(id) == null &&
                                 nativeById[id]?.let(parser::isAlive) != true
                             ) {
+                                exhaustedLookupIds.add(id)
                                 lyricKt?.onLookupExhausted(id)
+                            } else if (hasReplacement) {
+                                exhaustedLookupIds.remove(id)
                             }
                         }
                     }
@@ -325,6 +332,7 @@ internal class AppleMusicCustomLyricsTarget(
                     }
                 },
                 onCandidatePrepared = { id, candidate ->
+                    exhaustedLookupIds.remove(id)
                     preparedSource[id] = candidate.source
                     CurrentLyricsSourceStatus.rememberMatchStatus(application, id, "歌词已准备好，等待歌词页装载")
                     CurrentLyricsSourceStatus.rememberCandidate(
@@ -699,7 +707,13 @@ internal class AppleMusicCustomLyricsTarget(
         val resultProfile = (symbols.resolve(AppleMusicSymbols.LyricsViewModel) as? TargetResolution.Found)
             ?.takeIf { it.match == SymbolMatch.VERSION_PROFILE }?.profileId
             ?.let { id -> com.tcrrry.lyrics.host.applemusic.AppleMusicHostProfiles.all.singleOrNull { it.id == id } }
-        val pageIdentity = NativeLyricsPageIdentity.resolve(installMethod.declaringClass, seam, currentSong)
+        val pageIdentity = NativeLyricsPageIdentity.resolve(
+            installMethod.declaringClass,
+            seam,
+            currentSong,
+            metadataTypeHint = metadataType,
+            converterHint = converterMethod,
+        )
         fun rememberImportedItem(item: Any, id: Long) {
             val text = itemString(item, "customLyrics")?.takeIf { it.length <= 512_000 } ?: return
             if (importedNativeText[id] == text) return
@@ -712,7 +726,8 @@ internal class AppleMusicCustomLyricsTarget(
         }
         lyricKt?.shouldHoldNativeWhileLoading = { id ->
             registration.isActive && replacementEnabled() &&
-                (session.isTracking(id) || autoSession?.isTracking(id) == true ||
+                ((autoSession != null && id !in exhaustedLookupIds) ||
+                    session.isTracking(id) || autoSession?.isTracking(id) == true ||
                     session.readyReplacementFor(id) != null || autoSession?.readyReplacementFor(id) != null)
         }
         registration.onClose { lyricKt?.shouldHoldNativeWhileLoading = null }
@@ -896,7 +911,8 @@ internal class AppleMusicCustomLyricsTarget(
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     param.thisObject?.let { fragment ->
                         activeFragment = WeakReference(fragment)
-                        seam.currentItemOf(fragment)?.let { item -> currentSong.bootstrap(item, seam.detailsOfItem(item)) }
+                        reconcileSong?.invoke(fragment)
+                            ?: seam.currentItemOf(fragment)?.let { item -> currentSong.bootstrap(item, seam.detailsOfItem(item)) }
                         resultBridge.attach(fragment)
                     }
                 }
@@ -920,6 +936,7 @@ internal class AppleMusicCustomLyricsTarget(
             CurrentLyricsSourceStatus.installPageHandler { fragment ->
                 if (installMethod.declaringClass.isInstance(fragment)) {
                     activeFragment = WeakReference(fragment)
+                    reconcileSong?.invoke(fragment)
                     resultBridge.attach(fragment)
                     seam.currentItemAdamIdOf(fragment)?.takeIf { currentSong.current()?.details?.appleMusicId == it }?.let { id ->
                         val alreadyInstalled = installedPointer?.get(fragment)
@@ -988,6 +1005,7 @@ internal class AppleMusicCustomLyricsTarget(
                                 if (userRefreshes.contains(id) && (sel == null || TcrrryLyricsHistory.selected(application, id, sel) == null)) {
                                     autoLyricsRuntime?.invalidateSearch?.invoke(id)
                                 }
+                                exhaustedLookupIds.remove(id)
                                 autoSession.refreshCurrent(id, CurrentLyricsSourceStatus.sourceCycleTicket(id))
                             } else userRefreshes.remove(id)
                         }
@@ -1025,6 +1043,7 @@ internal class AppleMusicCustomLyricsTarget(
                     resultScheduledRunnables.remove(id)?.let(mainHandler::removeCallbacks)
                     scheduledRefreshes.remove(id)
                     userRefreshes.remove(id)
+                    exhaustedLookupIds.remove(id)
                     autoSession.refreshCurrent(id, CurrentLyricsSourceStatus.sourceCycleTicket(id))
                     true
                 } else false
@@ -1032,6 +1051,7 @@ internal class AppleMusicCustomLyricsTarget(
             CurrentLyricsSourceStatus.installAuxiliaryReloadHandler(reloadAuxiliaries)
             val subscription = currentSong.addListener { current ->
                 val id = current?.details?.appleMusicId
+                id?.let(exhaustedLookupIds::remove)
                 CurrentLyricsSourceStatus.cancelSourceCycleUnless(id)
                 resultBridge.onSongChanged(id)
                 autoSession?.onSongChanged(id)

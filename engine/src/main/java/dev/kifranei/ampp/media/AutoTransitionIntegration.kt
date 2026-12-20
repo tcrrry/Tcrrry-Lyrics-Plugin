@@ -39,6 +39,58 @@ internal object AutoMixRescueWindow {
     }
 }
 
+internal object ArtworkCachePolicy {
+    fun targetRasterSize(
+        viewWidth: Int,
+        viewHeight: Int,
+        intrinsicWidth: Int,
+        intrinsicHeight: Int,
+        maxDim: Int = 1400,
+    ): Pair<Int, Int> {
+        val rawW = maxOf(viewWidth, intrinsicWidth.takeIf { it > 1 } ?: 0).coerceAtLeast(1)
+        val rawH = maxOf(viewHeight, intrinsicHeight.takeIf { it > 1 } ?: 0).coerceAtLeast(1)
+        val largest = maxOf(rawW, rawH)
+        if (largest <= maxDim) return rawW to rawH
+        val scale = maxDim.toFloat() / largest.toFloat()
+        return (rawW * scale).toInt().coerceAtLeast(1) to (rawH * scale).toInt().coerceAtLeast(1)
+    }
+
+    fun shouldCacheBitmap(
+        viewWidth: Int,
+        viewHeight: Int,
+        intrinsicWidth: Int,
+        intrinsicHeight: Int,
+        existingWidth: Int,
+        existingHeight: Int,
+    ): Boolean {
+        if (viewWidth < 120 || viewHeight < 120) return false
+        val hasIntrinsic = intrinsicWidth > 1 && intrinsicHeight > 1
+        if (hasIntrinsic && maxOf(viewWidth, viewHeight) >= 360) {
+            if (intrinsicWidth < (viewWidth * 0.6f).toInt() && intrinsicHeight < (viewHeight * 0.6f).toInt()) {
+                return false
+            }
+        }
+        val (targetW, targetH) = targetRasterSize(viewWidth, viewHeight, intrinsicWidth, intrinsicHeight)
+        if (existingWidth > 0 && existingHeight > 0 && targetW <= existingWidth && targetH <= existingHeight) {
+            return false
+        }
+        return true
+    }
+
+    fun canUseCachedFallback(
+        cachedWidth: Int,
+        cachedHeight: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+    ): Boolean {
+        if (cachedWidth < 120 || cachedHeight < 120) return false
+        if (viewWidth > 1 && viewHeight > 1) {
+            return cachedWidth >= (viewWidth * 0.75f).toInt() && cachedHeight >= (viewHeight * 0.75f).toInt()
+        }
+        return true
+    }
+}
+
 /**
  * AI DJ 自动过渡（Auto-Transition）主模块。
  *
@@ -163,8 +215,6 @@ internal class AutoTransitionIntegration(
     private var transitionInStartUs: Long? = null
     private var transitionSampler: Runnable? = null
     private var transitionFieldsDumped = false
-    private var cachedArtwork: android.graphics.Bitmap? = null
-    private var cachedArtworkAt = 0L
     private var lastCueLog = ""
     private var lastAutoSkipLog = ""
     private var speedRenderer: Any? = null
@@ -1045,6 +1095,15 @@ internal class AutoTransitionIntegration(
             // 时触发溶解；maybeStart false（过渡结束）时确保完成。动画与音乐 crossfade 完全同步。
             val imageId = PluginProfiles.find(build.packageName, build.versionName, build.versionCode)
                 ?.document?.optJSONObject("playerRecovery")?.optString("imageId")
+            val cachedImageResId = java.util.concurrent.atomic.AtomicInteger(0)
+            fun resolveTargetImageId(view: android.view.View): Int {
+                val cached = cachedImageResId.get()
+                if (cached != 0) return cached
+                if (imageId.isNullOrBlank()) return 0
+                val resolved = view.resources.getIdentifier(imageId, "id", build.packageName)
+                if (resolved != 0) cachedImageResId.set(resolved)
+                return resolved
+            }
             flog("cover hook: animate=${animate()} imageId=$imageId")
             val setImageDrawable = android.widget.ImageView::class.java.getDeclaredMethod("setImageDrawable", android.graphics.drawable.Drawable::class.java)
             if (animate() && !imageId.isNullOrBlank() && MediaRuntime.hookMethod(setImageDrawable, object : PluginMethodHook() {
@@ -1052,8 +1111,9 @@ internal class AutoTransitionIntegration(
                     if (param.throwable != null || !runtimeEnabled) return
                     try {
                         val view = param.thisObject as? android.widget.ImageView ?: return
-                        val targetId = view.resources.getIdentifier(imageId, "id", build.packageName)
-                        if (view.id != targetId) {
+                        if (view.id == android.view.View.NO_ID) return
+                        val targetId = resolveTargetImageId(view)
+                        if (targetId == 0 || view.id != targetId) {
                             return
                         }
                         if (isSettingCover[view] == true) return  // 正在设置 transition，让原方法执行
@@ -1062,34 +1122,45 @@ internal class AutoTransitionIntegration(
 
                         val newDrawable = param.args[0] as? android.graphics.drawable.Drawable
                         // 全屏播放页打开时，云同步歌曲的封面常常先被宿主清成白色占位，
-                        // 再异步加载。底栏已经显示过同一首的封面，这里直接用缓存顶上。
+                        // 再异步加载。仅在缓存分辨率匹配当前视图尺寸时顶上，避免平板端低清糊图。
                         if (coverDissolve == null && pendingNewCover == null) {
                             if (newDrawable != null && !isBlankArtwork(newDrawable)) {
-                                val w = if (view.width > 1) view.width else 512
-                                val h = if (view.height > 1) view.height else 512
-                                runCatching {
-                                    val bmp = drawableToBitmap(newDrawable, w, h)
-                                    cachedArtwork = bmp
-                                    cachedArtworkAt = android.os.SystemClock.elapsedRealtime()
-                                    val id = currentSongId
-                                    if (id != null && !crossfadeInProgress && pendingNewCover == null) {
+                                val id = currentSongId
+                                val existing = id?.let { artworkBySong[it] }?.takeUnless { it.isRecycled }
+                                val shouldCache = id != null && !crossfadeInProgress && ArtworkCachePolicy.shouldCacheBitmap(
+                                    viewWidth = view.width,
+                                    viewHeight = view.height,
+                                    intrinsicWidth = newDrawable.intrinsicWidth,
+                                    intrinsicHeight = newDrawable.intrinsicHeight,
+                                    existingWidth = existing?.width ?: 0,
+                                    existingHeight = existing?.height ?: 0,
+                                )
+                                if (shouldCache && id != null) {
+                                    val (w, h) = ArtworkCachePolicy.targetRasterSize(
+                                        view.width,
+                                        view.height,
+                                        newDrawable.intrinsicWidth,
+                                        newDrawable.intrinsicHeight,
+                                    )
+                                    runCatching {
+                                        val bmp = drawableToBitmap(newDrawable, w, h)
                                         artworkBySong[id] = bmp
+                                        flog("cover: 缓存封面 ${w}x$h song=$id")
                                     }
-                                    flog("cover: 缓存底栏封面 ${w}x$h song=$id")
                                 }
                             } else {
                                 val song = currentSongId
-                                val bmp = song?.let { artworkBySong[it] }
-                                if (bmp != null) {
-                                isSettingCover[view] = true
-                                view.setImageBitmap(bmp)
-                                view.alpha = 1f
-                                view.imageAlpha = 255
-                                view.visibility = android.view.View.VISIBLE
-                                isSettingCover[view] = false
-                                param.result = null
-                                flog("cover: 白屏占位，使用底栏封面缓存直接显示 ${bmp.width}x${bmp.height} song=$song alpha=${view.alpha}")
-                                return
+                                val bmp = song?.let { artworkBySong[it] }?.takeUnless { it.isRecycled }
+                                if (bmp != null && ArtworkCachePolicy.canUseCachedFallback(bmp.width, bmp.height, view.width, view.height)) {
+                                    isSettingCover[view] = true
+                                    view.setImageBitmap(bmp)
+                                    view.alpha = 1f
+                                    view.imageAlpha = 255
+                                    view.visibility = android.view.View.VISIBLE
+                                    isSettingCover[view] = false
+                                    param.result = null
+                                    flog("cover: 白屏占位，使用封面缓存直接显示 ${bmp.width}x${bmp.height} song=$song alpha=${view.alpha}")
+                                    return
                                 }
                             }
                         }
@@ -1205,30 +1276,10 @@ internal class AutoTransitionIntegration(
             // 真机日志：切歌时 artwork_image 的 setImageDrawable 参数经常是 null（new=false），
             // 新封面实际通过 setImageBitmap 设置，导致上面的 hook 完全漏掉切歌。
             // 这里补一个 setImageBitmap hook，并把封面过渡解耦（不依赖 maybeStartCrossFading）。
+            // 注意：原先的全局 ImageView.setImageDrawable cachedArtwork observer 仅写入从不读取，
+            // 且在主线程对每个 ImageView 抛 NotFoundException/分配 Bitmap，已移除。
             runCatching {
-                // 底栏封面和播放页封面可能是不同 ImageView；全局缓存任意一个可见封面。
-            MediaRuntime.observeMethod(setImageDrawable, object : PluginMethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (param.throwable != null) return
-                    runCatching {
-                        val view = param.thisObject as? android.widget.ImageView ?: return
-                        val d = param.args[0] as? android.graphics.drawable.Drawable ?: return
-                        if (isBlankArtwork(d)) return
-                        val entry = runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("")
-                        if (!(entry.contains("artwork") || entry.contains("album") ||
-                                entry.contains("cover") || entry.contains("song"))) return
-                        val w = view.width; val h = view.height
-                        if (w <= 1 || h <= 1) return
-                        if (w > 700 || h > 700) return
-                        if (android.os.SystemClock.elapsedRealtime() - cachedArtworkAt < 500L) return
-                        cachedArtwork = drawableToBitmap(d, w, h)
-                        cachedArtworkAt = android.os.SystemClock.elapsedRealtime()
-                        flog("cover: global cache ${w}x$h id=${view.id}")
-                    }
-                }
-            }, scope)
-
-            val setImageBitmap = android.widget.ImageView::class.java.getDeclaredMethod(
+                val setImageBitmap = android.widget.ImageView::class.java.getDeclaredMethod(
                     "setImageBitmap", android.graphics.Bitmap::class.java,
                 )
                 if (animate() && !imageId.isNullOrBlank()) {
@@ -1236,9 +1287,11 @@ internal class AutoTransitionIntegration(
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             if (param.throwable != null || !runtimeEnabled) return
                             val view = param.thisObject as? android.widget.ImageView ?: return
-                            val targetId = view.resources.getIdentifier(imageId, "id", build.packageName)
-                            if (view.id != targetId) return
+                            if (view.id == android.view.View.NO_ID) return
+                            val targetId = resolveTargetImageId(view)
+                            if (targetId == 0 || view.id != targetId) return
                             val bitmap = param.args[0] as? android.graphics.Bitmap ?: return
+                            if (view.width < 120 || view.height < 120) return
                             if (isSettingCover[view] == true || coverDissolve != null) return
                             val previous = view.drawable ?: return
                             val incoming = android.graphics.drawable.BitmapDrawable(view.resources, bitmap)
@@ -1567,13 +1620,19 @@ internal class AutoTransitionIntegration(
     }
 
     private fun ensureCoverOverlay(view: android.widget.ImageView, oldCover: android.graphics.drawable.Drawable): android.widget.ImageView? {
-        val existing = coverOverlayView
-        if (existing != null && existing.parent != null) return existing
         val w = view.width
         val h = view.height
-        if (w <= 0 || h <= 0) return null
+        if (w < 120 || h < 120) return null
+        val existing = coverOverlayView
+        if (existing != null && existing.parent != null) {
+            if (existing.width == w && existing.height == h) return existing
+            existing.animate().cancel()
+            (existing.parent as? android.view.ViewGroup)?.removeView(existing)
+            coverOverlayView = null
+        }
         val parent = view.parent as? android.view.ViewGroup ?: return null
-        val bmp = drawableToBitmap(oldCover, w, h)
+        val (bmpW, bmpH) = ArtworkCachePolicy.targetRasterSize(w, h, oldCover.intrinsicWidth, oldCover.intrinsicHeight)
+        val bmp = drawableToBitmap(oldCover, bmpW, bmpH)
         lastCoverBitmap = bmp
         val overlay = android.widget.ImageView(view.context).apply {
             scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
@@ -1603,9 +1662,19 @@ internal class AutoTransitionIntegration(
             if (coverRegional != null) return@runCatching
             val w = view.width
             val h = view.height
-            if (w <= 0 || h <= 0) return@runCatching
-            val oldBitmap = drawableToBitmap(oldCover, w, h)
-            val newBitmap = drawableToBitmap(newCover, w, h)
+            if (w < 120 || h < 120) {
+                isSettingCover[view] = true
+                view.setImageDrawable(newCover)
+                isSettingCover[view] = false
+                currentCoverDrawable = newCover.constantState?.newDrawable()?.mutate() ?: newCover
+                pendingNewCover = null
+                lastCoverDrawable = null
+                return@runCatching
+            }
+            val (oldW, oldH) = ArtworkCachePolicy.targetRasterSize(w, h, oldCover.intrinsicWidth, oldCover.intrinsicHeight)
+            val (newW, newH) = ArtworkCachePolicy.targetRasterSize(w, h, newCover.intrinsicWidth, newCover.intrinsicHeight)
+            val oldBitmap = drawableToBitmap(oldCover, oldW, oldH)
+            val newBitmap = drawableToBitmap(newCover, newW, newH)
             if (noiseBitmap == null || noiseBitmap!!.isRecycled) {
                 noiseBitmap = generateFbmNoiseBitmap(512, 512, scale = 12f)
             }

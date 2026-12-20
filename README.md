@@ -1,17 +1,24 @@
 # Tcrrry 歌词增强
 
-当前正式版 **1.5.0**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.5／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
+当前正式版 **1.5.1**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.5／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
 
-[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.0.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.0/Tcrrry-Lyrics-Plugin-1.5.0.zip)
+[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.1.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.1/Tcrrry-Lyrics-Plugin-1.5.1.zip)
 [![下载翻译插件 ZIP](docs/images/downloads/translation-zip.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
 
-[1.5.0 发布说明](docs/RELEASE-1.5.0.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
+[1.5.1 发布说明](docs/RELEASE-1.5.1.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
 
 只需要歌词功能，导入歌词 ZIP 即可。需要离线机器翻译，再导入并启用翻译 ZIP；两个文件都在 AM++ 插件管理器导入，**无需安装翻译 APK**。中文模型内置，其他语言按需下载；下载语言包需要开启代理，下载完成后可离线使用。
 
 ## 一起听
 
 在 Apple Music 1626、1629、1631 或 1635 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+
+## 1.5.1 更新
+
+- **冷门专辑歌词匹配精度修复与 LrcLib 智能兜底**：拦截跨语种回退中的不同拉丁歌手撞名与版本/时长差误匹配，新增罗马音姓名无序分词匹配；第三方源新增 `score ≥ 60` + 时间轴双重门槛，原生歌词按是否带时间轴独立计数，常规四源有效带时间轴源 ≤ 1 时自动触发 LrcLib 兜底并自动检索中/英/日原名。
+- **修复 WSA / 转译环境人声分离（Sing）安装闪退与启动死循环**：按当前进程真实 ABI 锁定运行库、转译环境强制走安全 CPU 后端（`MNN_CPU` / `ORT_CPU`），并新增原生加载崩溃锁防止闪退死循环。
+- **底部输出设备名防跳动与两行优化**：按 24dp 图标视觉中心锚定并对重叠兄弟标签去重，消除切换歌词／播放列表时的上下跳动与重影；整体上移贴近图标，改为 11sp 最多两行完整展示长设备名。
+- **修复下拉通知栏／多任务缩放时播放页四角黑块**：优化 Kifranei 选项中的「播放页系统圆角」，全屏静止或窗口失焦时自动铺满四角防黑角，仅在滑动切换时贴合屏幕顶部圆角。
 
 ## 1.5.0 更新
 
@@ -137,7 +144,7 @@
 
 ## 安装与升级
 
-1. 在 AM++ 插件管理器导入 `Tcrrry-Lyrics-Plugin-1.5.0.zip`。
+1. 在 AM++ 插件管理器导入 `Tcrrry-Lyrics-Plugin-1.5.1.zip`。
 2. 需要离线机翻时，再导入 `Tcrrry-Translation-Plugin-1.0.1.zip` 并启用。
 3. 自行完全退出并重新打开宿主，在「翻译与注音」下载所需原语言模型。
 

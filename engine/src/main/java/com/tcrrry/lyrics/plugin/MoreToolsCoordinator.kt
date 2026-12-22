@@ -81,6 +81,7 @@ internal object MoreToolsCoordinator {
         LongPressPlaybackSpeed.attach(context)
         QueueActionBridge.attach(context)
         com.tcrrry.lyrics.sing.SingCoordinator.attach(context)
+        AdvancedRadioCoordinator.attach(context)
         installActivityResultHook(context)
 
         val host1626Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
@@ -171,6 +172,14 @@ internal object MoreToolsCoordinator {
 
     fun isPlaylistCoverSupported(): Boolean = coverFixer != null
 
+    fun isAdvancedRadioSupported(): Boolean = AdvancedRadioCoordinator.isSupported()
+    fun advancedRadioEnabled(context: Context): Boolean = AdvancedRadioCoordinator.isEnabled(context)
+    fun advancedRadioMenuSummary(context: Context): String = AdvancedRadioCoordinator.menuSummary(context)
+    fun setAdvancedRadioEnabled(context: Context, enabled: Boolean): Pair<Boolean, String> =
+        AdvancedRadioCoordinator.setEnabled(context, enabled)
+    fun openAdvancedRadioPanel(activity: Activity): Boolean =
+        AdvancedRadioCoordinator.openPanel(activity)
+
     private fun installSleepTimer(context: PluginContext, host1629: Boolean) {
         runCatching {
             val sleepPrefs = context.application.pluginPreferences(PREFS_SLEEP, Context.MODE_PRIVATE)
@@ -213,9 +222,11 @@ internal object MoreToolsCoordinator {
         ListenTogetherChatOverlay.attach()
         com.tcrrry.lyrics.listentogether.ListenTogetherManager.start()
         com.tcrrry.lyrics.sing.SingCoordinator.start()
+        AdvancedRadioCoordinator.start()
     }
 
     @Synchronized fun close() {
+        runCatching { AdvancedRadioCoordinator.close() }
         runCatching { com.tcrrry.lyrics.sing.SingCoordinator.close() }
         runCatching { QueueActionBridge.close() }
         runCatching { ListenTogetherLyricsChatPane.close() }

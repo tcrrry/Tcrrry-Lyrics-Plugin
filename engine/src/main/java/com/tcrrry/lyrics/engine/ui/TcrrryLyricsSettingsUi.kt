@@ -73,7 +73,7 @@ internal object TcrrryLyricsSettingsUi {
         parent.addView(menuRow(activity, "歌词效果", "辉光灵敏度、触发位置与短单元平滑") {
             bubbleDialog(activity, glowSettingsCard(activity, readSettings(), onSettingsChanged, refreshPage, id)).show()
         }, fullMargin(activity, 12))
-        parent.addView(menuRow(activity, "更多工具", "睡眠定时、歌单导出、封面修复与外观") {
+        parent.addView(menuRow(activity, "更多工具", "睡眠定时、高级电台、双地区名称与外观") {
             showMoreSettings(activity, id)
         }, fullMargin(activity, 12))
         parent.addView(menuRow(activity, "操作说明", "播放页歌词源按钮的三种操作") {
@@ -619,6 +619,7 @@ internal object TcrrryLyricsSettingsUi {
                         album = track?.album.orEmpty(),
                         expectedDurationMs = track?.durationMs ?: 0L,
                         limitPerSource = 5,
+                        appleMusicId = reqId,
                         forceRefresh = forceRefresh,
                         onSourceReady = { source, list ->
                             uiHandler.post {
@@ -1329,6 +1330,115 @@ internal object TcrrryLyricsSettingsUi {
         dialog.show()
     }
 
+    private fun showMediaTitleTranslationSettings(activity: Activity, onChanged: () -> Unit) {
+        val body = card(activity)
+        val colors = SettingsUiTheme.colors(activity)
+        val dialog = bubbleDialog(activity, body, compact = true)
+        val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
+        val hook = com.tcrrry.lyrics.engine.metadata.MediaTitleTranslationHook
+        lateinit var redraw: () -> Unit
+        redraw = {
+            body.removeAllViews()
+            body.addView(title(activity, "曲目与歌手双地区名称", 20f))
+            body.addView(
+                label(
+                    activity,
+                    "${hook.profile()}\n主名称跟随 AM++。固定中国大陆时补充原地区名称，其他模式补充中国大陆名称。重复名称只显示一次。",
+                    12.5f,
+                    colors.secondary,
+                ),
+                fullMargin(activity, 8),
+            )
+            val enabled = policy.mediaTitleTranslationEnabled(activity)
+            body.addView(binaryChoice(activity, "启用双地区名称", enabled) { on ->
+                policy.updateMediaTitleTranslationEnabled(activity, on)
+                hook.refreshPreferences(activity)
+                onChanged()
+                redraw()
+            }, fullMargin(activity, 12))
+            body.addView(binaryChoice(activity, "额外显示中文翻译", policy.extraChineseName(activity), enabled) { on ->
+                policy.updateExtraChineseName(activity, on)
+                hook.refreshPreferences(activity)
+                redraw()
+            }, fullMargin(activity, 8))
+            body.addView(label(activity,
+                "开启后，即使已有两个地区名称，也会尝试从音乐平台或离线扩展补充中文。没有不同的中文译名时不追加。",
+                12f, colors.secondary), fullMargin(activity, 8))
+            body.addView(action(activity, "清空名称缓存（" + hook.regionalCacheSize() + " 条）") {
+                hook.clearRegionalCache()
+                hook.clearCache()
+                toast(activity, "已清空名称缓存")
+                redraw()
+            }, fullMargin(activity, 10))
+            body.addView(action(activity, "关闭") { dialog.dismiss() }, fullMargin(activity, 10))
+        }
+        redraw()
+        dialog.show()
+    }
+
+    private fun showAdvancedRadioSettings(activity: Activity, onChanged: () -> Unit) {
+        val coordinator = com.tcrrry.lyrics.plugin.MoreToolsCoordinator
+        val colors = SettingsUiTheme.colors(activity)
+        val body = card(activity)
+        val dialog = bubbleDialog(activity, body, compact = true)
+        lateinit var redraw: () -> Unit
+        redraw = {
+            body.removeAllViews()
+            val supported = coordinator.isAdvancedRadioSupported()
+            val enabled = supported && coordinator.advancedRadioEnabled(activity)
+            body.addView(title(activity, "高级电台", 20f))
+            body.addView(
+                label(
+                    activity,
+                    "自定义歌手电台、AM 相似歌手/歌曲无限延伸，以及播放页三点菜单中的「音乐快捷操作」。",
+                    12.5f,
+                    colors.secondary,
+                ),
+                fullMargin(activity, 8),
+            )
+            body.addView(
+                binaryChoice(activity, "启用高级电台", enabled, supported) { on ->
+                    val (ok, msg) = coordinator.setAdvancedRadioEnabled(activity, on)
+                    if (!ok) toast(activity, msg)
+                    onChanged()
+                    redraw()
+                },
+                fullMargin(activity, 12),
+            )
+            body.addView(
+                action(activity, "打开高级电台面板", emphasized = true) {
+                    if (!supported) {
+                        toast(activity, "仅适配 Apple Music 7.1.0（1635）")
+                        return@action
+                    }
+                    dialog.dismiss()
+                    coordinator.openAdvancedRadioPanel(activity)
+                    onChanged()
+                }.apply {
+                    isEnabled = supported
+                    alpha = if (supported) 1f else 0.45f
+                },
+                fullMargin(activity, 10),
+            )
+            body.addView(
+                label(
+                    activity,
+                    if (supported) {
+                        "若此前安装过独立的「Tcrrry 歌手电台」插件，请在 AM++ 中停用旧独立版以免重复挂载（原有电台与本机听歌记录会自动迁移）。"
+                    } else {
+                        "当前宿主版本暂不支持高级电台（仅适配 Apple Music 7.1.0 / 1635）。"
+                    },
+                    12f,
+                    colors.secondary,
+                ),
+                fullMargin(activity, 10),
+            )
+            body.addView(action(activity, "关闭") { dialog.dismiss() }, fullMargin(activity, 10))
+        }
+        redraw()
+        dialog.show()
+    }
+
     private fun showOutputDeviceIcons(activity: Activity) {
         val routing = dev.kifranei.ampp.media.SystemAudioOutput(activity,
             activity.getSystemService(android.media.AudioManager::class.java)) {}
@@ -1404,6 +1514,43 @@ internal object TcrrryLyricsSettingsUi {
         ) { enabled ->
             com.tcrrry.lyrics.plugin.MoreToolsCoordinator.setCoverFixEnabled(activity, enabled)
         }, fullMargin(activity, 14))
+
+        val radioRow = menuRow(activity, "高级电台", com.tcrrry.lyrics.plugin.MoreToolsCoordinator.advancedRadioMenuSummary(activity)) {}
+        var radioSummaryView: TextView? = null
+        run {
+            val leftCol = (radioRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
+            radioSummaryView = leftCol?.getChildAt(1) as? TextView
+        }
+        radioRow.setOnClickListener { view ->
+            SettingsDialogMotion.from(view) {
+                showAdvancedRadioSettings(activity) {
+                    val summary = com.tcrrry.lyrics.plugin.MoreToolsCoordinator.advancedRadioMenuSummary(activity)
+                    radioSummaryView?.text = summary
+                    radioRow.contentDescription = "高级电台，$summary"
+                }
+            }
+        }
+        body.addView(radioRow, fullMargin(activity, 14))
+
+        val dualPolicy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
+        fun dualRegionSummary(): String =
+            if (dualPolicy.mediaTitleTranslationEnabled(activity)) "已开启 · 自动跟随 AM++" else "已关闭"
+        val dualRegionRow = menuRow(activity, "曲目与歌手双地区名称", dualRegionSummary()) {}
+        var dualRegionSummaryView: TextView? = null
+        run {
+            val leftCol = (dualRegionRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
+            dualRegionSummaryView = leftCol?.getChildAt(1) as? TextView
+        }
+        dualRegionRow.setOnClickListener { view ->
+            SettingsDialogMotion.from(view) {
+                showMediaTitleTranslationSettings(activity) {
+                    val summary = dualRegionSummary()
+                    dualRegionSummaryView?.text = summary
+                    dualRegionRow.contentDescription = "曲目与歌手双地区名称，$summary"
+                }
+            }
+        }
+        body.addView(dualRegionRow, fullMargin(activity, 14))
 
         val listenRow = menuRow(activity, "一起听", com.tcrrry.lyrics.plugin.MoreToolsCoordinator.listenTogetherMenuSummary()) {}
         var listenSummaryView: TextView? = null
@@ -6353,6 +6500,7 @@ internal object TcrrryLyricsSettingsUi {
                         album = track?.album.orEmpty(),
                         expectedDurationMs = track?.durationMs ?: 0L,
                         limitPerSource = 5,
+                        appleMusicId = reqId,
                         forceRefresh = forceRefresh,
                     )
                 }

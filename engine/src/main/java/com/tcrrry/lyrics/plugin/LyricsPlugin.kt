@@ -91,6 +91,7 @@ class LyricsPlugin : AmppPlugin() {
         })
         PlaybackModeOptimization.attach(context)
         MoreToolsCoordinator.attach(context)
+        com.tcrrry.lyrics.engine.metadata.MediaTitleTranslationHook.install(context)
         context.onClose { android.os.Handler(android.os.Looper.getMainLooper()).post { onStop() } }
     }
     override fun onStart() {
@@ -107,6 +108,7 @@ class LyricsPlugin : AmppPlugin() {
     override fun onStop() {
         ListenTogetherLyricsChatPane.close()
         ListenTogetherChatOverlay.close()
+        com.tcrrry.lyrics.engine.metadata.MediaTitleTranslationHook.close()
         MoreToolsCoordinator.close()
         PlaybackModeOptimization.close()
         RubyPronunciationRows.close()

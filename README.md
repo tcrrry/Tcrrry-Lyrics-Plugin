@@ -1,17 +1,22 @@
 # Tcrrry 歌词增强
 
-当前正式版 **1.5.1**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.5／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
+当前正式版 **1.5.2**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.5／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
 
-[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.1.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.1/Tcrrry-Lyrics-Plugin-1.5.1.zip)
+[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.2.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.2/Tcrrry-Lyrics-Plugin-1.5.2.zip)
 [![下载翻译插件 ZIP](docs/images/downloads/translation-zip.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
 
-[1.5.1 发布说明](docs/RELEASE-1.5.1.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
+[1.5.2 发布说明](docs/RELEASE-1.5.2.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
 
 只需要歌词功能，导入歌词 ZIP 即可。需要离线机器翻译，再导入并启用翻译 ZIP；两个文件都在 AM++ 插件管理器导入，**无需安装翻译 APK**。中文模型内置，其他语言按需下载；下载语言包需要开启代理，下载完成后可离线使用。
 
 ## 一起听
 
 在 Apple Music 1626、1629、1631 或 1635 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+
+## 1.5.2 更新
+
+- **正式集成「高级电台」（原独立歌手电台融合至「更多工具」）**：位于「更多工具 → 自定义歌单封面修复」下方，支持自定义歌手电台、歌单同步选人、权重调节、新鲜度与本机听歌记录、AM 原生相似歌手／相似歌曲无限延伸、三点菜单「音乐快捷操作」及可选后台 AM 原生探索池；修复长队列 100 首截断、空待播窗口 `how=10` 静默丢弃、相似延伸双向偏好排序与临时不听／长期倍率独立分槽问题；首次启动自动无损迁移旧独立版电台与听歌数据。
+- **新增「曲目与歌手双地区名称」并归入「更多工具」**：紧接「高级电台」下方，自动跟随 AM++ 补充原地区或中国大陆曲名与歌手名（支持可选额外中文译名与本地缓存管理），并联动提升跨地区曲目歌词匹配精度。
 
 ## 1.5.1 更新
 

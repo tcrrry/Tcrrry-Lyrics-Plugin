@@ -435,7 +435,7 @@ internal class FallbackLyricsTranslation(private val context: Context,
                                 fun findPreferredCandidate(src: String): com.tcrrry.lyrics.sources.DirectLyricsRepository.Result? =
                                     findCachedCandidate(src)
                                         ?: platformRepository.fetchBestFromSource(
-                                            src, track.title, track.artist, track.album, track.durationMs,
+                                            src, track.title, track.artist, track.album, track.durationMs, appleMusicId = id,
                                         )?.also { TcrrryLyricsHistory.remember(context, id, it) }
                                 if (wantedSources.isNotEmpty() && transPref != null && pronPref != null) {
                                     wantedSources.mapNotNull(::findPreferredCandidate)
@@ -448,7 +448,7 @@ internal class FallbackLyricsTranslation(private val context: Context,
                                         cachedByProvider.values.filterNotNull().toMutableList()
                                     } else {
                                         val fetched = platformRepository.resolveLyrics(
-                                            track.title, track.artist, track.album, track.durationMs,
+                                            track.title, track.artist, track.album, track.durationMs, appleMusicId = id,
                                         ).let { listOf(it) + it.alternatives }
                                             .filter { it.lyrics.isNotBlank() }
                                             .toMutableList()
@@ -468,7 +468,7 @@ internal class FallbackLyricsTranslation(private val context: Context,
                                             autoResults += preferred
                                         } else if (autoResults.none { it.source == src && it.score >= 50 }) {
                                             platformRepository.fetchBestFromSource(
-                                                src, track.title, track.artist, track.album, track.durationMs,
+                                                src, track.title, track.artist, track.album, track.durationMs, appleMusicId = id,
                                             )?.let {
                                                 TcrrryLyricsHistory.remember(context, id, it)
                                                 autoResults.removeAll { r -> r.source == src }

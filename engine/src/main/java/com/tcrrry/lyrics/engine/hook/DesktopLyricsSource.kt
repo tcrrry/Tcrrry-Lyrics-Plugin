@@ -118,7 +118,7 @@ internal class DesktopLyricsSource(
                 }
             }
                 ?: repository.rematch(selected, track.title, track.artist, track.album,
-                    track.durationMs, excluded)?.also {
+                    track.durationMs, excluded, track.appleMusicId)?.also {
                     TcrrryLyricsHistory.remember(context, track.appleMusicId, it)
                 }
         } ?: return null
@@ -727,6 +727,7 @@ internal class DesktopLyricsSource(
                                     track.artist,
                                     track.album,
                                     track.durationMs,
+                                    appleMusicId = track.appleMusicId,
                                 )
                                 if (fetched != null) {
                                     TcrrryLyricsHistory.remember(context, track.appleMusicId, fetched)
@@ -813,7 +814,7 @@ internal class DesktopLyricsSource(
                     "三源并行搜索中 · 时长 ${track.durationMs / 1000} 秒")
                 val job = FutureTask<Unit> {
                     val found = runCatching {
-                        autoRepository.resolveLyrics(track.title, track.artist, track.album, track.durationMs) { partial ->
+                        autoRepository.resolveLyrics(track.title, track.artist, track.album, track.durationMs, track.appleMusicId) { partial ->
                             if (partial.lyrics.isNotBlank()) {
                                 TcrrryLyricsHistory.remember(context, track.appleMusicId, partial)
                                 val refresh = synchronized(fresh) {

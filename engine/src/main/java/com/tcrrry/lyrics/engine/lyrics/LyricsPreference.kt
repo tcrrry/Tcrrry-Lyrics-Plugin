@@ -186,4 +186,45 @@ internal object LyricsPreference {
         prefs(context).edit().putBoolean("quality_first", quality).putBoolean("smooth_short_units", smooth)
             .putInt("revision", revision(context) + 1).apply()
     }
+
+    fun originalRegionFirst(context: Context) = prefs(context).getBoolean("regional_original_first", true)
+    fun updateOriginalRegionFirst(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("regional_original_first", enabled).apply()
+    }
+    fun regionalParentheses(context: Context) = prefs(context).getBoolean("regional_parentheses", true)
+    fun updateRegionalParentheses(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("regional_parentheses", enabled).apply()
+    }
+    fun extraChineseName(context: Context) = prefs(context).getBoolean("regional_extra_chinese", false)
+    fun updateExtraChineseName(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("regional_extra_chinese", enabled).apply()
+    }
+    fun regionalTranslationFallback(context: Context) = prefs(context).getBoolean("regional_translation_fallback", false)
+    fun updateRegionalTranslationFallback(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("regional_translation_fallback", enabled).apply()
+    }
+    fun mediaTitleTranslationEnabled(context: Context) = prefs(context).getBoolean("media_title_translation_enabled", true)
+    fun updateMediaTitleTranslationEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("media_title_translation_enabled", enabled).apply()
+    }
+    fun mediaTitleTranslateSongs(context: Context) = prefs(context).getBoolean("media_title_translate_songs", true)
+    fun updateMediaTitleTranslateSongs(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("media_title_translate_songs", enabled).apply()
+    }
+    fun mediaTitleTranslateArtists(context: Context) = prefs(context).getBoolean("media_title_translate_artists", true)
+    fun updateMediaTitleTranslateArtists(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("media_title_translate_artists", enabled).apply()
+    }
+    fun mediaArtistReading(context: Context) = prefs(context).getBoolean("media_artist_reading", true)
+    fun updateMediaArtistReading(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("media_artist_reading", enabled).apply()
+    }
+    fun mediaTitleIncludePlayer(context: Context) = prefs(context).getBoolean("media_title_include_player", true)
+    fun updateMediaTitleIncludePlayer(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("media_title_include_player", enabled).apply()
+    }
+    fun mediaTitleOfflineFallback(context: Context) = prefs(context).getBoolean("media_title_offline_fallback", true)
+    fun updateMediaTitleOfflineFallback(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("media_title_offline_fallback", enabled).apply()
+    }
 }

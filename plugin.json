@@ -4,9 +4,9 @@
   "id": "com.tcrrry.lyrics",
   "name": "Tcrrry 歌词增强",
   "author": "Tcrrry",
-  "versionName": "1.5.1",
-  "versionCode": 197,
+  "versionName": "1.5.2",
+  "versionCode": 212,
   "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
   "minAndroidApi": 31,
-  "description": "基于 AM++ SDK v2 与 Apple Music 7.1.0（1635）；修复冷门专辑歌词误匹配与评分门槛 LrcLib 智能兜底、修复 WSA/转译环境人声分离闪退与启动死循环、修复底部设备名跳动并支持两行显示，以及修复下拉通知栏缩放时的播放页四角黑块。"
+  "description": "基于 AM++ SDK v2 与 Apple Music 7.1.0（1635）；正式集成「高级电台」（自定义歌手电台、AM 原生相似歌手/歌曲无限延伸与三点菜单音乐快捷操作）、新增「曲目与歌手双地区名称」并统一归入更多工具，同时接入双地区目录名提升歌词跨语种匹配精度。"
 }

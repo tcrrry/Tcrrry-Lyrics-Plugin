@@ -106,7 +106,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
     private val excludedRecords = ThreadLocal<Set<String>>()
 
     fun rematch(source: String, track: String, artist: String, album: String,
-                durationMs: Long, excluded: Set<String>): Result? {
+                durationMs: Long, excluded: Set<String>, appleMusicId: Long = 0L): Result? {
         excludedRecords.set(excluded.toSet())
         try {
             fun query(title: String, singer: String, albumName: String): Result? = when (source) {
@@ -118,7 +118,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
             }
             val direct = query(track, artist, album)
             if (direct != null && direct.score >= MIN_ACCEPTABLE_SCORE) return direct
-            val identity = resolveLocalizedIdentity(track, artist, album, durationMs) ?: return null
+            val identity = resolveLocalizedIdentity(track, artist, album, durationMs, appleMusicId) ?: return null
             return query(identity.track, identity.artist, identity.album.ifBlank { album })
                 ?.takeIf { it.score >= MIN_ACCEPTABLE_SCORE }
         } finally { excludedRecords.remove() }
@@ -198,7 +198,8 @@ class DirectLyricsRepository @JvmOverloads constructor(
         artist: String,
         album: String = "",
         expectedDurationMs: Long = 0L,
-        onPartial: (Result) -> Unit = {}
+        appleMusicId: Long = 0L,
+        onPartial: (Result) -> Unit = {},
     ): Result {
         val direct = resolveFromProviders(track, artist, expectedDurationMs, album = album, onCandidate = onPartial)
         val current = (listOf(direct) + direct.alternatives).filter { isUsableLyrics(it.lyrics) }
@@ -210,7 +211,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         if (current.isNotEmpty()) onPartial(direct)
 
         val identity = runCatching {
-            resolveLocalizedIdentity(track, artist, album, expectedDurationMs)
+            resolveLocalizedIdentity(track, artist, album, expectedDurationMs, appleMusicId)
         }.onFailure { error ->
             Log.w(
                 LOG_TAG,
@@ -366,10 +367,11 @@ class DirectLyricsRepository @JvmOverloads constructor(
         artist: String,
         album: String = "",
         expectedDurationMs: Long = 0L,
+        appleMusicId: Long = 0L,
     ): Result? {
         if (track.isBlank()) return null
         return runCatching {
-            rematch(source, track, artist, album, expectedDurationMs, emptySet())
+            rematch(source, track, artist, album, expectedDurationMs, emptySet(), appleMusicId)
         }.getOrNull()
     }
 
@@ -380,10 +382,11 @@ class DirectLyricsRepository @JvmOverloads constructor(
         expectedDurationMs: Long = 0L,
         limitPerSource: Int = 5,
         forceRefresh: Boolean = false,
+        appleMusicId: Long = 0L,
         onSourceReady: (String, List<Result>) -> Unit = { _, _ -> },
     ): Map<String, List<Result>> {
         if (track.isBlank()) return emptyMap()
-        val cacheKey = "${normalize(track)}|${normalize(artist)}|${expectedDurationMs / 2_000L}"
+        val cacheKey = "$appleMusicId|${normalize(track)}|${normalize(artist)}|${expectedDurationMs / 2_000L}"
         val nowMs = System.currentTimeMillis()
         if (!forceRefresh) {
             browseCache[cacheKey]?.takeIf { nowMs - it.cachedAtMs <= BROWSE_CACHE_TTL_MS }?.let { cached ->
@@ -401,14 +404,14 @@ class DirectLyricsRepository @JvmOverloads constructor(
             val futures = listOf(
                 pool.submit(Callable {
                     val list = runCatching {
-                        browseQqCandidates(track, artist, album, expectedDurationMs, limitPerSource)
+                        browseQqCandidates(track, artist, album, expectedDurationMs, limitPerSource, appleMusicId)
                     }.getOrDefault(emptyList())
                     collected["QQ音乐"] = list
                     runCatching { onSourceReady("QQ音乐", list) }
                 }),
                 pool.submit(Callable {
                     val list = runCatching {
-                        browseNetEaseCandidates(track, artist, album, expectedDurationMs, limitPerSource)
+                        browseNetEaseCandidates(track, artist, album, expectedDurationMs, limitPerSource, appleMusicId)
                     }.getOrDefault(emptyList())
                     collected["网易云音乐"] = list
                     runCatching { onSourceReady("网易云音乐", list) }
@@ -614,6 +617,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         album: String,
         expectedDurationMs: Long,
         limit: Int,
+        appleMusicId: Long = 0L,
     ): List<Result> {
         val headers = mapOf(
             "Accept" to "application/json",
@@ -675,7 +679,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         var activeAlbum = album
         var scored = scoreQqBatch(rawItems, activeArtist, activeAlbum).toMutableList()
         if ((scored.maxOfOrNull { it.second } ?: 0) < 75 && expectedDurationMs > 0L) {
-            val identity = runCatching { resolveLocalizedIdentity(track, artist, album, expectedDurationMs) }.getOrNull()
+            val identity = runCatching { resolveLocalizedIdentity(track, artist, album, expectedDurationMs, appleMusicId) }.getOrNull()
             if (identity != null) {
                 activeArtist = identity.artist.ifBlank { artist }
                 activeAlbum = identity.album.ifBlank { album }
@@ -768,6 +772,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         album: String,
         expectedDurationMs: Long,
         limit: Int,
+        appleMusicId: Long = 0L,
     ): List<Result> {
         val headers = mapOf(
             "Accept" to "application/json",
@@ -829,7 +834,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
         var activeAlbum = album
         var scored = scoreNeBatch(rawItems, activeArtist, activeAlbum).toMutableList()
         if ((scored.maxOfOrNull { it.second } ?: 0) < 75 && expectedDurationMs > 0L) {
-            val identity = runCatching { resolveLocalizedIdentity(track, artist, album, expectedDurationMs) }.getOrNull()
+            val identity = runCatching { resolveLocalizedIdentity(track, artist, album, expectedDurationMs, appleMusicId) }.getOrNull()
             if (identity != null) {
                 activeArtist = identity.artist.ifBlank { artist }
                 activeAlbum = identity.album.ifBlank { album }
@@ -2241,9 +2246,12 @@ class DirectLyricsRepository @JvmOverloads constructor(
         track: String,
         artist: String,
         album: String,
-        expectedDurationMs: Long
+        expectedDurationMs: Long,
+        appleMusicId: Long = 0L,
     ): ResolvedIdentity? {
         if (expectedDurationMs <= 0L) return null
+        com.tcrrry.lyrics.engine.metadata.CatalogLyricNames.alternate(appleMusicId, track, artist, ::versionTags)
+            ?.let { (name, singer) -> return ResolvedIdentity(name, singer, album) }
         val cacheKey = listOf(track, artist, album, (expectedDurationMs / 2_000L).toString())
             .joinToString("\u0000") { normalize(it) }
         identityCache[cacheKey]?.let { return it }

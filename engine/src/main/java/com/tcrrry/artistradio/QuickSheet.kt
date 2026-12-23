@@ -609,9 +609,9 @@ internal class QuickSheet(
             app.art.load(artwork, coverUrls, round = false, portraitCrop = false)
 
             val info = box().apply { setPadding(dp(12), 0, dp(8), 0) }
-            info.put(label(song.title.ifBlank { "音乐快捷操作" }, 17.5f, colors.text, weight = 600).apply { short() }, gap = 2)
+            info.put(label(song.title.ifBlank { "高级电台" }, 17.5f, colors.text, weight = 600).apply { short() }, gap = 2)
             val subText = listOf(a.name, song.album).filter { it.isNotBlank() }.joinToString(" · ")
-            val subTv = label(subText.ifBlank { "音乐快捷操作" }, 12.5f, colors.secondary).apply { short() }
+            val subTv = label(subText.ifBlank { "高级电台" }, 12.5f, colors.secondary).apply { short() }
             headerSubtitleTv = subTv
             info.put(subTv)
             if (g != null) {
@@ -690,7 +690,7 @@ internal class QuickSheet(
                 whyRecommended()
             }
             "listen" -> { rebuildHeader("连听歌手"); listenOptions() }
-            "boost","rest" -> { rebuildHeader(if(page=="boost") "多听一点" else "少听设置"); preferenceOptions() }
+            "boost","rest" -> { rebuildHeader(if(page=="boost") "增加推荐" else "推荐偏好"); preferenceOptions() }
             else -> { rebuildHeader(null); home() }
         }
         if (backdropCaptured) {
@@ -777,7 +777,7 @@ internal class QuickSheet(
         body.put(play,gap=12)
 
         val adjust=glassCard(9,9)
-        adjust.put(split("多听一点",(if(prefs.preferArtist)"歌手" else "歌曲")+" · "+formatQuickMult(prefs.frequency),{
+        adjust.put(split("增加推荐",(if(prefs.preferArtist)"歌手" else "歌曲")+" · "+formatQuickMult(prefs.frequency),{
             applyRule(prefs.preferArtist,prefs.frequency,0)
         },{
             artistTarget=prefs.preferArtist
@@ -785,7 +785,7 @@ internal class QuickSheet(
             render("boost")
         }),gap=6)
         val days=if(prefs.permanent) 0 else prefs.days
-        val negativeTitle=if(prefs.reduceMode)"减少推荐" else if(days==0)"不再听" else "暂时不听"
+        val negativeTitle=if(prefs.reduceMode)"减少推荐" else if(days==0)"永久屏蔽" else "暂停推荐"
         val negativeHint=(if(prefs.negativeArtist)"歌手" else "歌曲")+" · "+
             if(prefs.reduceMode) formatQuickMult(prefs.reduction) else timeText(days)
         adjust.put(split(negativeTitle,negativeHint,{
@@ -970,8 +970,8 @@ internal class QuickSheet(
         card.put(liquidSegmented("对象",listOf("歌曲","歌手"),if(artistTarget)1 else 0) {
             artistTarget=it==1
         },gap=14)
-        if(!more) card.put(chipRow(listOf("暂时不听","减少推荐"),if(reduce)1 else 0) {
-            reduce=it==1
+        if(!more) card.put(liquidSegmented("推荐偏好",listOf("减少推荐","暂停推荐"),if(reduce)0 else 1) {
+            reduce=it==0
             render("rest",false)
         },gap=12)
         val options=if(more) factors else if(reduce) reductions else durations

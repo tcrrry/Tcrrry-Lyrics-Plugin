@@ -1,17 +1,23 @@
 # Tcrrry 歌词增强
 
-当前正式版 **1.5.2**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.5／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
+当前正式版 **1.5.3**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.5／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
 
-[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.2.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.2/Tcrrry-Lyrics-Plugin-1.5.2.zip)
+[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.3.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.3/Tcrrry-Lyrics-Plugin-1.5.3.zip)
 [![下载翻译插件 ZIP](docs/images/downloads/translation-zip.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
 
-[1.5.2 发布说明](docs/RELEASE-1.5.2.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
+[1.5.3 发布说明](docs/RELEASE-1.5.3.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
 
 只需要歌词功能，导入歌词 ZIP 即可。需要离线机器翻译，再导入并启用翻译 ZIP；两个文件都在 AM++ 插件管理器导入，**无需安装翻译 APK**。中文模型内置，其他语言按需下载；下载语言包需要开启代理，下载完成后可离线使用。
 
 ## 一起听
 
 在 Apple Music 1626、1629、1631 或 1635 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+
+## 1.5.3 更新
+
+- **「高级电台」液态玻璃界面与动效全面升级**：电台设置底板接入实时液态玻璃材质并新增独立「液态玻璃」开关（默认开启）；歌手来源、排序、新鲜度依据、连听位置、偏好范围与推荐偏好全面换用液态玻璃分段控件并加入页面滑动过渡；相似歌手比例改为同款平滑滑块（`0%`～`80%`）；清理正式版偏好页中的测试调试卡片。
+- **仿 AM++ 播放页原生拉起／收起手势与顶部把手**：打开整页平滑拉起，点击顶部把手即可收起，支持按住把手、顶栏或在列表顶继续下拉 1:1 跟手收起与惯性回弹，且拖拽过程实时锁定液态玻璃底层背景不漂移。
+- **入口名称与图标统一**：三点菜单入口与快捷页文案统一升级为 **「高级电台」** 并换装全新电台波纹图标（增加推荐 / 减少推荐 / 暂停推荐 / 永久屏蔽）。
 
 ## 1.5.2 更新
 

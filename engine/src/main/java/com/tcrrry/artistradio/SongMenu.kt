@@ -74,18 +74,15 @@ private class QuickActionsMenuIconDrawable(private var tintColor: Int = Color.WH
         canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
         canvas.scale(w / 24f, h / 24f)
 
-        // Three horizontal audio-control slider bars with crisp hollow/filled knobs
-        canvas.drawLine(3.5f, 6.5f, 12.5f, 6.5f, paint)
-        canvas.drawLine(17.5f, 6.5f, 20.5f, 6.5f, paint)
-        canvas.drawCircle(15.0f, 6.5f, 2.3f, paint)
-
-        canvas.drawLine(3.5f, 12.0f, 6.5f, 12.0f, paint)
-        canvas.drawLine(11.5f, 12.0f, 20.5f, 12.0f, paint)
-        canvas.drawCircle(9.0f, 12.0f, 2.3f, paint)
-
-        canvas.drawLine(3.5f, 17.5f, 13.5f, 17.5f, paint)
-        canvas.drawLine(18.5f, 17.5f, 20.5f, 17.5f, paint)
-        canvas.drawCircle(16.0f, 17.5f, 2.3f, fillPaint)
+        // Radio waves around a three-bar waveform, using the native menu tint.
+        for (r in listOf(7f,10.3f)) {
+            val oval=android.graphics.RectF(12f-r,12f-r,12f+r,12f+r)
+            canvas.drawArc(oval,-42f,84f,false,paint)
+            canvas.drawArc(oval,138f,84f,false,paint)
+        }
+        canvas.drawLine(9f,10f,9f,14f,paint)
+        canvas.drawLine(12f,7.6f,12f,16.4f,paint)
+        canvas.drawLine(15f,10f,15f,14f,paint)
 
         canvas.restoreToCount(save)
     }
@@ -146,7 +143,7 @@ private class QuickActionsMenuIconDrawable(private var tintColor: Int = Color.WH
 }
 
 /**
- * Injects 「音乐快捷操作」 directly as a native menu row inside Apple Music 7.1.0 (1635)'s
+ * Injects 「高级电台」 directly as a native menu row inside Apple Music 7.1.0 (1635)'s
  * ActionSheet (`gh` / `qg`), so it works uniformly inside BOTH:
  * 1. Native Apple Music three-dot ActionSheet (Now Playing, Library, Playlists, Albums, Search, Radio)
  * 2. `Tcrrry-Lyrics-Plugin`'s floating iOS liquid glass three-dot menu (which reads `gh` directly)
@@ -154,7 +151,7 @@ private class QuickActionsMenuIconDrawable(private var tintColor: Int = Color.WH
 internal class SongMenu(val app: ArtistRadio) {
     companion object {
         internal const val QUICK_ROW_ID = "tcrrry_artist_radio_quick_menu_row"
-        internal const val QUICK_ROW_LABEL = "音乐快捷操作"
+        internal const val QUICK_ROW_LABEL = "高级电台"
     }
 
     private val movedRows=mutableListOf<Pair<java.lang.ref.WeakReference<Any>,Int>>()

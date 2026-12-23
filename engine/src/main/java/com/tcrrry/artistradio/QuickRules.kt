@@ -51,6 +51,7 @@ internal class QuickSettings(j: JSONObject? = null, now: Long = System.currentTi
     var endless = j?.optBoolean("endless") == true
     var preferArtist = j?.optBoolean("preferArtist",true) ?: true
     var frequency = j?.optInt("frequency",150)?.takeIf { it in listOf(125,150,200,300,500) } ?: 150
+    var liquidSettings = j?.optBoolean("liquidSettings",true) ?: true
     var stationOnly = j?.optBoolean("stationOnly") == true
     var reduceMode=j?.optBoolean("reduceMode")==true
     var negativeArtist=j?.optBoolean("negativeArtist")==true
@@ -63,7 +64,7 @@ internal class QuickSettings(j: JSONObject? = null, now: Long = System.currentTi
         .put("count", count)
         .put("excludeSongArtist",excludeSongArtist).put("excludeSimilarArtist",excludeSimilarArtist).put("similarCleanVersions",similarCleanVersions)
         .put("similarCount",similarCount).put("similarArtist",similarArtist).put("position",position).put("tail",position==1).put("source",source).put("endless",endless)
-        .put("preferArtist",preferArtist).put("frequency",frequency).put("stationOnly",stationOnly).put("permanent",permanent)
+        .put("preferArtist",preferArtist).put("frequency",frequency).put("liquidSettings",liquidSettings).put("stationOnly",stationOnly).put("permanent",permanent)
         .put("days", days).put("reduceMode",reduceMode).put("negativeArtist",negativeArtist).put("reduction",reduction)
         .put("rules", JSONArray(rules.filter { it.active(now) }.map { it.json() }))
 

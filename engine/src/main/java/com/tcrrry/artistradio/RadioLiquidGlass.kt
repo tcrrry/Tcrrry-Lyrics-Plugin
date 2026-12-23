@@ -8,7 +8,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -23,6 +25,7 @@ import android.view.PixelCopy
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.Window
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -537,6 +540,8 @@ internal class RadioLiquidBackdrop(
         private set
     val hasSnapshot: Boolean get() = snapshot != null
     override val isCoordinatesDependent: Boolean = true
+    @Volatile
+    var yOffsetPx: Float = 0f
 
     fun capture(ready: (Boolean) -> Unit) {
         val target = input ?: return ready(false)
@@ -606,13 +611,13 @@ internal class RadioLiquidBackdrop(
         }
     }
 
-    fun drawNative(canvas: Canvas, view: View, paint: Paint, destination: RectF): Boolean {
+    fun drawNative(canvas: Canvas, view: View, paint: Paint, destination: RectF, yOffsetPx: Float = 0f): Boolean {
         val bmp = snapshot ?: return false
         if (closed || bmp.isRecycled) return false
         source.getLocationOnScreen(sourcePosition)
         RadioDialogMotion.layoutPositionOnScreen(view, targetPosition)
         val x = (targetPosition[0] - sourcePosition[0]).toFloat()
-        val y = (targetPosition[1] - sourcePosition[1]).toFloat()
+        val y = (targetPosition[1] - sourcePosition[1]).toFloat() + yOffsetPx
         destination.set(-x, -y, width - x, height - y)
         paint.color = Color.WHITE
         canvas.drawBitmap(bmp, null, destination, paint)
@@ -627,7 +632,7 @@ internal class RadioLiquidBackdrop(
         if (closed || coordinates == null || !coordinates.isAttached) return
         RadioDialogMotion.layoutPositionOnScreen(consumer, targetPosition)
         val local = coordinates.localToRoot(Offset.Zero)
-        drawAtScreenOrigin(targetPosition[0].toFloat() + local.x, targetPosition[1].toFloat() + local.y)
+        drawAtScreenOrigin(targetPosition[0].toFloat() + local.x, targetPosition[1].toFloat() + local.y + yOffsetPx)
     }
 
     internal fun DrawScope.drawAtScreenOrigin(screenX: Float, screenY: Float) {
@@ -668,56 +673,96 @@ internal class RadioLiquidBackdrop(
  * 24dp corners, 28dp GPU RenderEffect blurred backdrop, translucent WCAG 4.5:1 wash,
  * 36%-height top specular sheen, and 1dp luminous border (`0x52FFFFFF` / `0x90FFFFFF`).
  */
-internal class RadioLiquidFrostedView(context: Context, private val radiusDp: Float = 24f) : View(context) {
+internal class RadioLiquidFrostedView(
+    context: Context,
+    private val radiusDp: Float = 24f,
+    private val topOnly: Boolean = false,
+) : View(context) {
     var backdrop: RadioLiquidBackdrop? = null
+    var yOffsetPx: Float = 0f
+        set(value) {
+            if (field != value) {
+                field = value
+                backdrop?.yOffsetPx = value
+                invalidate()
+            }
+        }
+    private val radiusPx = RadioTheme.dpF(context, radiusDp)
+    private val topRadii = floatArrayOf(radiusPx, radiusPx, radiusPx, radiusPx, 0f, 0f, 0f, 0f)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val target = RectF()
     private val edge = RectF()
+    private val borderPath = Path()
     private var sheenWidth = -1
     private var sheenHeight = -1
     private var sheenDark = false
+    private var borderWidth = -1
+    private var borderHeight = -1
+
+    init {
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                if (topOnly) {
+                    outline.setRoundRect(0, 0, view.width, view.height + radiusPx.toInt() + 1, radiusPx)
+                } else {
+                    outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
+                }
+            }
+        }
+        clipToOutline = true
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
         val colors = RadioTheme.colors(context)
         val dark = colors.dark
+
+        // Hardware clipToOutline clips the top rounded corners cleanly at GPU level without per-frame clipPath stencil flicker.
         val material = backdrop
-        val drewSnapshot = material != null && material.drawNative(canvas, this, paint, target)
+        val drewSnapshot = material != null && material.drawNative(canvas, this, paint, target, yOffsetPx)
         if (!drewSnapshot) {
             canvas.drawColor(colors.surface)
         } else {
             paint.shader = null
             paint.color = material.washColor
             paint.style = Paint.Style.FILL
-            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+            canvas.drawRect(0f, 0f, w, h, paint)
         }
 
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val radius = RadioTheme.dpF(context, radiusDp)
-        if (w > 0f && h > 0f) {
-            if (sheenWidth != width || sheenHeight != height || sheenDark != dark) {
-                sheenWidth = width
-                sheenHeight = height
-                sheenDark = dark
-                sheenPaint.shader = LinearGradient(
-                    0f, 0f, 0f, h * 0.36f,
-                    if (dark) 0x1EFFFFFF else 0x38FFFFFF,
-                    0x00FFFFFF,
-                    Shader.TileMode.CLAMP,
-                )
-            }
-            edge.set(0f, 0f, w, h)
-            canvas.drawRoundRect(edge, radius, radius, sheenPaint)
+        if (sheenWidth != width || sheenHeight != height || sheenDark != dark) {
+            sheenWidth = width
+            sheenHeight = height
+            sheenDark = dark
+            sheenPaint.shader = LinearGradient(
+                0f, 0f, 0f, h * 0.36f,
+                if (dark) 0x1EFFFFFF else 0x38FFFFFF,
+                0x00FFFFFF,
+                Shader.TileMode.CLAMP,
+            )
         }
+        canvas.drawRect(0f, 0f, w, h * 0.36f, sheenPaint)
 
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = resources.displayMetrics.density
         paint.color = if (dark) 0x52FFFFFF else 0x90FFFFFF.toInt()
         val inset = paint.strokeWidth * 0.5f
-        edge.set(inset, inset, w - inset, h - inset)
-        canvas.drawRoundRect(edge, radius, radius, paint)
+        if (topOnly) {
+            if (borderWidth != width || borderHeight != height) {
+                borderWidth = width
+                borderHeight = height
+                borderPath.reset()
+                edge.set(inset, inset, w - inset, h + radiusPx)
+                borderPath.addRoundRect(edge, topRadii, Path.Direction.CW)
+            }
+            canvas.drawPath(borderPath, paint)
+        } else {
+            edge.set(inset, inset, w - inset, h - inset)
+            canvas.drawRoundRect(edge, radiusPx, radiusPx, paint)
+        }
         paint.style = Paint.Style.FILL
     }
 }

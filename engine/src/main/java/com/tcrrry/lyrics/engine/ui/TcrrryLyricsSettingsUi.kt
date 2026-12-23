@@ -1390,7 +1390,7 @@ internal object TcrrryLyricsSettingsUi {
             body.addView(
                 label(
                     activity,
-                    "自定义歌手电台、AM 相似歌手/歌曲无限延伸，以及播放页三点菜单中的「音乐快捷操作」。",
+                    "自定义歌手电台、AM 相似歌手/歌曲无限延伸，以及播放页三点菜单中的「高级电台」。",
                     12.5f,
                     colors.secondary,
                 ),

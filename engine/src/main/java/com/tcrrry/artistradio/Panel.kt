@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.view.Window
 import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.GridView
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -221,13 +222,13 @@ internal class Panel(
         }
         clipToOutline = true
         gravity = Gravity.TOP
-        setPadding(dp(16), dp(10), dp(16), dp(14))
+        setPadding(dp(16), dp(2), dp(16), dp(14))
     }
 
     fun setBottomInset(px: Int) {
         if (bottomInsetPx == px) return
         bottomInsetPx = px.coerceAtLeast(0)
-        root.setPadding(dp(16), dp(10), dp(16), dp(14) + bottomInsetPx)
+        root.setPadding(dp(16), dp(2), dp(16), dp(14) + bottomInsetPx)
     }
 
     var page = "list"
@@ -257,7 +258,7 @@ internal class Panel(
     private var activeAdapter: BaseAdapter? = null
     private var pickSearchBox: EditText? = null
     private var pickSearchClear: TextView? = null
-    private var pickSegmented: AnimatedSegmentedControl? = null
+    private var pickSegmented: RadioLiquidSegmentedControl? = null
     private var pickToolsHost: LinearLayout? = null
     private var weightFilterRow: LinearLayout? = null
     private var thresholdChipsHost: LinearLayout? = null
@@ -267,8 +268,29 @@ internal class Panel(
     private var listCacheSubTv: TextView? = null
     private var cacheReturnPage = "list"
 
+    private var motionBusy = false
+    private var pendingDeferredRender = false
+
+    private fun scheduleBackgroundRender() {
+        if (gone) return
+        if (motionBusy) {
+            pendingDeferredRender = true
+            return
+        }
+        render()
+    }
+
+    fun setMotionBusy(busy: Boolean) {
+        if (motionBusy == busy) return
+        motionBusy = busy
+        if (!busy && pendingDeferredRender && !gone) {
+            pendingDeferredRender = false
+            render()
+        }
+    }
+
     private val change: () -> Unit = {
-        if (!gone && page in listOf("list", "pick", "prefs")) render()
+        if (!gone && page in listOf("list", "pick", "prefs")) scheduleBackgroundRender()
     }
     private val playlistUpdated: () -> Unit = {
         if (!gone && page == "pick" && tab == 1) refreshResults()
@@ -276,7 +298,7 @@ internal class Panel(
     }
     private val heardUpdated: () -> Unit = {
         if (!gone) {
-            if (page == "list") render()
+            if (page == "list") scheduleBackgroundRender()
             else if (page == "edit") editFreshStatsRefresh?.invoke()
         }
     }
@@ -290,12 +312,12 @@ internal class Panel(
         }
     }
     private val quickUpdated: () -> Unit = {
-        if (!gone && page in listOf("list", "prefs")) render()
+        if (!gone && page in listOf("list", "prefs")) scheduleBackgroundRender()
     }
     private val portraitUpdated: () -> Unit = {
         if (!gone) {
             if (page == "list" || page == "edit") {
-                render()
+                scheduleBackgroundRender()
             } else {
                 showing = showing.map { app.people[it.id] ?: it }
                 activeAdapter?.notifyDataSetChanged()
@@ -314,8 +336,101 @@ internal class Panel(
         if (!app.loading) app.sync()
     }
 
+    private var glassPlate:RadioLiquidFrostedView?=null
+    private var material:RadioLiquidBackdrop?=null
+    private var glassContext:Context?=null
+    private var captured=false
+    private var glassCaptureFinished=false
+    private val glassReadyWaiters=mutableListOf<()->Unit>()
+
+    private fun notifyGlassReady() {
+        glassCaptureFinished=true
+        if(glassReadyWaiters.isEmpty()) return
+        val callbacks=glassReadyWaiters.toList()
+        glassReadyWaiters.clear()
+        callbacks.forEach { runCatching { it() } }
+    }
+
+    fun prepareGlass(timeoutMs: Long = 150L, onReady: () -> Unit) {
+        if(android.os.Build.VERSION.SDK_INT<33 || !app.quick.liquidSettings || glassCaptureFinished || material==null) {
+            onReady()
+            return
+        }
+        var fired=false
+        fun fireOnce() {
+            if(fired) return
+            fired=true
+            onReady()
+        }
+        glassReadyWaiters += ::fireOnce
+        root.postDelayed({ fireOnce() }, timeoutMs)
+    }
+
+    fun mountGlass(container:FrameLayout) {
+        if(android.os.Build.VERSION.SDK_INT<33) return
+        val plate=RadioLiquidFrostedView(c,26f,topOnly=true)
+        glassPlate=plate
+        container.addView(plate,0,FrameLayout.LayoutParams(-1,-1))
+        updateGlass()
+    }
+
+    fun setGlassTranslationY(ty: Float) {
+        glassPlate?.yOffsetPx = ty
+    }
+
+    private fun attachGlass() {
+        if(!gone && captured && app.quick.liquidSettings)
+            runCatching { attachRadioLiquidControls(root,material,colors,glassContext) }
+    }
+
+    private fun updateGlass() {
+        val plate=glassPlate ?: return
+        val on=app.quick.liquidSettings
+        plate.visibility=if(on) View.VISIBLE else View.GONE
+        (root.background as? GradientDrawable)?.apply {
+            setColor(if(on) Color.TRANSPARENT else bg)
+            setStroke(if(on) 0 else dp(1).coerceAtLeast(1), if(dark) 0x26FFFFFF else 0x14000000)
+        }
+        if(!on) {
+            releaseRadioLiquidControls(root)
+            plate.backdrop=null
+            material?.close()
+            captured=false
+            material=null
+            notifyGlassReady()
+            return
+        }
+        if(material!=null) return
+        val window=RadioTheme.unwrapActivity(c)?.window ?: run {
+            notifyGlassReady()
+            return
+        }
+        glassCaptureFinished=false
+        runCatching {
+            val layer=RadioLiquidBackdrop(window,dark,plate)
+            material=layer
+            plate.backdrop=layer
+            glassContext=RadioGlassResources.createGlassContext(c,dark)
+            layer.capture { ok ->
+                if(!gone && material===layer) {
+                    if(ok) {
+                        captured=true
+                        plate.invalidate()
+                        attachGlass()
+                    }
+                    notifyGlassReady()
+                }
+            }
+        }.onFailure { notifyGlassReady() }
+    }
+
     fun close() {
         gone = true
+        glassReadyWaiters.clear()
+        releaseRadioLiquidControls(root)
+        glassPlate?.backdrop=null
+        material?.close()
+        material=null
         queryVersion++
         openDialogs.toList().forEach { runCatching { if (it.isShowing) it.dismiss() } }
         openDialogs.clear()
@@ -365,6 +480,7 @@ internal class Panel(
     }
 
     fun go(p: String) {
+        val backwards=p=="list" || p=="edit" && page!="list"
         page = p
         q = ""
         online = emptyList()
@@ -373,6 +489,12 @@ internal class Panel(
         selected.clear()
         // Never animate `root.alpha`: keep the sheet background 100% opaque so AM never flashes through!
         render()
+        if(android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            for(i in 1 until root.childCount) root.getChildAt(i).apply {
+                translationX=dpF(if(backwards) -14f else 14f)
+                animate().translationX(0f).setInterpolator(RadioGlass.easeOut).setDuration(190L).start()
+            }
+        }
     }
 
     private fun switchPickTab(newTab: Int) {
@@ -387,7 +509,7 @@ internal class Panel(
             if (text.isNotEmpty()) setText("")
         }
         pickSearchClear?.visibility = View.GONE
-        pickSegmented?.select(tab, notify = false, animated = true)
+        pickSegmented?.select(tab, notify = false)
         rebuildPickerTools()
         refreshResults()
     }
@@ -409,6 +531,7 @@ internal class Panel(
         root.put(
             ScrollView(c).apply {
                 addView(b)
+                overScrollMode = View.OVER_SCROLL_NEVER
                 isVerticalScrollBarEnabled = false
                 isVerticalFadingEdgeEnabled = true
                 setFadingEdgeLength(dp(16))
@@ -459,6 +582,7 @@ internal class Panel(
 
     fun render() {
         if (gone) return
+        releaseRadioLiquidControls(root)
         root.removeAllViews()
         resultsHost = null
         count = null
@@ -475,11 +599,39 @@ internal class Panel(
         cacheRefreshFn = null
         listCacheSubTv = null
 
-        val handle = View(c).apply {
-            background = RadioGlass.solid(c, if (dark) 0x44FFFFFF else 0x26000000, 99f)
+        val idleHandleColor = if (dark) 0x58FFFFFF else 0x36000000
+        val activeHandleColor = if (dark) 0x9EFFFFFF.toInt() else 0x66000000
+        val handlePillDrawable = RadioGlass.solid(c, idleHandleColor, 99f)
+        val handlePill = View(c).apply {
+            background = handlePillDrawable
         }
-        root.put(handle, dp(38), dp(4), gap = 8)
-        (handle.layoutParams as LinearLayout.LayoutParams).gravity = Gravity.CENTER_HORIZONTAL
+        val handleZone = FrameLayout(c).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "收起高级电台面板"
+            addView(
+                handlePill,
+                FrameLayout.LayoutParams(dp(46), dpF(4.5f).roundToInt(), Gravity.CENTER),
+            )
+            setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        handlePillDrawable.setColor(activeHandleColor)
+                        handlePill.animate().scaleX(1.10f).setDuration(90L).setInterpolator(RadioGlass.easeOut).start()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        handlePillDrawable.setColor(idleHandleColor)
+                        handlePill.animate().scaleX(1f).setDuration(140L).setInterpolator(RadioGlass.easeOut).start()
+                    }
+                }
+                false
+            }
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                dismiss()
+            }
+        }
+        root.put(handleZone, -1, dp(28), gap = 2)
 
         when (page) {
             "list" -> list()
@@ -489,6 +641,7 @@ internal class Panel(
             "cache" -> cachePage()
             "prefs" -> prefsPage()
         }
+        root.post { attachGlass() }
     }
 
     fun launch(g: Group, kind: Int) {
@@ -866,38 +1019,46 @@ internal class Panel(
             group.discovery=it
             if(it==4) group.versions=group.versions or 6
         }
-        val ratios=listOf(0,5,10,20,30,40,50,60,70,80)
-        val unit=if(group.albumMode==0) "首歌" else "张专辑"
-        modeRow("相似歌手",ratios.map { if(it==0) "关闭" else "$it%" },
-            ratios.map { if(it==0) "只听已选歌手" else "约每 100 $unit 中有 $it 来自相关歌手" },
-            ratios.indexOf(group.explorePct).coerceAtLeast(0)) { group.explorePct=ratios[it] }
-        var exploreHintTv: TextView? = null
-        fun exploreHintText(): String = buildList {
-            if (group.explorePct > 0) {
-                if (group.amExplore) add("已开启 AM 探索池（独立短缓存、轮换种子、严格排除已选与屏蔽歌手）。候选不足时自动回退本地关联。")
-                else add("按歌单、合作和曲风匹配。候选不足时比例会降低。")
-            }
-            if (group.albumMode > 0) add("按专辑轮换，需要联网。仍遵守歌手、版本、屏蔽与 0% / 100% 限制，可能略过部分曲目。")
-        }.joinToString("\n")
-        if (group.explorePct > 0) {
-            b.put(
-                AnimatedGlassSwitchRow(
-                    c,
-                    "探索接入 AM 原生推荐",
-                    "起播后后台低频采集 AM 首页推荐与轮换代表曲延伸，默认关闭；不影响首播，无候选自动回退本地",
-                    initialChecked = group.amExplore,
-                ) { checked ->
-                    group.amExplore = checked
-                    exploreHintTv?.text = exploreHintText()
-                },
-                gap = 8,
-            )
+        val exploreCard=box().apply {
+            background=RadioGlass.card(c,colors,radiusDp=18f)
+            setPadding(dp(16),dp(14),dp(16),dp(14))
         }
-        if (group.explorePct > 0 || group.albumMode > 0) {
-            val tv = label(exploreHintText(), 12.5f, muted)
-            exploreHintTv = tv
-            b.put(tv, gap = 10)
+        val heading=box(true)
+        heading.put(label("相似歌手",15.5f,ink,weight=600),0,-2,1f)
+        val badge=label("",14f,tint,weight=600,numeric=true)
+        heading.put(badge,-2)
+        exploreCard.put(heading,gap=8)
+        val am=AnimatedGlassSwitchRow(c,"Apple Music 推荐","候选不足时使用本地关联歌手",initialChecked=group.amExplore) {
+            group.amExplore=it
         }
+        fun syncRatio() {
+            badge.text=if(group.explorePct==0)"关闭" else "${group.explorePct}%"
+            am.visibility=if(group.explorePct==0) View.GONE else View.VISIBLE
+        }
+        val activity=RadioTheme.unwrapActivity(c)
+        val slider=if(activity!=null) com.tcrrry.lyrics.engine.ui.TcrrryLyricsSettingsUi.settingsSlider(activity).apply {
+            max=80
+            progress=group.explorePct
+            contentDescription="相似歌手比例"
+            setOnSeekBarChangeListener(object:android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar:android.widget.SeekBar,value:Int,fromUser:Boolean) {
+                    if(fromUser) { group.explorePct=value; syncRatio() }
+                }
+                override fun onStartTrackingTouch(bar:android.widget.SeekBar) = Unit
+                override fun onStopTrackingTouch(bar:android.widget.SeekBar) = Unit
+            })
+        } else AnimatedCapsuleSlider(c,minValue=0,maxValue=80,initialValue=group.explorePct,
+            detents=listOf(0,20,40,60,80),anchorValue=40) { value,user ->
+            if(user) { group.explorePct=value; syncRatio() }
+        }
+        exploreCard.put(slider,gap=2)
+        val ends=box(true)
+        ends.put(label("仅已选歌手",12f,gray),0,-2,1f)
+        ends.put(label("80%",12f,gray),-2)
+        exploreCard.put(ends)
+        exploreCard.put(am)
+        syncRatio()
+        b.put(exploreCard,gap=12)
 
         // Freshness control glass card with mode selector, explicit reference playlist picker, and live stats
         val freshCard = box().apply {
@@ -1100,12 +1261,12 @@ internal class Panel(
 
         freshCard.put(label("陌生判定方式", 13f, gray, weight = 500), gap = 6)
         val modes = FreshMode.entries
-        val modeSeg = AnimatedSegmentedControl(
+        val modeSeg = RadioLiquidSegmentedControl(
             context = c,
-            choices = modes.map { it.label },
-            initialSelected = modes.indexOf(group.freshMode).coerceAtLeast(0),
-            accentIndicator = false,
-            compact = true,
+            heading = "新鲜度依据", choices = modes.map { it.label },
+            selected = modes.indexOf(group.freshMode).coerceAtLeast(0),
+
+
         ) { idx ->
             group.freshMode = modes[idx]
             if (group.freshMode == FreshMode.OUTSIDE_PLAYLIST && group.freshPlaylistId.isNotBlank() && app.lists[group.freshPlaylistId].isNullOrEmpty()) {
@@ -1374,50 +1535,26 @@ internal class Panel(
         b.put(filterCard, gap = 12)
 
         // 2. Quick action default parameters
+        b.put(AnimatedGlassSwitchRow(c,"液态玻璃","电台设置的背景与分段选项",initialChecked=app.quick.liquidSettings) {
+            app.quick.liquidSettings=it
+            app.save()
+            updateGlass()
+        },gap=12)
         val quickCard = box().apply {
             background = RadioGlass.card(c, colors, radiusDp = 18f)
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         quickCard.put(label("连听位置", 14f, ink, weight = 500), gap = 8)
-        quickCard.put(AnimatedSegmentedControl(
-            context=c, choices=listOf("下一首","队尾","立即播放"),
-            initialSelected=app.quick.position, accentIndicator=false, compact=true,
+        quickCard.put(RadioLiquidSegmentedControl(
+            context=c, heading="连听位置", choices=listOf("下一首","队尾","立即播放"),
+            selected=app.quick.position,
         ) { idx -> app.quick.position=idx; app.save() }, gap=14)
         quickCard.put(label("偏好范围", 14f, ink, weight=500),gap=8)
-        quickCard.put(AnimatedSegmentedControl(
-            context=c, choices=listOf("全部电台","仅当前电台"),
-            initialSelected=if(app.quick.stationOnly) 1 else 0, accentIndicator=false, compact=true,
+        quickCard.put(RadioLiquidSegmentedControl(
+            context=c, heading="偏好范围", choices=listOf("全部电台","仅当前电台"),
+            selected=if(app.quick.stationOnly) 1 else 0,
         ) { idx -> app.quick.stationOnly=idx==1; app.save() })
         b.put(quickCard, gap = 12)
-
-        val probe=app.player.radioProbe
-        val lab=box().apply {
-            background=RadioGlass.card(c,colors,radiusDp=18f)
-            setPadding(dp(16),dp(14),dp(16),dp(14))
-        }
-        lab.put(label("AM 推荐上游 · 测试",15.5f,ink,weight=600),gap=6)
-        lab.put(label("以正在播放的歌曲为种子，只读取，不切歌。",12f,gray),gap=10)
-        lab.put(menuCardRow("当前歌手", "测试原生歌手电台") { probe.start(false) },gap=6)
-        lab.put(menuCardRow("当前歌曲","直接测试单曲推荐") { probe.start(true) },gap=8)
-        lab.put(label(app.player.homeSources.diagnosticSummary(),12f,gray),gap=8)
-        val loopStatus = app.player.activeLoopStatus
-        if (loopStatus.isNotBlank()) {
-            lab.put(label("自动续播：$loopStatus",12f,tint),gap=8)
-        }
-        val outcomeDiag = app.player.provenance.outcomeSummary()
-        if (outcomeDiag.isNotBlank()) {
-            lab.put(label("推荐反馈：$outcomeDiag",12f,gray),gap=8)
-        }
-        val amExploreDiag = app.amExploreStore.statusSummary()
-        if (amExploreDiag.isNotBlank()) {
-            lab.put(label("自建探索池：$amExploreDiag",12f,gray),gap=8)
-        }
-        val extendDiag = app.player.lastExtendSummary
-        if (extendDiag.isNotBlank()) {
-            lab.put(label("最近相似延伸：$extendDiag",12f,gray),gap=8)
-        }
-        lab.put(label(probe.status,13f,ink))
-        b.put(lab,gap=12)
 
         // 3. Active quick rules list
         val rulesCard = box().apply {
@@ -1436,7 +1573,7 @@ internal class Panel(
         rulesCard.put(rulesHeader, gap = 8)
 
         if (activeRules.isEmpty()) {
-            rulesCard.put(label("暂无歌曲、歌手或专辑快捷偏好规则。可在任意歌曲的「••• → 音乐快捷操作」中添加多播、减少或暂时不听。", 12.5f, muted))
+            rulesCard.put(label("暂无偏好。可从歌曲的「••• → 高级电台」设置。", 12.5f, muted))
         } else {
             val fmt = java.text.SimpleDateFormat("MM/dd HH:mm", Locale.CHINA)
             activeRules.forEachIndexed { idx, r ->
@@ -1670,11 +1807,11 @@ internal class Panel(
         root.put(searchWrap, -1, dp(44), gap = 10)
 
         if (page == "pick") {
-            val seg = AnimatedSegmentedControl(
+            val seg = RadioLiquidSegmentedControl(
                 context = c,
-                choices = listOf("资料库", "歌单", "常听", "已选"),
-                initialSelected = tab,
-                accentIndicator = true,
+                heading = "歌手来源", choices = listOf("资料库", "歌单", "常听", "已选"),
+                selected = tab,
+
             ) { idx ->
                 switchPickTab(idx)
             }
@@ -1733,12 +1870,12 @@ internal class Panel(
         if (page == "weight") {
             val filterRow = box(true)
             weightFilterRow = filterRow
-            val sortSeg = AnimatedSegmentedControl(
+            val sortSeg = RadioLiquidSegmentedControl(
                 context = c,
-                choices = listOf("添加顺序", "按权重", "按名称"),
-                initialSelected = weightSort,
-                accentIndicator = false,
-                compact = true,
+                heading = "排序", choices = listOf("添加顺序", "按权重", "按名称"),
+                selected = weightSort,
+
+
             ) { idx ->
                 weightSort = idx
                 refreshResults()

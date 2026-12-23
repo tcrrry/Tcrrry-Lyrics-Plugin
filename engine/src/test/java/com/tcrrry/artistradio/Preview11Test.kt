@@ -278,4 +278,71 @@ class Preview11Test {
         assertTrue(reAdoptLoopCurrent(remappedSnap.now, owned))
         assertEquals(ChainAction.REFILL, chainPlan(remappedSnap, owned, minBuffer = 10).action)
     }
+
+    // --- 1.5.3: Liquid glass settings toggle persistence & AM++ pull-up/collapse policy ---
+
+    @Test
+    fun quickSettingsPersistsLiquidSettingsDefaultTrue() {
+        val fresh = QuickSettings(null)
+        assertTrue("liquidSettings should default to true", fresh.liquidSettings)
+
+        fresh.liquidSettings = false
+        val reloaded = QuickSettings(JSONObject(fresh.json().toString()))
+        assertFalse("liquidSettings=false must persist across reload", reloaded.liquidSettings)
+
+        reloaded.liquidSettings = true
+        val restored = QuickSettings(JSONObject(reloaded.json().toString()))
+        assertTrue("liquidSettings=true must persist across reload", restored.liquidSettings)
+    }
+
+    @Test
+    fun radioSheetPullPolicyMatchesAmPullUpAndCollapsePhysics() {
+        val density = 3f
+        val sheetH = 2100f
+
+        // Downward drag is 1:1 clamped to sheet height
+        assertEquals(0f, RadioSheetPullPolicy.applyDragOffset(0f, sheetH, density), 1e-4f)
+        assertEquals(420f, RadioSheetPullPolicy.applyDragOffset(420f, sheetH, density), 1e-4f)
+        assertEquals(sheetH, RadioSheetPullPolicy.applyDragOffset(sheetH + 300f, sheetH, density), 1e-4f)
+
+        // Upward over-pull applies smooth rubber-band resistance capped below 18dp
+        val maxOverpullPx = RadioSheetPullPolicy.MAX_OVERPULL_DP * density
+        val gentleOverpull = RadioSheetPullPolicy.applyDragOffset(-30f, sheetH, density)
+        val heavyOverpull = RadioSheetPullPolicy.applyDragOffset(-600f, sheetH, density)
+        assertTrue("Gentle over-pull must be negative and damped", gentleOverpull < 0f && gentleOverpull > -30f)
+        assertTrue("Heavy over-pull must stay above -maxOverpullPx", heavyOverpull < gentleOverpull && heavyOverpull > -maxOverpullPx)
+
+        // Dismiss thresholds: fast downward fling, moderate flick past 12%, or drag past min(28% H, 180dp)
+        assertFalse("Zero offset never dismisses", RadioSheetPullPolicy.shouldDismiss(0f, 3000f, sheetH, density))
+        assertTrue("Fast downward fling dismisses", RadioSheetPullPolicy.shouldDismiss(60f, 950f * density, sheetH, density))
+        assertTrue(
+            "Moderate flick past 12% height dismisses",
+            RadioSheetPullPolicy.shouldDismiss(sheetH * 0.14f, 560f * density, sheetH, density),
+        )
+        assertFalse(
+            "Strong upward flick cancels dismiss even past distance threshold",
+            RadioSheetPullPolicy.shouldDismiss(200f * density, -800f * density, sheetH, density),
+        )
+        assertTrue(
+            "Resting release past 180dp threshold dismisses",
+            RadioSheetPullPolicy.shouldDismiss(190f * density, 0f, sheetH, density),
+        )
+        assertFalse(
+            "Small drag with low speed snaps back",
+            RadioSheetPullPolicy.shouldDismiss(80f * density, 100f * density, sheetH, density),
+        )
+
+        // Velocity-matched settle duration bounds & progress mapping
+        val fastClose = RadioSheetPullPolicy.settleDurationMs(900f, 8000f, dismissing = true)
+        val slowClose = RadioSheetPullPolicy.settleDurationMs(900f, 100f, dismissing = true)
+        assertTrue("Fast close ($fastClose) should be clamped in [145, 290]", fastClose in 145L..290L)
+        assertTrue("Slow close ($slowClose) should be slower than fast close", slowClose > fastClose && slowClose in 145L..290L)
+        val snapBack = RadioSheetPullPolicy.settleDurationMs(220f, 120f, dismissing = false)
+        assertTrue("Snap-back ($snapBack) should be clamped in [210, 300]", snapBack in 210L..300L)
+
+        assertEquals(1f, RadioSheetPullPolicy.sheetProgress(0f, sheetH), 1e-4f)
+        assertEquals(1f, RadioSheetPullPolicy.sheetProgress(-25f, sheetH), 1e-4f)
+        assertEquals(0.5f, RadioSheetPullPolicy.sheetProgress(sheetH * 0.5f, sheetH), 1e-4f)
+        assertEquals(0f, RadioSheetPullPolicy.sheetProgress(sheetH, sheetH), 1e-4f)
+    }
 }

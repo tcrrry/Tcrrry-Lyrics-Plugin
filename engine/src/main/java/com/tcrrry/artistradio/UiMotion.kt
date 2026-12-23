@@ -18,6 +18,7 @@ import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.HardwareRenderer
 import android.graphics.LinearGradient
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -41,20 +42,29 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.PixelCopy
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.PathInterpolator
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import java.lang.ref.WeakReference
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 
 /**
@@ -1516,8 +1526,9 @@ internal object RadioDialogs {
     }
 
     /**
-     * Presents the main Artist Radio sheet with smooth spring slide-up & slide-down motion,
-     * proper edge-to-edge navigation-bar inset handling, and zero background flash on inner navigation.
+     * Presents the main Artist Radio sheet with Apple Music / AM++ Now Playing pull-up &
+     * interactive top-handle drag/collapse mechanics, proper edge-to-edge navigation-bar inset
+     * handling, synchronized liquid-glass backdrop tracking, and zero background flash.
      */
     fun presentRadioSheet(
         context: Context,
@@ -1538,11 +1549,24 @@ internal object RadioDialogs {
             setBackgroundColor(if (colors.dark) 0x7A000000 else 0x5C000000)
             alpha = 0f
         }
-        val sheetContainer = FrameLayout(context).apply {
+        val sheetTopRadiusPx = 26f * dp
+        val sheetContainer = RadioDraggableSheetLayout(context).apply {
             clipChildren = true
             clipToPadding = false
             isClickable = true
             elevation = 20f * dp
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(
+                        0,
+                        0,
+                        view.width,
+                        view.height + sheetTopRadiusPx.roundToInt() + 1,
+                        sheetTopRadiusPx,
+                    )
+                }
+            }
+            clipToOutline = true
         }
         val overlay = FrameLayout(context).apply {
             addView(scrim, FrameLayout.LayoutParams(-1, -1))
@@ -1550,9 +1574,29 @@ internal object RadioDialogs {
         }
 
         val themeRes = if (colors.dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
+        var closing = false
+        var completing = false
+        var dismissNow: () -> Unit = {}
+
+        fun requestAnimatedDismiss(velocityY: Float = 0f) {
+            val act = RadioTheme.unwrapActivity(context)
+            if (completing || !dialog.isShowing || !ValueAnimator.areAnimatorsEnabled() || act?.isFinishing == true || act?.isDestroyed == true) {
+                dismissNow()
+                return
+            }
+            if (closing) return
+            closing = true
+            overlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            sheetContainer.animateClose(velocityY = velocityY, targetHeightFallback = sheetH) {
+                completing = true
+                if (dialog.isShowing) dismissNow()
+            }
+        }
+
         dialog = object : Dialog(context, themeRes) {
-            private var closing = false
-            private var completing = false
+            init {
+                dismissNow = { super.dismiss() }
+            }
 
             override fun onCreate(savedInstanceState: Bundle?) {
                 super.onCreate(savedInstanceState)
@@ -1580,39 +1624,29 @@ internal object RadioDialogs {
             }
 
             override fun dismiss() {
-                val act = RadioTheme.unwrapActivity(context)
-                if (completing || !isShowing || !ValueAnimator.areAnimatorsEnabled() || act?.isFinishing == true || act?.isDestroyed == true) {
-                    super.dismiss()
-                    return
-                }
-                if (!closing) {
-                    closing = true
-                    overlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                    scrim.animate().alpha(0f).setDuration(190L).start()
-                    sheetContainer.animate()
-                        .translationY(72f * dp)
-                        .scaleX(0.975f)
-                        .scaleY(0.975f)
-                        .alpha(0f)
-                        .setDuration(210L)
-                        .setInterpolator(RadioGlass.easeIn)
-                        .withEndAction {
-                            completing = true
-                            if (isShowing) super.dismiss()
-                        }
-                        .start()
-                }
+                requestAnimatedDismiss(0f)
             }
         }
 
         panel = Panel(
             c = context,
             app = app,
-            dismiss = { dialog.dismiss() },
+            dismiss = { requestAnimatedDismiss(0f) },
             windowProvider = { dialog.window },
         )
         if (editGroup != null) panel.open(editGroup)
+        panel.mountGlass(sheetContainer)
         sheetContainer.addView(panel.root, FrameLayout.LayoutParams(-1, -1))
+
+        sheetContainer.isClosing = { closing || completing }
+        sheetContainer.onDismissRequested = { velocityY -> requestAnimatedDismiss(velocityY) }
+        sheetContainer.onMotionStateChanged = { busy -> panel.setMotionBusy(busy) }
+        sheetContainer.onTranslationChanged = { ty ->
+            val h = sheetContainer.height.takeIf { it > 0 }?.toFloat() ?: sheetH.toFloat()
+            val progress = RadioSheetPullPolicy.sheetProgress(ty, h)
+            scrim.alpha = progress
+            panel.setGlassTranslationY(ty)
+        }
 
         overlay.setOnApplyWindowInsetsListener { _, insets ->
             val navBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
@@ -1621,7 +1655,7 @@ internal object RadioDialogs {
             insets
         }
 
-        scrim.setOnClickListener { dialog.dismiss() }
+        scrim.setOnClickListener { requestAnimatedDismiss(0f) }
         dialog.setOnKeyListener { _, key, event ->
             key == KeyEvent.KEYCODE_BACK && (event.action == KeyEvent.ACTION_DOWN || panel.back())
         }
@@ -1631,30 +1665,415 @@ internal object RadioDialogs {
         }
         dialog.setOnShowListener {
             if (ValueAnimator.areAnimatorsEnabled()) {
-                sheetContainer.translationY = 64f * dp
-                sheetContainer.scaleX = 0.965f
-                sheetContainer.scaleY = 0.965f
-                sheetContainer.alpha = 0f
-                scrim.alpha = 0f
-                sheetContainer.post {
-                    sheetContainer.pivotX = sheetContainer.width * 0.5f
-                    sheetContainer.pivotY = sheetContainer.height.toFloat()
-                    scrim.animate().alpha(1f).setDuration(240L).start()
-                    sheetContainer.animate()
-                        .translationY(0f)
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .alpha(1f)
-                        .setDuration(320L)
-                        .setInterpolator(RadioGlass.easeSheetOut)
-                        .start()
+                sheetContainer.alpha = 1f
+                sheetContainer.setImmediateOffset(sheetH.toFloat())
+                panel.setMotionBusy(true)
+                panel.prepareGlass(timeoutMs = 150L) {
+                    if (dialog.isShowing && !closing && !completing) {
+                        sheetContainer.post {
+                            if (dialog.isShowing && !closing && !completing) {
+                                sheetContainer.animateOpen(sheetH)
+                            }
+                        }
+                    }
                 }
             } else {
-                scrim.alpha = 1f
                 sheetContainer.alpha = 1f
+                sheetContainer.setImmediateOffset(0f)
             }
         }
         dialog.show()
         return dialog
+    }
+}
+
+/**
+ * Pure pull-up / drag-to-collapse physics & threshold policy ported from Apple Music 7.1.0 (1635)
+ * `PlayerBottomSheetBehavior` and AM++ `PlayerPageChromeIntegration`.
+ * Kept free of Android UI dependencies so JVM unit tests verify gesture thresholds deterministically.
+ */
+internal object RadioSheetPullPolicy {
+    const val HANDLE_ZONE_DP = 36f
+    const val HEADER_ZONE_DP = 88f
+    const val NESTED_PULL_LATCH_FRAMES = 3
+    const val OPEN_DURATION_MS = 340L
+    const val MAX_OVERPULL_DP = 18f
+
+    fun applyDragOffset(rawDy: Float, sheetHeight: Float, density: Float): Float {
+        val maxDown = sheetHeight.coerceAtLeast(1f)
+        if (rawDy >= 0f) return rawDy.coerceAtMost(maxDown)
+        val cap = (MAX_OVERPULL_DP * density.coerceAtLeast(1f)).coerceAtLeast(1f)
+        val pull = -rawDy
+        return -(cap * (1f - exp((-pull / (cap * 2.6f)).toDouble()).toFloat()))
+    }
+
+    fun shouldDismiss(
+        dragOffsetY: Float,
+        velocityY: Float,
+        sheetHeight: Float,
+        density: Float,
+    ): Boolean {
+        if (dragOffsetY <= 0f) return false
+        val d = density.coerceAtLeast(1f)
+        val h = sheetHeight.coerceAtLeast(1f)
+        if (velocityY >= 900f * d) return true
+        if (velocityY >= 520f * d && dragOffsetY >= h * 0.12f) return true
+        if (velocityY <= -700f * d) return false
+        return dragOffsetY >= minOf(h * 0.28f, 180f * d)
+    }
+
+    fun settleDurationMs(
+        remainingPx: Float,
+        velocityPxPerSec: Float,
+        dismissing: Boolean,
+    ): Long {
+        val dist = abs(remainingPx).coerceAtLeast(1f)
+        val speed = abs(velocityPxPerSec)
+        if (dismissing) {
+            val projected = if (speed > 200f) ((dist / speed) * 1000f).roundToInt().toLong() else 250L
+            return projected.coerceIn(145L, 290L)
+        }
+        val projected = if (speed > 200f) ((dist / speed) * 1000f).roundToInt().toLong() else 240L
+        return projected.coerceIn(210L, 300L)
+    }
+
+    fun sheetProgress(offsetY: Float, sheetHeight: Float): Float {
+        val h = sheetHeight.coerceAtLeast(1f)
+        return (1f - offsetY.coerceAtLeast(0f) / h).coerceIn(0f, 1f)
+    }
+}
+
+/**
+ * Interactive bottom-sheet container porting Apple Music 7.1.0 (1635) `PlayerBottomSheetBehavior`
+ * semantics: full-sheet pull-up open, 1:1 top-handle & header drag, 3-frame overscroll handoff
+ * when a scrollable child reaches top, upward rubber-band resistance, horizontal control protection,
+ * and velocity-matched slide-down collapse synchronized with the frosted backdrop & scrim.
+ */
+internal class RadioDraggableSheetLayout(context: Context) : FrameLayout(context) {
+    private val density = resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val handleZonePx = RadioSheetPullPolicy.HANDLE_ZONE_DP * density
+    private val headerZonePx = RadioSheetPullPolicy.HEADER_ZONE_DP * density
+    private val openInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+    private val closeInterpolator = PathInterpolator(0.32f, 0.72f, 0f, 1f)
+    private val locTmp = IntArray(2)
+
+    var onTranslationChanged: (Float) -> Unit = {}
+    var onDismissRequested: (Float) -> Unit = {}
+    var onMotionStateChanged: (Boolean) -> Unit = {}
+    var isClosing: () -> Boolean = { false }
+
+    private var settleAnimator: ValueAnimator? = null
+    private var velocityTracker: VelocityTracker? = null
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var dragOriginRawY = 0f
+    private var dragStartTranslation = 0f
+    private var inHandleZone = false
+    private var inHeaderZone = false
+    private var touchOnHorizontalControl = false
+    private var dragging = false
+    private var nestedPullFrames = 0
+
+    fun setImmediateOffset(offsetY: Float) {
+        settleAnimator?.cancel()
+        settleAnimator = null
+        applyTranslation(offsetY)
+    }
+
+    fun animateOpen(targetHeightFallback: Int) {
+        settleAnimator?.cancel()
+        settleAnimator = null
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            applyTranslation(0f)
+            onMotionStateChanged(false)
+            return
+        }
+        onMotionStateChanged(true)
+        val startY = height.takeIf { it > 0 }?.toFloat() ?: targetHeightFallback.toFloat().coerceAtLeast(1f)
+        applyTranslation(startY)
+        settleAnimator = ValueAnimator.ofFloat(startY, 0f).apply {
+            duration = RadioSheetPullPolicy.OPEN_DURATION_MS
+            interpolator = openInterpolator
+            addUpdateListener { applyTranslation(it.animatedValue as Float) }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (settleAnimator === animation) {
+                        settleAnimator = null
+                        onMotionStateChanged(false)
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    fun animateClose(velocityY: Float = 0f, targetHeightFallback: Int = 0, onFinished: () -> Unit) {
+        settleAnimator?.cancel()
+        settleAnimator = null
+        onMotionStateChanged(true)
+        val endY = height.takeIf { it > 0 }?.toFloat() ?: targetHeightFallback.toFloat().coerceAtLeast(1f)
+        val startY = translationY
+        if (!ValueAnimator.areAnimatorsEnabled() || startY >= endY - 1f) {
+            applyTranslation(endY)
+            onFinished()
+            return
+        }
+        var completed = false
+        fun finishOnce() {
+            if (completed) return
+            completed = true
+            onFinished()
+        }
+        val dur = RadioSheetPullPolicy.settleDurationMs(endY - startY, velocityY, dismissing = true)
+        settleAnimator = ValueAnimator.ofFloat(startY, endY).apply {
+            duration = dur
+            interpolator = closeInterpolator
+            addUpdateListener { applyTranslation(it.animatedValue as Float) }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (settleAnimator === animation) settleAnimator = null
+                    finishOnce()
+                }
+            })
+            start()
+        }
+    }
+
+    private fun snapBack(velocityY: Float) {
+        settleAnimator?.cancel()
+        settleAnimator = null
+        val startY = translationY
+        if (!ValueAnimator.areAnimatorsEnabled() || abs(startY) < 0.5f) {
+            applyTranslation(0f)
+            onMotionStateChanged(false)
+            return
+        }
+        onMotionStateChanged(true)
+        val dur = RadioSheetPullPolicy.settleDurationMs(startY, velocityY, dismissing = false)
+        settleAnimator = ValueAnimator.ofFloat(startY, 0f).apply {
+            duration = dur
+            interpolator = openInterpolator
+            addUpdateListener { applyTranslation(it.animatedValue as Float) }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (settleAnimator === animation) {
+                        settleAnimator = null
+                        onMotionStateChanged(false)
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    private fun applyTranslation(ty: Float) {
+        translationY = ty
+        onTranslationChanged(ty)
+    }
+
+    private fun addRawVelocityEvent(ev: MotionEvent) {
+        val vt = velocityTracker ?: VelocityTracker.obtain().also { velocityTracker = it }
+        val copy = MotionEvent.obtain(ev)
+        try {
+            copy.offsetLocation(ev.rawX - ev.x, ev.rawY - ev.y)
+            vt.addMovement(copy)
+        } finally {
+            copy.recycle()
+        }
+    }
+
+    private fun recycleVelocityTracker() {
+        velocityTracker?.recycle()
+        velocityTracker = null
+    }
+
+    private fun rawXFor(ev: MotionEvent, pointerIndex: Int): Float =
+        if (Build.VERSION.SDK_INT >= 29 && pointerIndex in 0 until ev.pointerCount) ev.getRawX(pointerIndex) else ev.rawX
+
+    private fun rawYFor(ev: MotionEvent, pointerIndex: Int): Float =
+        if (Build.VERSION.SDK_INT >= 29 && pointerIndex in 0 until ev.pointerCount) ev.getRawY(pointerIndex) else ev.rawY
+
+    private fun hitTest(view: View, rawX: Float, rawY: Float): Boolean {
+        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return false
+        view.getLocationOnScreen(locTmp)
+        val x = locTmp[0].toFloat()
+        val y = locTmp[1].toFloat()
+        return rawX >= x && rawX <= x + view.width && rawY >= y && rawY <= y + view.height
+    }
+
+    private fun isHorizontalControlAt(view: View, rawX: Float, rawY: Float): Boolean {
+        if (!hitTest(view, rawX, rawY)) return false
+        if (view is SeekBar ||
+            view is AnimatedCapsuleSlider ||
+            view is AnimatedSegmentedControl ||
+            view is RadioLiquidSegmentedControl ||
+            view is HorizontalScrollView ||
+            view is EditText
+        ) return true
+        if (view !== this && (view.canScrollHorizontally(-1) || view.canScrollHorizontally(1))) return true
+        if (view is ViewGroup) {
+            for (i in view.childCount - 1 downTo 0) {
+                if (isHorizontalControlAt(view.getChildAt(i), rawX, rawY)) return true
+            }
+        }
+        return false
+    }
+
+    private fun canChildScrollUp(view: View, rawX: Float, rawY: Float): Boolean {
+        if (!hitTest(view, rawX, rawY)) return false
+        if (view is ViewGroup) {
+            for (i in view.childCount - 1 downTo 0) {
+                if (canChildScrollUp(view.getChildAt(i), rawX, rawY)) return true
+            }
+        }
+        return view !== this && view.canScrollVertically(-1)
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (isClosing()) return false
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (settleAnimator?.isRunning == true) {
+                    settleAnimator?.cancel()
+                    settleAnimator = null
+                }
+                recycleVelocityTracker()
+                addRawVelocityEvent(ev)
+                activePointerId = ev.getPointerId(0)
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                dragOriginRawY = ev.rawY
+                dragStartTranslation = translationY
+                inHandleZone = ev.y <= handleZonePx
+                inHeaderZone = ev.y <= headerZonePx
+                touchOnHorizontalControl = !inHandleZone && isHorizontalControlAt(this, ev.rawX, ev.rawY)
+                dragging = false
+                nestedPullFrames = 0
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (touchOnHorizontalControl) return false
+                val idx = ev.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                addRawVelocityEvent(ev)
+                val rx = rawXFor(ev, idx)
+                val ry = rawYFor(ev, idx)
+                val dx = rx - downRawX
+                val dy = ry - downRawY
+                if (!inHandleZone && abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.15f) {
+                    return false
+                }
+                val startDrag = when {
+                    inHandleZone -> abs(dy) > touchSlop && abs(dy) >= abs(dx)
+                    inHeaderZone -> dy > touchSlop && dy > abs(dx) * 1.2f
+                    else -> {
+                        if (dy > touchSlop && dy > abs(dx) * 1.35f && !canChildScrollUp(this, rx, ry)) {
+                            nestedPullFrames++
+                            nestedPullFrames >= RadioSheetPullPolicy.NESTED_PULL_LATCH_FRAMES || dy > touchSlop * 2.5f
+                        } else {
+                            if (dy < 0f) nestedPullFrames = 0
+                            false
+                        }
+                    }
+                }
+                if (startDrag) {
+                    dragging = true
+                    onMotionStateChanged(true)
+                    dragOriginRawY = ry
+                    dragStartTranslation = translationY
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                dragging = false
+                nestedPullFrames = 0
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                recycleVelocityTracker()
+                return false
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (isClosing()) return false
+        addRawVelocityEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = ev.getPointerId(0)
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                dragOriginRawY = ev.rawY
+                dragStartTranslation = translationY
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val idx = ev.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                val ry = rawYFor(ev, idx)
+                if (!dragging) {
+                    val dy = ry - downRawY
+                    if ((inHandleZone && abs(dy) > touchSlop) || (inHeaderZone && dy > touchSlop)) {
+                        dragging = true
+                        onMotionStateChanged(true)
+                        dragOriginRawY = ry
+                        dragStartTranslation = translationY
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                }
+                if (dragging) {
+                    val rawDy = dragStartTranslation + (ry - dragOriginRawY)
+                    val offset = RadioSheetPullPolicy.applyDragOffset(rawDy, height.toFloat(), density)
+                    applyTranslation(offset)
+                    return true
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val liftedIdx = ev.actionIndex
+                if (ev.getPointerId(liftedIdx) == activePointerId) {
+                    val newIdx = if (liftedIdx == 0) 1 else 0
+                    if (newIdx < ev.pointerCount) {
+                        activePointerId = ev.getPointerId(newIdx)
+                        dragOriginRawY = rawYFor(ev, newIdx)
+                        dragStartTranslation = translationY
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val vt = velocityTracker
+                val vy = if (vt != null) {
+                    vt.computeCurrentVelocity(1000)
+                    if (activePointerId != MotionEvent.INVALID_POINTER_ID) vt.getYVelocity(activePointerId) else vt.yVelocity
+                } else 0f
+                recycleVelocityTracker()
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                nestedPullFrames = 0
+                if (dragging) {
+                    dragging = false
+                    val shouldClose = ev.actionMasked == MotionEvent.ACTION_UP &&
+                        RadioSheetPullPolicy.shouldDismiss(translationY, vy, height.toFloat(), density)
+                    if (shouldClose) {
+                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        onDismissRequested(vy)
+                    } else {
+                        snapBack(vy)
+                    }
+                    return true
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(ev)
+    }
+
+    override fun onDetachedFromWindow() {
+        settleAnimator?.cancel()
+        settleAnimator = null
+        recycleVelocityTracker()
+        super.onDetachedFromWindow()
     }
 }

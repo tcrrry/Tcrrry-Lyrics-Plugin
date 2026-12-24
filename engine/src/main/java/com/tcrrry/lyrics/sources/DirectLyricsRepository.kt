@@ -133,6 +133,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
     }
 
     private fun checkProvider(url: String) {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("Lyrics search cancelled")
         if ((providerCooldown[providerKey(url)] ?: 0L) > System.nanoTime()) {
             throw IllegalStateException("Provider cooling down after request failure")
         }
@@ -147,7 +148,10 @@ class DirectLyricsRepository @JvmOverloads constructor(
     }
 
     private val executor = com.tcrrry.lyrics.plugin.PluginExecutors.newFixedThreadPool(8) { runnable ->
-        Thread(runnable, "direct-lyrics").apply { isDaemon = true }
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            runnable.run()
+        }, "direct-lyrics").apply { isDaemon = true }
     }
 
     internal fun hasTimedLines(lyrics: String): Boolean = hasTimedLyricsText(lyrics)
@@ -2661,6 +2665,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
     private fun postBytes(url: String, headers: Map<String, String>, body: ByteArray, contentType: String): ByteArray {
         checkProvider(url)
+        LyricsTraffic.begin()
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
@@ -2673,6 +2678,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
             connection.setFixedLengthStreamingMode(body.size)
             headers.forEach(connection::setRequestProperty)
             connection.outputStream.use { it.write(body) }
+            LyricsTraffic.sent(body.size)
             val status = connection.responseCode
             checkStatus(url, status)
             if (status !in 200..299) throw IllegalStateException("HTTP $status")
@@ -2683,6 +2689,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 while (true) {
                     val read = input.read(buffer)
                     if (read < 0) break
+                    LyricsTraffic.received(read)
                     total += read
                     if (total > MAX_RESPONSE_BYTES) throw IllegalStateException("Response too large")
                     output.write(buffer, 0, read)
@@ -2696,6 +2703,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
 
     private fun getBytes(url: String, headers: Map<String, String>): ByteArray {
         checkProvider(url)
+        LyricsTraffic.begin()
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "GET"
@@ -2714,6 +2722,7 @@ class DirectLyricsRepository @JvmOverloads constructor(
                 while (true) {
                     val read = input.read(buffer)
                     if (read < 0) break
+                    LyricsTraffic.received(read)
                     total += read
                     if (total > MAX_RESPONSE_BYTES) throw IllegalStateException("Response too large")
                     output.write(buffer, 0, read)

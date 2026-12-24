@@ -271,22 +271,28 @@ internal class Panel(
     private var motionBusy = false
     private var pendingDeferredRender = false
 
+    private var scrollBusy = false
+    private var scrollHost: ScrollView? = null
+    private var renderedPage: String? = null
+    private val scrollIdle = Runnable {
+        scrollBusy = false
+        if (pendingDeferredRender) scheduleBackgroundRender()
+    }
+    private val backgroundRender = Runnable {
+        if (!gone && pendingDeferredRender && !motionBusy && !scrollBusy) render()
+    }
+
     private fun scheduleBackgroundRender() {
         if (gone) return
-        if (motionBusy) {
-            pendingDeferredRender = true
-            return
-        }
-        render()
+        pendingDeferredRender = true
+        root.removeCallbacks(backgroundRender)
+        if (!motionBusy && !scrollBusy) root.postDelayed(backgroundRender, 120L)
     }
 
     fun setMotionBusy(busy: Boolean) {
         if (motionBusy == busy) return
         motionBusy = busy
-        if (!busy && pendingDeferredRender && !gone) {
-            pendingDeferredRender = false
-            render()
-        }
+        if (!busy && pendingDeferredRender) scheduleBackgroundRender()
     }
 
     private val change: () -> Unit = {
@@ -426,6 +432,8 @@ internal class Panel(
 
     fun close() {
         gone = true
+        root.removeCallbacks(scrollIdle)
+        root.removeCallbacks(backgroundRender)
         glassReadyWaiters.clear()
         releaseRadioLiquidControls(root)
         glassPlate?.backdrop=null
@@ -530,10 +538,18 @@ internal class Panel(
         val b = box().apply { gravity = Gravity.TOP }
         root.put(
             ScrollView(c).apply {
+                scrollHost = this
+                setOnScrollChangeListener { v, _, _, _, _ ->
+                    if (!gone && v === scrollHost) {
+                        scrollBusy = true
+                        root.removeCallbacks(scrollIdle)
+                        root.postDelayed(scrollIdle, 180L)
+                    }
+                }
                 addView(b)
                 overScrollMode = View.OVER_SCROLL_NEVER
                 isVerticalScrollBarEnabled = false
-                isVerticalFadingEdgeEnabled = true
+                isVerticalFadingEdgeEnabled = !app.quick.liquidSettings
                 setFadingEdgeLength(dp(16))
             },
             -1,
@@ -583,6 +599,13 @@ internal class Panel(
     fun render() {
         if (gone) return
         releaseRadioLiquidControls(root)
+        root.removeCallbacks(backgroundRender)
+        root.removeCallbacks(scrollIdle)
+        scrollBusy = false
+        pendingDeferredRender = false
+        val keepY = if (renderedPage == page) scrollHost?.scrollY ?: 0 else 0
+        renderedPage = page
+        scrollHost = null
         root.removeAllViews()
         resultsHost = null
         count = null
@@ -641,7 +664,17 @@ internal class Panel(
             "cache" -> cachePage()
             "prefs" -> prefsPage()
         }
-        root.post { attachGlass() }
+        if (keepY > 0) scrollHost?.let { sc ->
+            sc.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                override fun onLayoutChange(v: View, l: Int, t: Int, right: Int, b: Int,
+                    oldL: Int, oldT: Int, oldR: Int, oldB: Int) {
+                    sc.removeOnLayoutChangeListener(this)
+                    if (scrollHost === sc) sc.scrollTo(0, keepY)
+                }
+            })
+        }
+        // Attach before the first draw so a flat control never flashes underneath.
+        attachGlass()
     }
 
     fun launch(g: Group, kind: Int) {

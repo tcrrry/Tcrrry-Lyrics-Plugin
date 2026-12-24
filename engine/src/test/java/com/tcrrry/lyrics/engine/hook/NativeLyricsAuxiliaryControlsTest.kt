@@ -26,6 +26,20 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class NativeLyricsAuxiliaryControlsTest {
+    @Test fun clockReadsSelectionWithoutLookingUpDocuments() {
+        val page = PlayerLyricsViewFragment()
+        var lookups = 0
+        NativeLyricsAuxiliaryControls.pageDocument = { lookups++; ttml() }
+        try {
+            repeat(10) {
+                val state = requireNotNull(NativeLyricsAuxiliaryControls.selectionState(page))
+                state.selected(true)
+                state.selected(false)
+            }
+            assertEquals(0, lookups)
+        } finally { NativeLyricsAuxiliaryControls.pageDocument = null }
+    }
+
     @Test fun finalHostDocumentSuppliesAuxiliaryTracksWhenNativePointerHasNoLyrics() {
         val page = PlayerLyricsViewFragment()
         NativeLyricsAuxiliaryControls.pageDocument = { if (it === page) ttml() else null }
@@ -147,6 +161,15 @@ class NativeLyricsAuxiliaryControlsTest {
             val hook = requireNotNull(TestPluginContext.current.callbacks[method])
             val call = PluginCall(method, popup, args, null, null)
             hook.before(call)
+            if (method.parameterCount == 1) {
+                val first = menu.getChildAt(0)
+                val nested = methods.single { it.parameterCount == 4 }
+                val inner = requireNotNull(TestPluginContext.current.callbacks[nested])
+                val delegated = PluginCall(nested, popup, arrayOf(button, 0, 0, 0), null, null)
+                inner.before(delegated)
+                inner.after(delegated)
+                org.junit.Assert.assertSame(first, menu.getChildAt(0))
+            }
             val lateHostRow = TextView(context).apply {
                 text = "歌词菜单"
                 tag = Any()

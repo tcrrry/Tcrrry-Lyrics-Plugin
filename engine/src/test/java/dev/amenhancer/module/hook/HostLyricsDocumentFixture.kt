@@ -8,6 +8,9 @@ class OpaqueTtmlParser {
     fun documentOf(value: Any): String? = xml
 }
 class AppleMusicLyricsComponentTarget {
+    class Session(private val nativeList: android.view.View) {
+        fun sampleAndDraw() = Unit
+    }
     var direct = false
     fun offerDirect(fragment: Any, appleMusicId: Long, document: OpaqueTtmlParser.Document?, fallback: () -> Unit): Boolean = true
     fun onInstalled(fragment: Any, appleMusicId: Long?, ttml: String?) = Unit

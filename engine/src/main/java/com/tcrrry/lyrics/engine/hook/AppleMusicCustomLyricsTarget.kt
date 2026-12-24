@@ -424,14 +424,18 @@ internal class AppleMusicCustomLyricsTarget(
             },
             ThreadPoolExecutor.DiscardOldestPolicy(),
         )
+        val normalizedHost = java.util.concurrent.atomic.AtomicReference<Pair<HostLyricsDocument, HostLyricsDocument>?>()
         fun fastPrepareHost(raw: HostLyricsDocument): HostLyricsDocument {
+            normalizedHost.get()?.takeIf { it.first == raw }?.let { return it.second }
             val normalized = TtmlSubtitleTrack.cleanRedundantPronunciation(
                 TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(raw.ttml),
             )
             val prepared = if (TtmlAuxiliaryOrigins.read(normalized) == null) {
                 TtmlAuxiliaryOrigins.original(raw.provenance, normalized).attach(normalized)
             } else normalized
-            return if (prepared == raw.ttml) raw else raw.copy(ttml = prepared)
+            val result = if (prepared == raw.ttml) raw else raw.copy(ttml = prepared)
+            normalizedHost.set(raw to result)
+            return result
         }
         fun effectiveHost(raw: HostLyricsDocument): HostLyricsDocument =
             enrichedHost?.takeIf { it.first == raw }?.second ?: fastPrepareHost(raw)
@@ -475,12 +479,16 @@ internal class AppleMusicCustomLyricsTarget(
                     }
                     if (forceReload) nativeEnrichment.invalidate(raw.id)
                     val base = fastPrepareHost(raw)
+                    runCatching { NativeLyricsAuxiliaryControls.pageLookupFor(base.ttml) }
                     val enriched = nativeEnrichment.enrichWithTrack(
                         raw.id,
                         AutoLyricsCandidate(raw.provenance, base.ttml),
                         currentTrackFor(raw.id),
                     )
                     val updatedDoc = raw.copy(ttml = enriched.ttml)
+                    if (registration.isActive && hostDocument == raw && updatedDoc.ttml != base.ttml) {
+                        runCatching { NativeLyricsAuxiliaryControls.pageLookupFor(updatedDoc.ttml) }
+                    }
                     mainHandler.post {
                         if (!registration.isActive || hostDocument != raw || currentSong.current()?.details?.appleMusicId != raw.id) {
                             return@post
@@ -1055,6 +1063,7 @@ internal class AppleMusicCustomLyricsTarget(
                 CurrentLyricsSourceStatus.cancelSourceCycleUnless(id)
                 resultBridge.onSongChanged(id)
                 autoSession?.onSongChanged(id)
+                autoLyricsRuntime?.trackChanged?.invoke(id)
                 if (replacementEnabled()) {
                     id?.let { if (it > 0L) lyricKt?.beginLoading(it) }
                     id?.let(session::ensureRequested)
@@ -1633,6 +1642,7 @@ internal class AppleMusicCustomLyricsTarget(
             )
             if (enabled) appleMusicId?.let(session::ensureRequested)
             autoSession?.onSongChanged(appleMusicId)
+            autoLyricsRuntime?.trackChanged?.invoke(appleMusicId)
             appleMusicId?.let { id ->
                 ModernXposedRuntime.log(
                     "Desktop Lyrics eligibility id=$id manualReady=${session.readyReplacementFor(id) != null} " +

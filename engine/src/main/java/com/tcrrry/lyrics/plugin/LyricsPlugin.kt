@@ -20,6 +20,7 @@ class LyricsPlugin : AmppPlugin() {
     private val settingsViews=java.util.Collections.newSetFromMap(java.util.WeakHashMap<View,Boolean>())
     private val dialogs=java.util.Collections.newSetFromMap(java.util.WeakHashMap<android.app.Dialog,Boolean>())
     override fun onLoad(context: PluginContext) {
+        com.tcrrry.lyrics.sources.LyricsTraffic.reset()
         val host1629 = (context.hostVersionCode in setOf(1629L, 1631L) && context.hostVersionName == "7.1.0-beta") ||
             (context.hostVersionCode == 1635L && context.hostVersionName == "7.1.0")
         if(context.hostPackageName !in setOf("com.apple.android.music","com.tcrrry.ampplyrics.coexist") || !(host1629 || (context.hostVersionCode in setOf(1606L,1609L,1613L) && context.hostVersionName=="7.0.0-beta") || (context.hostVersionCode==1614L && context.hostVersionName=="7.0.0") || (context.hostVersionCode==1622L && context.hostVersionName=="7.0.1") || (context.hostVersionCode==1626L && context.hostVersionName=="7.0.3")))

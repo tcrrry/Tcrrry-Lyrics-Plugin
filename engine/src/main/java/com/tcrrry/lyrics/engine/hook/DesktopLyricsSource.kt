@@ -55,7 +55,7 @@ internal class DesktopLyricsSource(
         @Volatile var deliveredBeforeFinal = false
         var delivered: DirectLyricsRepository.Result? = null
         @Volatile var finishedAtMs: Long = 0L
-        var job: FutureTask<Unit>? = null
+        @Volatile var job: FutureTask<Unit>? = null
     }
     private val searches = ConcurrentHashMap<String, SearchState>()
     private val retryCounts = ConcurrentHashMap<String, Int>()
@@ -74,6 +74,22 @@ internal class DesktopLyricsSource(
     private fun isStillCurrentSong(id: Long): Boolean {
         val cur = CurrentLyricsSourceStatus.currentSongProvider?.invoke()?.appleMusicId
         return cur == null || cur == id
+    }
+
+    // Keep completed matches for replay, cancel only unfinished searches.
+    fun onTrackChanged(id: Long?) {
+        if (id == null) return
+        val prefix = "$id|"
+        searches.forEach { (key, state) ->
+            if (!key.startsWith(prefix) && state.final == null && searches.remove(key, state)) {
+                state.job?.let { job ->
+                    job.cancel(true)
+                    searchExecutor.remove(job)
+                }
+                state.first.complete(DirectLyricsRepository.Result())
+                retryCounts.remove(key)
+            }
+        }
     }
 
     fun invalidate(appleMusicId: Long) {
@@ -812,10 +828,14 @@ internal class DesktopLyricsSource(
         val state = previous ?: fresh.also {
                 CurrentLyricsSourceStatus.rememberMatchStatus(context, track.appleMusicId,
                     "三源并行搜索中 · 时长 ${track.durationMs / 1000} 秒")
-                val job = FutureTask<Unit> {
+                val job = FutureTask<Unit> search@{
+                    // Debounce remote misses only. Local cache hits bypass this job.
+                    if (searches[key] !== fresh) return@search
+                    Thread.sleep(280L)
+                    if (searches[key] !== fresh) return@search
                     val found = runCatching {
                         autoRepository.resolveLyrics(track.title, track.artist, track.album, track.durationMs, track.appleMusicId) { partial ->
-                            if (partial.lyrics.isNotBlank()) {
+                            if (searches[key] === fresh && partial.lyrics.isNotBlank()) {
                                 TcrrryLyricsHistory.remember(context, track.appleMusicId, partial)
                                 val refresh = synchronized(fresh) {
                                     fresh.first.complete(partial) && fresh.deliveredBeforeFinal && fresh.delivered == null
@@ -826,8 +846,10 @@ internal class DesktopLyricsSource(
                             }
                         }
                     }.onFailure { error ->
+                        if (searches[key] !== fresh) return@search
                         ModernXposedRuntime.log("Desktop Lyrics search failed id=${track.appleMusicId}: ${error.javaClass.simpleName}: ${error.message?.take(120)}")
                     }.getOrDefault(DirectLyricsRepository.Result())
+                    if (searches[key] !== fresh) return@search
                     (listOf(found) + found.alternatives).filter { it.lyrics.isNotBlank() }
                         .forEach { TcrrryLyricsHistory.remember(context, track.appleMusicId, it) }
                     val refresh = synchronized(fresh) {

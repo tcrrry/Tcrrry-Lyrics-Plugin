@@ -649,6 +649,9 @@ internal object NativeLyricsSourceMenu {
                 }
             }
         })
+        // Framework overloads can delegate 1 -> 3 -> 4. Build and measure once per
+        // popup, while allowing another independent popup to open reentrantly.
+        val opening = Collections.synchronizedMap(WeakHashMap<PopupWindow, Boolean>())
         for (method in PopupWindow::class.java.declaredMethods.filter { it.name == "showAsDropDown" }) {
             ModernXposedRuntime.hookMethod(method, object : ModernMethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -658,16 +661,21 @@ internal object NativeLyricsSourceMenu {
                     val id = resolvePopupMenuId(menu)
                     val buttonId = resolveButtonId(anchor)
                     if (id == 0 || menu.id != id || (!anchors.containsKey(anchor) && (buttonId == 0 || anchor.id != buttonId))) return
+                    if (opening.put(popup, true) == true) return
+                    param.extras["ownsOpening"] = true
                     runCatching {
                         registerAnchor(anchor)
                         publishAnchorPage(anchor)
-                        anchorPages[anchor]?.get()?.let { NativeLyricsAuxiliaryControls.synchronize(it) }
+                        // Opening the menu is read-only. Replaying LiveData here
+                        // would rebind the lyric page just to read two switches.
                         buildPopupLayout(menu, popup, anchor, anchorPages[anchor]?.get(), currentId, openSettings)
                         wrapMenuIfOverflowing(popup, menu, anchor, forceWrap = true)
                     }.onFailure { ModernXposedRuntime.log("lyrics source menu extension failed open", it) }
                 }
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val popup = param.thisObject as? PopupWindow ?: return
+                    if (param.extras["ownsOpening"] != true) return
+                    opening.remove(popup)
                     val menu = unwrapMenu(popup.contentView) ?: return
                     val owned = menus[menu]?.get() ?: return
                     val anchor = param.args.firstOrNull() as? View ?: return

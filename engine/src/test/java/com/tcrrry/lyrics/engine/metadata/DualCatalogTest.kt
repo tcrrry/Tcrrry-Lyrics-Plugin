@@ -17,6 +17,32 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class DualCatalogTest {
+    @Test fun playerReportsFullLabelWidthToNativeMarqueeAndRestoresDefaults() {
+        val v = TextView(RuntimeEnvironment.getApplication())
+        v.layout(0, 0, 490, 75)
+        v.ellipsize = android.text.TextUtils.TruncateAt.END
+        v.marqueeRepeatLimit = 1
+        v.isHorizontalFadingEdgeEnabled = false
+        val scrolling = v.isHorizontallyScrollable
+        val raw = "Rainbow"
+        val label = "Rainbow · 彩虹".repeat(100)
+        val marquee = MediaTitleTranslationHook.NativeMarquee(v)
+        marquee.applyTo(v)
+        val method = MediaTitleTranslationHook.Decoration(null, raw, label, true, marquee)
+        val text = method.getTransformation(raw, v) as android.text.Spanned
+        assertEquals(raw, text.toString())
+        val span = text.getSpans(0, raw.length, MediaTitleTranslationHook.RegionSpan::class.java).single()
+        assertTrue(span.getSize(v.paint, raw, 0, raw.length, null) > 490)
+        assertTrue(v.isSelected && v.isHorizontalFadingEdgeEnabled && v.isHorizontallyScrollable)
+        assertEquals(android.text.TextUtils.TruncateAt.MARQUEE, v.ellipsize)
+        assertEquals(-1, v.marqueeRepeatLimit)
+        marquee.restore(v)
+        assertEquals(android.text.TextUtils.TruncateAt.END, v.ellipsize)
+        assertEquals(1, v.marqueeRepeatLimit)
+        assertFalse(v.isSelected || v.isHorizontalFadingEdgeEnabled)
+        assertEquals(scrolling, v.isHorizontallyScrollable)
+    }
+
     @Test fun independentChineseNameAndDeduplication() {
         assertEquals("浜野はるき · 滨野春希", RegionalNames.additions("Haruki Hamano", "浜野はるき", "滨野春希"))
         assertEquals("浜野はるき", RegionalNames.additions("Haruki Hamano", "浜野はるき", null))

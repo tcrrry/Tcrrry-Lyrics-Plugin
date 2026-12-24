@@ -145,6 +145,7 @@ class PluginLyricKtBridgeTest {
         deliver(bridge, fragment)
         await { fragment.binding.native.visibility == View.GONE }
         bridge.onInstalled(fragment, 1, fragment.pointer, "<tt><body>malformed")
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(1300))
         await { fragment.binding.native.visibility == View.VISIBLE }
         assertEquals(1, fragment.binding.parent.childCount)
         assertEquals(1, fragment.binding.native.listeners.size)
@@ -256,7 +257,7 @@ class PluginLyricKtBridgeTest {
         // Same-song replacement (e.g. emphasis / lyrics source switch)
         val updatedXml = """<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div><p begin="00:00.000" end="00:02.000">world<span ttm:role="x-roman">wa ru do</span></p></div></body></tt>"""
         bridge.onInstalled(fragment, 1, fragment.pointer, updatedXml)
-        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(450))
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(1400))
         await { bridge.ownsDisplay(fragment) }
         val browsingField = NativeLyricsView::class.java.getDeclaredField("browsing").apply { isAccessible = true }
         assertEquals(false, browsingField.get(view))
@@ -485,13 +486,47 @@ class PluginLyricKtBridgeTest {
         repeat(400) { shadowOf(Looper.getMainLooper()).idle(); if (condition()) return; Thread.sleep(5) }
         fail("Bridge did not reach the expected display state")
     }
-    private fun fixture(test: (PluginLyricKtBridge, CurrentSongIdentityCache, Fragment) -> Unit) {
+    @Test fun host1635KeepsListenerAndCoalescesTransientLyrics() = fixture(true) { bridge, _, fragment ->
+        fun guarded(native: View): Boolean {
+            val session = dev.amenhancer.module.hook.AppleMusicLyricsComponentTarget.Session(native)
+            val draw = session.javaClass.getDeclaredMethod("sampleAndDraw")
+            val callback = TestPluginContext.current.callbacks.getValue(draw)
+            val call = PluginCall(draw, session, emptyArray(), null, null)
+            callback.before(call)
+            callback.after(call)
+            return call.isOutcomeChanged
+        }
+        assertFalse(guarded(fragment.binding.native))
+        val original = fragment.binding.native.listeners.single()
+        bridge.onDocumentReady(1, xml)
+        await { bridge.ownsDisplay(fragment) }
+        assertTrue(guarded(fragment.binding.native))
+        assertFalse(guarded(View(fragment.binding.native.context)))
+        val job = bridge.javaClass.getDeclaredField("warmJob").apply { isAccessible = true }
+        val initial = job.get(bridge)
+        assertNotNull(initial)
+        assertSame(original, fragment.binding.native.listeners.single())
+        val alternate = xml.replace("hello", "alternate")
+        bridge.onDocumentReady(1, alternate)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(900))
+        bridge.onDocumentReady(1, xml)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(1400))
+        assertSame(initial, job.get(bridge))
+        bridge.onDocumentReady(1, alternate)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(1400))
+        assertNotSame(initial, job.get(bridge))
+        bridge.close()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertSame(original, fragment.binding.native.listeners.single())
+    }
+
+    private fun fixture(host1635: Boolean = false, test: (PluginLyricKtBridge, CurrentSongIdentityCache, Fragment) -> Unit) {
         TestPluginContext.attach()
         val runtime = TestPluginContext.current
         val names = contract().toString()
         val wrapper = object : PluginContext by runtime {
-            override fun getHostVersionCode() = 1626L
-            override fun getHostVersionName() = "7.0.3"
+            override fun getHostVersionCode() = if (host1635) 1635L else 1626L
+            override fun getHostVersionName() = if (host1635) "7.1.0" else "7.0.3"
             override fun openAsset(path: String) = if (path.startsWith("lyrickt/")) names.byteInputStream() else runtime.openAsset(path)
         }
         PluginLifetime::class.java.getDeclaredField("context").apply { isAccessible = true }.set(null, wrapper)

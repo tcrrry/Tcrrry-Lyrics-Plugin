@@ -108,6 +108,20 @@ internal object NativeLyricsAuxiliaryControls {
         }
     }
 
+    // The playback clock only needs two LiveData flags. Never resolve a song
+    // pointer, compare TTML sources or build a subtitle index for this read.
+    internal fun selectionState(page: Any): State? = runCatching {
+        modelState(page, emptyLookup)
+    }.getOrNull()
+
+    private fun modelState(page: Any, lookup: NativeSubtitleLookup): State? {
+        val model = modelFieldByPageClass.computeIfAbsent(page.javaClass) { type ->
+            type.declaredFields.single { it.type.name == "com.apple.android.music.player.viewmodel.PlayerLyricsViewModel" }
+                .apply { isAccessible = true }
+        }.get(page) ?: return null
+        return State(model, lookup, if (PluginLifetime.alive) PluginLifetime.context.application else null)
+    }
+
     internal fun state(page: Any, pointerOverride: Any? = null, nativeMenu: Boolean = false): State? = runCatching {
         val type = page.javaClass
         val pointer = pointerOverride ?: pointerFieldByPageClass.computeIfAbsent(type) {
@@ -123,11 +137,7 @@ internal object NativeLyricsAuxiliaryControls {
             }
         }
         val resolvedLookup = lookup ?: if (nativeMenu) emptyLookup else return null
-        val model = modelFieldByPageClass.computeIfAbsent(type) {
-            type.declaredFields.single { it.type.name == "com.apple.android.music.player.viewmodel.PlayerLyricsViewModel" }
-                .apply { isAccessible = true }
-        }.get(page) ?: return null
-        State(model, resolvedLookup, if (PluginLifetime.alive) PluginLifetime.context.application else null)
+        modelState(page, resolvedLookup)
     }.getOrNull()
 
     internal fun restorePronunciation(context: Context, model: Any) {

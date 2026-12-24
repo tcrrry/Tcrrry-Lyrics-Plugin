@@ -39,6 +39,31 @@ class SavedSongTranslationAndAuxPrefTest {
     }
 
     @Test
+    fun skippingSongDropsQueuedSearchAndReleasesWaiter() {
+        val source = DesktopLyricsSource(context())
+        val pool = DesktopLyricsSource::class.java.getDeclaredField("searchExecutor")
+            .apply { isAccessible = true }.get(source) as java.util.concurrent.ThreadPoolExecutor
+        val gate = java.util.concurrent.CountDownLatch(1)
+        repeat(pool.corePoolSize) { pool.execute { gate.await() } }
+        val lookup = java.util.concurrent.FutureTask<AutoLyricsCandidate?> {
+            source.fetch(DesktopLyricsTrack("Song", "Artist", appleMusicId = 12L))
+        }
+        try {
+            Thread(lookup).start()
+            val end = System.nanoTime() + 2_000_000_000L
+            while (pool.queue.isEmpty() && System.nanoTime() < end) Thread.sleep(5)
+            source.onTrackChanged(12L)
+            assertEquals(1, pool.queue.size)
+            source.onTrackChanged(123L)
+            assertTrue(pool.queue.isEmpty())
+            assertNull(lookup.get(1, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            lookup.cancel(true)
+            gate.countDown()
+        }
+    }
+
+    @Test
     fun savedTranslationPersistsAndMatchesAcrossLineShifts() {
         val ctx = context()
         val record = SavedSongTranslation(

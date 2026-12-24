@@ -1589,6 +1589,8 @@ internal object RadioDialogs {
             overlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             sheetContainer.animateClose(velocityY = velocityY, targetHeightFallback = sheetH) {
                 completing = true
+                sheetContainer.alpha = 0f
+                scrim.alpha = 0f
                 if (dialog.isShowing) dismissNow()
             }
         }
@@ -1663,16 +1665,17 @@ internal object RadioDialogs {
             panel.close()
             onDismissed()
         }
+        sheetContainer.setImmediateOffset(sheetH.toFloat())
         dialog.setOnShowListener {
+            if (closing || completing || !dialog.isShowing) return@setOnShowListener
             if (ValueAnimator.areAnimatorsEnabled()) {
-                sheetContainer.alpha = 1f
-                sheetContainer.setImmediateOffset(sheetH.toFloat())
                 panel.setMotionBusy(true)
                 panel.prepareGlass(timeoutMs = 150L) {
                     if (dialog.isShowing && !closing && !completing) {
                         sheetContainer.post {
                             if (dialog.isShowing && !closing && !completing) {
                                 sheetContainer.animateOpen(sheetH)
+                                sheetContainer.alpha = 1f
                             }
                         }
                     }
@@ -1750,6 +1753,9 @@ internal object RadioSheetPullPolicy {
  * and velocity-matched slide-down collapse synchronized with the frosted backdrop & scrim.
  */
 internal class RadioDraggableSheetLayout(context: Context) : FrameLayout(context) {
+    // Dialog.OnShowListener is posted asynchronously and can run after the first draw.
+    // Measure normally, but never expose the fully expanded sheet on that first frame.
+    init { alpha = 0f }
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val handleZonePx = RadioSheetPullPolicy.HANDLE_ZONE_DP * density

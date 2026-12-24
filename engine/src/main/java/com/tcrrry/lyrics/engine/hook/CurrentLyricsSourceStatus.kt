@@ -268,8 +268,22 @@ internal object CurrentLyricsSourceStatus {
     fun candidateSource(context: Context, id: Long): String? =
         context.pluginPreferences(PREFS, Context.MODE_PRIVATE).getString("source_$id", null)
 
+    private data class CandidateDetails(val source: String, val xml: String,
+        val effectiveSource: String, val detail: String, val pronunciation: Boolean)
+    @Volatile private var latestDetails: CandidateDetails? = null
+
     fun rememberCandidate(context: Context, id: Long, source: String, ttml: String) {
         if (id <= 0L || source.isBlank()) return
+        val info = latestDetails?.takeIf { it.source == source && it.xml == ttml }
+            ?: describeCandidate(source, ttml).also { latestDetails = it }
+        context.pluginPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("source_$id", info.effectiveSource)
+            .putString("detail_$id", info.detail)
+            .putBoolean("pronunciation_$id", info.pronunciation)
+            .apply()
+    }
+
+    private fun describeCandidate(source: String, ttml: String): CandidateDetails {
         val normalized = TtmlAuxiliaryOrigins.normalizeForAuxiliaryPipeline(ttml)
         val presentation = DesktopLyricsPresentation.fromTtml(ttml) ?: DesktopLyricsPresentation.fromTtml(normalized)
         val effectiveSource = if (source.startsWith("ampp:")) source else presentation?.source?.takeIf { it in LyricsSourceMenuPolicy.allThirdPartySources }
@@ -297,11 +311,7 @@ internal object CurrentLyricsSourceStatus {
         val hasPron = presentation?.pronunciation == true ||
             resolvedOrigins?.pronunciation?.isNotEmpty() == true ||
             TtmlSubtitleTrack.subtitleValues(normalized, true).isNotEmpty()
-        context.pluginPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("source_$id", effectiveSource)
-            .putString("detail_$id", detail)
-            .putBoolean("pronunciation_$id", hasPron)
-            .apply()
+        return CandidateDetails(source, ttml, effectiveSource, detail, hasPron)
     }
 
     fun recordNativeIfInstalled(context: Context, id: Long, displayedId: Long?, installed: Any?, native: Any?, ttml: String?): Boolean {

@@ -232,6 +232,7 @@ internal fun createAutoLyricsRuntime(
         executor = executor,
         publisher = null,
         suppressedIds = suppressedIds,
+        trackChanged = desktopLyrics::onTrackChanged,
         invalidateSearch = { id ->
             desktopLyrics.invalidate(id)
             resolver.invalidate(id)
@@ -289,6 +290,7 @@ data class AutoLyricsRuntime(
     val suppressedIds: Set<Long> = emptySet(),
     val invalidateSearch: (Long) -> Unit = {},
     val invalidateAuxiliaries: (Long) -> Unit = {},
+    val trackChanged: (Long?) -> Unit = {},
 )
 
 /**

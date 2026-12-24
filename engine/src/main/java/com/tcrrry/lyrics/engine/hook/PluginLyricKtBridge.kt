@@ -37,6 +37,36 @@ internal class PluginLyricKtBridge(
     private data class Offer(val document: Document, val pointer: WeakReference<Any>, val at: Long, var waiting: String? = null)
     private val main = Handler(Looper.getMainLooper())
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // One shared in-flight parse for the current track. Never retain a View or a native pointer.
+    private data class ParseKey(val doc: Document, val simplified: Boolean, val locale: String)
+    private var keepHostListener = false
+    private var warmKey: ParseKey? = null
+    private var warmJob: Deferred<com.tcrrry.lyrics.lyrickt.LyricSong>? = null
+
+    private fun clearWarm() {
+        warmJob?.cancel()
+        warmJob = null
+        warmKey = null
+    }
+
+    private fun parsedDocument(doc: Document): Deferred<com.tcrrry.lyrics.lyrickt.LyricSong> {
+        val key = ParseKey(doc, com.tcrrry.lyrics.engine.lyrics.LyricsPreference.simplifiedChinese(
+            PluginLifetime.context.application), Locale.getDefault().toLanguageTag())
+        if (key == warmKey) warmJob?.takeUnless { it.isCancelled }?.let { return it }
+        clearWarm()
+        warmKey = key
+        return worker.async {
+            ensureActive()
+            val clean = TtmlSubtitleTrack.cleanRedundantPronunciation(doc.xml)
+            ensureActive()
+            val xml = ChineseLyricsDisplay.render(clean, key.simplified)
+            ensureActive()
+            val parsed = TtmlLyricsParser.parse(xml, key.locale)
+            ensureActive()
+            LyricKtPronunciation.align(parsed)
+        }.also { warmJob = it }
+    }
+
     private val registration = HookRegistrationScope()
     private val sessions = WeakHashMap<Any, Session>()
     private val documents = WeakHashMap<Any, Document>()
@@ -165,9 +195,25 @@ internal class PluginLyricKtBridge(
                 session.suppressChild(child)
             }
         })
+        // The host renderer also ticks after its view is hidden. Only pause its draw
+        // on this exact list while our mounted view owns it. Never block native teardown.
+        keepHostListener = runtime.hostVersionCode == 1635L
+        if (keepHostListener) runCatching {
+            val type = Class.forName("dev.amenhancer.module.hook.AppleMusicLyricsComponentTarget\$Session",
+                false, runtime.javaClass.classLoader)
+            val list = type.getDeclaredField("nativeList").apply { isAccessible = true }
+            val draw = type.getDeclaredMethod("sampleAndDraw")
+            check(draw.returnType == Void.TYPE && View::class.java.isAssignableFrom(list.type))
+            hook(draw, before = { call ->
+                val target = list.get(call.thisObject) as? View
+                if (target != null && replay[target]?.displaying == true) call.result = null
+            })
+            ModernXposedRuntime.log("LyricKt host draw guard registered")
+        }.onFailure { ModernXposedRuntime.log("LyricKt host draw guard unavailable; keeping native listener", it) }
         val subscription = currentSong.addListener { published -> onMain {
             val id = published?.details?.appleMusicId
             if (id != releasedWaitingSongId) releasedWaitingSongId = null
+            if (warmKey?.doc?.id != id) clearWarm()
             if (latestReadyDocument?.id != id) latestReadyDocument = null
             if (id != null && id > 0L) {
                 if (waitingSongId != id) {
@@ -212,6 +258,7 @@ internal class PluginLyricKtBridge(
             onMain {
                 clearWaitingGate(unlessSongId = null)
                 latestReadyDocument = null
+                clearWarm()
                 sessions.values.toList().forEach(Session::close)
                 sessions.clear(); documents.clear(); offers.clear(); replay.clear(); suppressedNative.clear(); sessionsByParent.clear()
             }
@@ -301,7 +348,9 @@ internal class PluginLyricKtBridge(
         ) {
             return@onMain
         }
+        val firstForSong = latestReadyDocument?.id != id
         latestReadyDocument = doc
+        if (firstForSong && sessions.isEmpty()) parsedDocument(doc)
         ModernXposedRuntime.log("LyricKt direct document ready song=$id sessions=${sessions.size}")
         sessions.entries.toList().forEach { (fragment, session) ->
             offers.remove(fragment)
@@ -766,27 +815,46 @@ internal class PluginLyricKtBridge(
             ModernXposedRuntime.log("LyricKt seek gates released: $reason song=${document?.id}")
         }
 
+        private var pendingDocument: Document? = null
+        private val applyPending = Runnable {
+            val next = pendingDocument ?: return@Runnable
+            pendingDocument = null
+            if (!disposed && !closed && currentSong.current()?.details?.appleMusicId == next.id) applyDocument(next)
+        }
+
         fun submit(next: Document) {
-            if (disposed || document == next) return
+            if (disposed || pendingDocument == next) return
+            main.removeCallbacks(applyPending)
+            pendingDocument = null
+            if (document == next) return
+            if (document?.id == next.id) {
+                // Native and plugin deliveries may briefly alternate A -> B -> A.
+                // Keep the visible lyrics until a changed document settles.
+                pendingDocument = next
+                main.postDelayed(applyPending, 1250L)
+                return
+            }
+            applyDocument(next)
+        }
+
+        private fun applyDocument(next: Document) {
             if (document?.id != next.id) reset()
             document = next
             prepared = null
             val stamp = ++revision
             parse?.cancel()
+            val shared = parsedDocument(next)
             parse = worker.launch {
                 try {
-                    val sanitizedXml = TtmlSubtitleTrack.cleanRedundantPronunciation(next.xml)
-                    val localizedXml = ChineseLyricsDisplay.render(
-                        sanitizedXml,
-                        com.tcrrry.lyrics.engine.lyrics.LyricsPreference.simplifiedChinese(root.context),
-                    )
-                    val song = LyricKtPronunciation.align(TtmlLyricsParser.parse(localizedXml, Locale.getDefault().toLanguageTag()))
+                    val song = shared.await()
+                    ensureActive()
                     check(song.lines.isNotEmpty()) { "Empty parsed document" }
                     val chatSnapshot = synchronized(subLyricChats) { subLyricChats.toList() }
                     if (owns && baseSong == song && prepared == null && chatSnapshot.isEmpty()) {
                         return@launch
                     }
                     val augmented = ListenTogetherSubLyricInjector.inject(song, chatSnapshot)
+                    ensureActive()
                     val result = NativeLyricsView.prepareSong(augmented)
                     withContext(Dispatchers.Main) {
                         if (!disposed && !closed && revision == stamp &&
@@ -815,11 +883,16 @@ internal class PluginLyricKtBridge(
             return Sample(player, position, playback.method("isPlaying").invoke(player) as Boolean)
         }
 
+        private var nextAppearanceCheck = 0L
         private fun syncHostAppearance(fragment: Any, animate: Boolean = false) {
+            // Initial installation and replacement always refresh immediately.
+            val now = SystemClock.uptimeMillis()
+            if (animate && now < nextAppearanceCheck) return
+            nextAppearanceCheck = now + 200L
             val adapter = playback.field("nativeAdapter").get(fragment)
             val directDoc = owns && document != null && latestReadyDocument == document
             val auxState = if (directDoc || !owns || lastTranslation == null || lastPronunciation == null) {
-                NativeLyricsAuxiliaryControls.state(fragment, nativeMenu = true)
+                NativeLyricsAuxiliaryControls.selectionState(fragment)
             } else {
                 null
             }
@@ -954,7 +1027,9 @@ internal class PluginLyricKtBridge(
                 val listeners = playback.field("chromeScrollListeners").get(native) as? List<*>
                 val listener = listeners?.firstOrNull(playback.method("chromeScrollState").declaringClass::isInstance)
                     ?: return
-                playback.method("removeChromeScrollListener").invoke(native, listener)
+                // Borrow the listener without detaching it. The native list is hidden,
+                // but AM++ still expects to find it during mount and recovery.
+                if (!keepHostListener) playback.method("removeChromeScrollListener").invoke(native, listener)
                 chromeListener = listener
                 view.addOnScrollListener(scrollRelay)
             }.onFailure { ModernXposedRuntime.log("LyricKt chrome scroll relay unavailable", it) }
@@ -1028,6 +1103,8 @@ internal class PluginLyricKtBridge(
             if (forceReleaseNative && waitingSongId == document?.id) {
                 clearWaitingGate()
             }
+            main.removeCallbacks(applyPending)
+            pendingDocument = null
             revision++; parse?.cancel(); parse = null; prepared = null; document = null
             baseSong = null
             synchronized(subLyricChats) { subLyricChats.clear() }
@@ -1040,8 +1117,7 @@ internal class PluginLyricKtBridge(
                 view.removeOnScrollListener(scrollRelay)
                 chromeListener?.let { listener -> runCatching {
                     finishChromeScroll()
-                    userScrolling = false
-                    playback.method("addChromeScrollListener").invoke(native, listener)
+                    if (!keepHostListener) playback.method("addChromeScrollListener").invoke(native, listener)
                 } }
                 userScrolling = false
                 chromeListener = null

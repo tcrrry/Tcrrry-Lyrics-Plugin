@@ -70,6 +70,10 @@ class FilePreferences(private val file:File):SharedPreferences {
         override fun commit():Boolean {
             val changed=mutableSetOf<String>()
             val success=synchronized(lock) {
+                // Repeated status notifications often carry identical values. Avoid
+                // serializing and fsyncing the entire history for a no-op update.
+                if (file.name == "ampp-current-lyrics-source.json" && !clear &&
+                    changes.all { (key,value) -> values[key] == value }) return true
                 val next=(if(clear)emptyMap() else values).toMutableMap()
                 if(clear)changed+=values.keys
                 changes.forEach { (key,value)->if(value==null)next.remove(key) else next[key]=value;changed+=key }

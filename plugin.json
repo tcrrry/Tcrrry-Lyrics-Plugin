@@ -4,8 +4,8 @@
   "id": "com.tcrrry.lyrics",
   "name": "Tcrrry 歌词增强",
   "author": "Tcrrry",
-  "versionName": "1.5.3",
-  "versionCode": 214,
+  "versionName": "1.5.3.1",
+  "versionCode": 221,
   "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
   "minAndroidApi": 31,
   "description": "基于 AM++ SDK v2 与 Apple Music 7.1.0（1635）；全面升级「高级电台」液态玻璃界面、仿 AM++ 播放页原生拉起／收起与可点击拖拽顶部把手手势，三点菜单与快捷页文案统一为「高级电台」并换装电台波纹图标，集成曲目与歌手双地区名称并统一归入更多工具。"

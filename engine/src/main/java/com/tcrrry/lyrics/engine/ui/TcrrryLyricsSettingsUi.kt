@@ -5475,6 +5475,8 @@ internal object TcrrryLyricsSettingsUi {
     internal fun showMatchingInformation(activity: Activity, id: Long) {
         val body = card(activity).apply {
             addView(title(activity, "当前匹配信息", 20f))
+            addView(label(activity, com.tcrrry.lyrics.sources.LyricsTraffic.summary(), 13f,
+                SettingsUiTheme.colors(activity).secondary), fullMargin(activity, 10))
             addView(label(activity, CurrentLyricsSourceStatus.matchingInformation(activity, id), 14f,
                 SettingsUiTheme.colors(activity).text).apply { setTextIsSelectable(true) }, fullMargin(activity, 12))
         }

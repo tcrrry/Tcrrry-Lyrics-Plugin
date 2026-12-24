@@ -104,6 +104,7 @@ internal object MediaTitleTranslationHook {
     private var idSubtitleE = 0
     private var idCollectionHeaderTitle = 0
     private var idCollectionHeaderArtist = 0
+    private var idTextMetadataContainer = 0
     private var idMiniPlayerTitle = 0
     private var idMiniPlayerArtist = 0
     private var idMiniPlayerSubtitle = 0
@@ -173,7 +174,11 @@ internal object MediaTitleTranslationHook {
 
                     view.removeOnAttachStateChangeListener(attachment)
                     synchronized(viewStates) { viewStates.remove(view)?.pendingRunnable?.let(mainHandler::removeCallbacks) }
-                    val incoming = call.arguments[0] as? CharSequence ?: return
+                    val incoming = call.arguments[0] as? CharSequence
+                    if (incoming.isNullOrBlank()) {
+                        if ((view.transformationMethod as? Decoration)?.marquee != null) clearDisplay(view)
+                        return
+                    }
                     val raw = incoming.toString()
                     if (raw.isBlank()) {
                         synchronized(viewStates) { viewStates.remove(view) }
@@ -478,6 +483,8 @@ internal object MediaTitleTranslationHook {
         val original: android.text.method.TransformationMethod?,
         val raw: String,
         val display: CharSequence,
+        val player: Boolean = false,
+        val marquee: NativeMarquee? = null,
     ) : android.text.method.TransformationMethod {
         override fun getTransformation(source: CharSequence?, view: View?): CharSequence? {
             val base = original?.getTransformation(source, view) ?: source ?: return null
@@ -485,7 +492,7 @@ internal object MediaTitleTranslationHook {
             // CustomTextView uses layout line offsets to slice getText() during pre-draw.
             // Keep every offset in the original string and only replace the painted glyphs.
             return SpannableString(base).apply {
-                setSpan(RegionSpan(view, display), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(RegionSpan(view, display, player), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
         override fun onFocusChanged(view: View?, sourceText: CharSequence?, focused: Boolean,
@@ -494,7 +501,34 @@ internal object MediaTitleTranslationHook {
         }
     }
 
-    internal class RegionSpan(view: TextView, val label: CharSequence) : ReplacementSpan() {
+    // Keep AM's TextView, its single-line transformation and its frame clock.
+    // Mini-player variants use END instead of MARQUEE. Restore their defaults on reuse.
+    internal class NativeMarquee(view: TextView) {
+        private val mode = view.ellipsize
+        private val repeat = view.marqueeRepeatLimit
+        private val scrolling = view.isHorizontallyScrollable
+        private val selected = view.isSelected
+        private val fade = view.isHorizontalFadingEdgeEnabled
+
+        fun applyTo(view: TextView) {
+            if (!view.isHorizontallyScrollable) view.setHorizontallyScrolling(true)
+            if (view.ellipsize != TextUtils.TruncateAt.MARQUEE) view.ellipsize = TextUtils.TruncateAt.MARQUEE
+            view.marqueeRepeatLimit = -1
+            view.isHorizontalFadingEdgeEnabled = true
+            if (!view.isSelected) view.isSelected = true
+        }
+
+        fun restore(view: TextView) {
+            if (!selected && view.isSelected) view.isSelected = false
+            view.marqueeRepeatLimit = repeat
+            if (view.ellipsize != mode) view.ellipsize = mode
+            if (view.isHorizontallyScrollable != scrolling) view.setHorizontallyScrolling(scrolling)
+            view.isHorizontalFadingEdgeEnabled = fade
+        }
+    }
+
+    internal class RegionSpan(view: TextView, val label: CharSequence,
+        private val player: Boolean = false) : ReplacementSpan() {
         private val owner = java.lang.ref.WeakReference(view)
         private var layout: StaticLayout? = null
         private var layoutWidth = 0
@@ -510,6 +544,9 @@ internal object MediaTitleTranslationHook {
         override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
             if (fm != null) paint.getFontMetricsInt(fm)
             val desired = kotlin.math.ceil(Layout.getDesiredWidth(label, TextPaint(paint))).toInt().coerceAtLeast(1)
+            // The parent constrains the viewport. Clamping the span here makes
+            // TextView.canMarquee() see a line that never overflows.
+            if (player) return desired
             val available = width()
             return if (available > 0) minOf(desired, available) else desired
         }
@@ -522,8 +559,9 @@ internal object MediaTitleTranslationHook {
             if (line == null || layoutWidth != available || paintSize != paint.textSize ||
                 paintColor != paint.color || typeface !== paint.typeface) {
                 val tp = TextPaint(paint)
-                val clipped = TextUtils.ellipsize(label, tp, available.toFloat(), TextUtils.TruncateAt.END)
-                line = StaticLayout.Builder.obtain(clipped, 0, clipped.length, tp, available)
+                val clipped = if (player) label else TextUtils.ellipsize(label, tp, available.toFloat(), TextUtils.TruncateAt.END)
+                val lineWidth = if (player) kotlin.math.ceil(Layout.getDesiredWidth(label, tp)).toInt().coerceAtLeast(1) else available
+                line = StaticLayout.Builder.obtain(clipped, 0, clipped.length, tp, lineWidth)
                     .setIncludePad(false).setMaxLines(1).setAlignment(Layout.Alignment.ALIGN_NORMAL).build()
                 layout = line
                 layoutWidth = available
@@ -544,7 +582,10 @@ internal object MediaTitleTranslationHook {
         synchronized(viewStates) { viewStates[view]?.shown = null }
         val old = view.transformationMethod as? Decoration ?: return
         applying.set(true)
-        try { view.transformationMethod = old.original } finally { applying.set(false) }
+        try {
+            old.marquee?.restore(view)
+            view.transformationMethod = old.original
+        } finally { applying.set(false) }
     }
 
     private fun showDisplay(view: TextView, raw: String, name: String, segment: SubtitleSegment?, primary: String = segment?.core ?: raw) {
@@ -556,14 +597,22 @@ internal object MediaTitleTranslationHook {
         }
         val old = view.transformationMethod
         val state = synchronized(viewStates) { viewStates[view] } ?: return
+        val header = idTextMetadataContainer != 0 && (view.parent as? View)?.id == idTextMetadataContainer
+        val player = header || classify(view, view.id)?.isPlayerSurface == true
         val key = primary + RegionalNames.suffix(name, parentheses)
-        if (old is Decoration && old.raw == raw && state.shown == key) return
+        if (old is Decoration && old.player == player && old.raw == raw && state.shown == key) return
         state.shown = key
         val styled = buildStyledText(view, primary, name, segment)
-        if (old is Decoration && old.raw == raw && android.text.TextUtils.equals(old.display, styled)) return
+        if (old is Decoration && old.player == player && old.raw == raw && android.text.TextUtils.equals(old.display, styled)) return
         val base = if (old is Decoration) old.original else old
         applying.set(true)
-        try { view.transformationMethod = Decoration(base, raw, styled) } finally { applying.set(false) }
+        try {
+            val previous = (old as? Decoration)?.marquee
+            if (!player) previous?.restore(view)
+            val marquee = if (player) previous ?: NativeMarquee(view) else null
+            marquee?.applyTo(view)
+            view.transformationMethod = Decoration(base, raw, styled, player, marquee)
+        } finally { applying.set(false) }
     }
 
     private fun buildStyledText(
@@ -796,6 +845,7 @@ internal object MediaTitleTranslationHook {
         idSubtitleE = id("subtitle_e")
         idCollectionHeaderTitle = id("collection_header_title")
         idCollectionHeaderArtist = id("collection_header_artist")
+        idTextMetadataContainer = id("text_metadata_container")
         idMiniPlayerTitle = id("mini_player_title")
         idMiniPlayerArtist = id("mini_player_artist")
         idMiniPlayerSubtitle = id("mini_player_subtitle")

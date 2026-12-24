@@ -28,6 +28,7 @@ dependencies {
  compileOnly("io.github.libxposed:api:102.0.0")
  compileOnly("org.luckypray:dexkit:2.2.0")
  implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.10")
+ implementation("io.github.proify.lyricon:provider:0.1.70")
  implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
  implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
  implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

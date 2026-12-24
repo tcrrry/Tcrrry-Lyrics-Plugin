@@ -130,3 +130,24 @@ internal sealed interface TargetCapabilityInstall {
 internal fun interface PlayerAudioOutputTarget { fun install(): TargetCapabilityInstall }
 internal fun interface AudioQualityDialogTarget { fun install(present: (AudioQualityDialogSurface) -> Boolean): TargetCapabilityInstall }
 internal fun interface CardSharingTarget { fun install(export: (NativeShareImage, Boolean) -> Unit): TargetCapabilityInstall }
+
+internal fun interface LyriconTarget { fun install(): TargetCapabilityInstall }
+
+// Shared song snapshot used by the integrated media-notification lyrics delivery.
+internal data class SongIdentity(val appleMusicId: Long)
+internal data class CurrentSong(val item: Any, val details: SongIdentity)
+internal class CurrentSongCache {
+    @Volatile private var song: CurrentSong? = null
+    private val listeners = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
+    fun current() = song
+    fun publish(item: Any, id: Long) {
+        if (id <= 0L) return
+        song = CurrentSong(item, SongIdentity(id))
+        listeners.forEach { it() }
+    }
+    fun addListener(listener: () -> Unit): AutoCloseable {
+        listeners += listener
+        if (song != null) listener()
+        return AutoCloseable { listeners -= listener }
+    }
+}

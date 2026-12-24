@@ -6,7 +6,8 @@
   "author": "Tcrrry",
   "versionName": "1.5.3",
   "versionCode": 214,
-  "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
+  "versionCode": 216,
+  "entryClass": "com.tcrrry.lyrics.addon.AddonEntry",
   "minAndroidApi": 31,
-  "description": "基于 AM++ SDK v2 与 Apple Music 7.1.0（1635）；全面升级「高级电台」液态玻璃界面、仿 AM++ 播放页原生拉起／收起与可点击拖拽顶部把手手势，三点菜单与快捷页文案统一为「高级电台」并换装电台波纹图标，集成曲目与歌手双地区名称并统一归入更多工具。"
+  "description": "基于 AM++ SDK v2 与 Apple Music 7.1.0（1635）；全面升级「高级电台」液态玻璃界面、仿 AM++ 播放页原生拉起／收起与可点击拖拽顶部把手手势，三点菜单与快捷页文案统一为「高级电台」并换装电台波纹图标，集成曲目与歌手双地区名称并统一归入更多工具。本机改版：加入媒体通知歌词，播放页／歌单三点菜单沿用本机液态玻璃与红色破坏性操作配色，并恢复微信／QQ 分享（含分享专辑）。"
 }

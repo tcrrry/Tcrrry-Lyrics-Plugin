@@ -41,6 +41,8 @@
     "fragmentClass": "com.apple.android.music.common.actionsheet.lyrics.ShareLyricsActionSheetFragment",
     "songContentTypes": [
       1,
+      3,
+      5,
       36
     ],
     "sourceClass": "lcj",
@@ -782,7 +784,7 @@
     "fieldContracts": {
       "player-artwork-video-mode": {
         "owner": "com.apple.android.music.player.fragment.c",
-        "name": "K",
+        "name": "L",
         "type": "boolean"
       },
       "player-artwork-size-animation": {
@@ -1056,5 +1058,14 @@
       "unfavorite_or_delete_from_medialibrary_confirmation_dialog_message_playlists"
     ]
   },
-  "verifiedPlayerChrome": true
+  "verifiedPlayerChrome": true,
+  "lyricon": {
+    "viewModelClass": "com.apple.android.music.player.viewmodel.PlayerLyricsViewModel",
+    "buildMethod": "buildTimeRangeToLyricsMap",
+    "installedPointerField": "Y0",
+    "loadMethod": "loadLyrics",
+    "itemClass": "com.apple.android.music.model.PlaybackItem",
+    "localeUtilClass": "com.apple.android.music.playback.util.LocaleUtil",
+    "observerClass": "fxe"
+  }
 }

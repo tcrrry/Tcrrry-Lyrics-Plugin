@@ -44,7 +44,7 @@ internal object SingCoordinator {
             },
             onForceDisablePersist = {
                 persistEnabled(app, false)
-                PluginDiagnosticLog.record("Sing 自动关闭：检测到 AudioEnhancer 已开启人声分离")
+                PluginDiagnosticLog.recordSing("Sing 自动关闭：检测到 AudioEnhancer 已开启人声分离")
             }
         )
     }
@@ -59,16 +59,16 @@ internal object SingCoordinator {
         if (ExternalSingConflictGuard.isAudioEnhancerSingEnabled(ctx.dataDirectory)) {
             persistEnabled(app, false)
             controller.markAutoDisabledByConflict(showToastNotice = true)
-            PluginDiagnosticLog.record("Sing 启动检查：AudioEnhancer 人声分离已启用，自动关闭本插件人声分离")
+            PluginDiagnosticLog.recordSing("Sing 启动检查：AudioEnhancer 人声分离已启用，自动关闭本插件人声分离")
             return
         }
         val started = runCatching { controller.start() }.getOrElse { err ->
             ctx.log("Sing 模块启动失败", err)
-            PluginDiagnosticLog.record("Sing 启动失败: ${err.message}")
+            PluginDiagnosticLog.recordSing("Sing 启动失败: ${err.message}")
             false
         }
         if (started) {
-            PluginDiagnosticLog.record("Sing 人声分离模块已启动")
+            PluginDiagnosticLog.recordSing("Sing 人声分离模块已启动")
         }
     }
 
@@ -95,7 +95,9 @@ internal object SingCoordinator {
             context.pluginPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_ENABLED, enabled)
-                .commit()
+                // apply(): in-memory value is visible immediately; disk write is
+                // async so the master-switch tap never blocks on IO.
+                .apply()
         }
     }
 
@@ -127,12 +129,12 @@ internal object SingCoordinator {
                 persistEnabled(context, false)
                 false to SingController.CONFLICT_MESSAGE
             } else {
-                PluginDiagnosticLog.record("Sing 模块已手动开启")
+                PluginDiagnosticLog.recordSing("Sing 模块已手动开启")
                 true to "人声分离已启用（支持双击原生麦克风打开混音浮窗 / 上下拖动调节）"
             }
         } else {
             controller.stop()
-            PluginDiagnosticLog.record("Sing 模块已手动关闭")
+            PluginDiagnosticLog.recordSing("Sing 模块已手动关闭")
             true to "人声分离已关闭"
         }
     }

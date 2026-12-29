@@ -80,6 +80,13 @@ internal object FileLogger {
         }
     }
 
+    /** Drops queued lines and truncates the file on the logger thread. */
+    fun clearLog() {
+        queue.clear()
+        ensureWorkerStarted()
+        queue.offer("__RESET__:")
+    }
+
     fun log(message: String) {
         if (logFile == null) return
         ensureWorkerStarted()

@@ -363,8 +363,22 @@ object SingStemMixer {
     data class DualGains(val vocalGain: Float, val accompanimentGain: Float)
 
     const val PERCEPTUAL_TAPER_EXPONENT = 2.2
-    const val DEFAULT_GAIN_RAMP_TAU_SEC = 0.025f
     const val TWO_WAY_CENTER_DEADBAND = 0.015f
+
+    /**
+     * Full-scale (delta = 1) gain crossfade duration; smaller steps scale down.
+     * 1.4.9.3: 500 ms smootherstep felt like a 0.5 s pause before the preset
+     * actually switched (zero-slope start). 200 ms front-loaded ease-out keeps
+     * the change gradual but audible immediately, close to the pre-1.4.9.2
+     * exponential (tau=25 ms) responsiveness.
+     */
+    const val GAIN_RAMP_FULL_SCALE_MS = 350f
+    const val GAIN_RAMP_MIN_MS = 120f
+    const val GAIN_RAMP_MAX_MS = 400f
+
+    /** Initial original -> separated crossfade duration after activate/reset. */
+    const val INITIAL_CROSSFADE_MS = 600L
+    const val EXIT_CROSSFADE_MS = 600L
 
     /**
      * Converts a perceptual UI slider value `[0, 1]` into linear PCM amplitude using
@@ -380,20 +394,55 @@ object SingStemMixer {
     }
 
     /**
-     * Computes sample-rate-invariant exponential smoothing coefficient `alpha = 1 - exp(-dt / tau)`
-     * for [frameCount] audio frames at [sampleRate].
+     * Smootherstep easing `6t^5 - 15t^4 + 10t^3` with zero first/second derivatives
+     * at both ends, so gain crossfades start and land without a slope discontinuity.
      */
     @JvmStatic
-    fun smoothingAlpha(
-        frameCount: Int,
-        sampleRate: Int,
-        timeConstantSec: Float = DEFAULT_GAIN_RAMP_TAU_SEC
-    ): Float {
-        if (frameCount <= 0 || sampleRate <= 0 || !timeConstantSec.isFinite() || timeConstantSec <= 0f) {
-            return 1.0f
-        }
-        val dt = frameCount.toDouble() / sampleRate.toDouble()
-        return (1.0 - kotlin.math.exp(-dt / timeConstantSec.toDouble())).toFloat().coerceIn(0.0f, 1.0f)
+    fun smootherstep(t: Float): Float {
+        if (!t.isFinite()) return if (t > 0f) 1.0f else 0.0f
+        val x = t.coerceIn(0.0f, 1.0f)
+        return x * x * x * (x * (x * 6.0f - 15.0f) + 10.0f)
+    }
+
+    /**
+     * Ease-out cubic `1-(1-t)^3`: most of the gain change lands in the first
+     * third of the ramp, so a preset tap is heard at once while the tail still
+     * settles without a step. (Smootherstep's zero-slope start read as a pause.)
+     */
+    @JvmStatic
+    fun easeOutCubic(t: Float): Float {
+        if (!t.isFinite()) return if (t > 0f) 1.0f else 0.0f
+        val x = t.coerceIn(0.0f, 1.0f)
+        val inv = 1.0f - x
+        return 1.0f - inv * inv * inv
+    }
+
+    /**
+     * 1.4.9.18 initial/exit crossfade curve: half linear, half
+     * smootherstep. Pure smootherstep over the lengthened 600 ms fade
+     * held the vocal almost still for ~150 ms, dropped it at up to
+     * 1.875x mean rate mid-fade, then tailed off -- heard as the vocal
+     * stuttering once or twice during the fade (field log clean: no
+     * underrun/short output, crossfade wall time correct). The blend
+     * keeps a gentle start/landing (slope 0.5 at both ends) with peak
+     * slope 1.44x, so the vocal moves steadily through the whole fade.
+     */
+    @JvmStatic
+    fun crossfadeRamp(t: Float): Float {
+        if (!t.isFinite()) return if (t > 0f) 1.0f else 0.0f
+        val x = t.coerceIn(0.0f, 1.0f)
+        return 0.5f * x + 0.5f * smootherstep(x)
+    }
+
+    /**
+     * Gain crossfade duration for a perceptual-gain step of [delta]: ~200 ms for a
+     * full-scale change, scaled by the step size and clamped to 60..240 ms so small
+     * slider nudges still settle quickly instead of crawling.
+     */
+    @JvmStatic
+    fun gainRampDurationMs(delta: Float): Float {
+        val d = if (delta.isFinite()) abs(delta) else 1.0f
+        return (GAIN_RAMP_FULL_SCALE_MS * d).coerceIn(GAIN_RAMP_MIN_MS, GAIN_RAMP_MAX_MS)
     }
 
     @JvmStatic
@@ -507,6 +556,148 @@ object SingStemMixer {
 }
 
 /**
+ * Dual-gain ease-out crossfade state (pure JVM, deterministic).
+ *
+ * One shared timeline drives vocal + accompaniment so a preset/toggle change is a
+ * true crossfade instead of two independent exponential approaches. [retarget]
+ * restarts from the current smoothed gains; when a slider drag keeps moving the
+ * target in the same direction mid-ramp, the easing phase is preserved (anchored
+ * at the current gains) so the output keeps following instead of repeatedly
+ * restarting from zero slope. [prepare] computes per-buffer endpoints for
+ * [SingSeparationEngine.popAndBlend]'s linear interpolation; [commit] advances
+ * the timeline only by frames actually emitted, so a starved buffer
+ * (`popped == 0`) does not burn ramp time.
+ */
+internal class SingGainRamp(initialVocal: Float, initialAccompaniment: Float) {
+    var currentVocal: Float = SingConfig.clampGain(initialVocal)
+        private set
+    var currentAccompaniment: Float = SingConfig.clampGain(initialAccompaniment)
+        private set
+    var targetVocal: Float = currentVocal
+        private set
+    var targetAccompaniment: Float = currentAccompaniment
+        private set
+    var isActive: Boolean = false
+        private set
+
+    private var startVocal: Float = currentVocal
+    private var startAccompaniment: Float = currentAccompaniment
+    private var phaseAnchor: Float = 0f
+    private var elapsedFrames: Long = 0L
+    private var durationFrames: Long = 1L
+
+    // Per-buffer endpoints filled by prepare().
+    var bufferStartVocal: Float = currentVocal
+        private set
+    var bufferEndVocal: Float = currentVocal
+        private set
+    var bufferStartAccompaniment: Float = currentAccompaniment
+        private set
+    var bufferEndAccompaniment: Float = currentAccompaniment
+        private set
+
+    fun snap(vocal: Float, accompaniment: Float) {
+        currentVocal = SingConfig.clampGain(vocal)
+        currentAccompaniment = SingConfig.clampGain(accompaniment)
+        targetVocal = currentVocal
+        targetAccompaniment = currentAccompaniment
+        startVocal = currentVocal
+        startAccompaniment = currentAccompaniment
+        phaseAnchor = 0f
+        elapsedFrames = 0L
+        isActive = false
+        bufferStartVocal = currentVocal
+        bufferEndVocal = currentVocal
+        bufferStartAccompaniment = currentAccompaniment
+        bufferEndAccompaniment = currentAccompaniment
+    }
+
+    fun retarget(vocal: Float, accompaniment: Float, sampleRate: Int, smooth: Boolean) {
+        val v = SingConfig.clampGain(vocal)
+        val a = SingConfig.clampGain(accompaniment)
+        if (!smooth) {
+            if (v != currentVocal || a != currentAccompaniment || isActive) snap(v, a)
+            return
+        }
+        if (v == targetVocal && a == targetAccompaniment) return
+        val delta = maxOf(abs(v - currentVocal), abs(a - currentAccompaniment))
+        if (delta < 1e-4f) {
+            snap(v, a)
+            return
+        }
+        val rate = sampleRate.coerceAtLeast(1)
+        val newDuration = maxOf(
+            1L,
+            kotlin.math.ceil(SingStemMixer.gainRampDurationMs(delta) * rate / 1000.0).toLong()
+        )
+        val phase = if (isActive && durationFrames > 0L) {
+            (elapsedFrames.toFloat() / durationFrames.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val sameDirection = isActive && phase > 0f && phase < 1f &&
+            directionConsistent(v - currentVocal, targetVocal - startVocal) &&
+            directionConsistent(a - currentAccompaniment, targetAccompaniment - startAccompaniment) &&
+            (targetVocal != startVocal || targetAccompaniment != startAccompaniment)
+        startVocal = currentVocal
+        startAccompaniment = currentAccompaniment
+        targetVocal = v
+        targetAccompaniment = a
+        durationFrames = newDuration
+        if (sameDirection) {
+            // Anchor the easing curve at the current phase/gains: value stays
+            // continuous and still lands exactly on the new target at phase 1.
+            phaseAnchor = phase
+            elapsedFrames = (phase * newDuration.toFloat()).toLong().coerceIn(0L, newDuration)
+        } else {
+            phaseAnchor = 0f
+            elapsedFrames = 0L
+        }
+        isActive = true
+    }
+
+    private fun directionConsistent(next: Float, previous: Float): Boolean =
+        next == 0f || previous == 0f || (next > 0f) == (previous > 0f)
+
+    private fun valueAt(start: Float, target: Float, atElapsedFrames: Long): Float {
+        if (!isActive) return target
+        val phase = (atElapsedFrames.toFloat() / durationFrames.toFloat()).coerceIn(0f, 1f)
+        if (phase >= 1f) return target
+        val anchorCurve = SingStemMixer.smootherstep(phaseAnchor)
+        val denom = 1.0f - anchorCurve
+        if (denom <= 1e-6f) return target
+        val fraction = ((SingStemMixer.smootherstep(phase) - anchorCurve) / denom).coerceIn(0f, 1f)
+        return start + (target - start) * fraction
+    }
+
+    /** Computes start/end gains for the next [frames] output frames without advancing. */
+    fun prepare(frames: Int) {
+        bufferStartVocal = currentVocal
+        bufferStartAccompaniment = currentAccompaniment
+        if (!isActive || frames <= 0) {
+            bufferEndVocal = currentVocal
+            bufferEndAccompaniment = currentAccompaniment
+            return
+        }
+        val endElapsed = elapsedFrames + frames.toLong()
+        bufferEndVocal = valueAt(startVocal, targetVocal, endElapsed)
+        bufferEndAccompaniment = valueAt(startAccompaniment, targetAccompaniment, endElapsed)
+    }
+
+    /** Advances the timeline by frames actually emitted; `popped == 0` is a no-op. */
+    fun commit(poppedFrames: Int) {
+        if (poppedFrames <= 0 || !isActive) return
+        elapsedFrames += poppedFrames.toLong()
+        if (elapsedFrames >= durationFrames) {
+            snap(targetVocal, targetAccompaniment)
+            return
+        }
+        currentVocal = valueAt(startVocal, targetVocal, elapsedFrames)
+        currentAccompaniment = valueAt(startAccompaniment, targetAccompaniment, elapsedFrames)
+    }
+}
+
+/**
  * DSP bridge decoupling [SingSeparationEngine] from direct JNI construction so pure-JVM unit tests
  * can verify buffering, pre-roll, underrun fallback, and non-blocking seek resets deterministically.
  */
@@ -580,6 +771,9 @@ class SingSeparationEngine internal constructor(
         try {
             Log.i(TAG, msg)
         } catch (_: Throwable) {}
+        // Also land in the exportable 人声分离 diagnostic log (Logcat alone was
+        // unreachable for users sending logs from the phone).
+        runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing(msg) }
     }
 
     private fun logError(msg: String, t: Throwable) {
@@ -601,8 +795,445 @@ class SingSeparationEngine internal constructor(
         const val PRE_ROLL_FRAMES = CHUNK_SAMPLES + HOP_SAMPLES       // 478,140 (~10.84s)
         const val MAX_CUSHION_FRAMES = CHUNK_SAMPLES + 2 * HOP_SAMPLES
         const val ECO_TARGET_CUSHION_FRAMES = CHUNK_SAMPLES
-        const val INITIAL_PREROLL_HOLD_MS = 500L
+        // 1.4.9.3: was 500 ms of zero output while priming (audible pause on enable);
+        // burst decode normally reaches target cushion first, 200 ms is enough cushion guard.
+        const val INITIAL_PREROLL_HOLD_MS = 0L // 1.4.9.4: no silent hold; dry passthrough covers priming
         const val STARVE_FALLBACK_MS = 120L
+        // 1.4.9.7 priming output withhold (activate-from-passthrough only):
+        // DefaultAudioSink only accepts the next decoder buffer once our
+        // previous output has been written to the (full) AudioTrack queue,
+        // so emitting dry at realtime pace throttles the decoder to realtime
+        // and the first 5.92s STFT chunk takes ~6.1s to accumulate (1.4.9.6
+        // field log). Withholding output while priming unblocks burst decode
+        // exactly like the old sync-seek flush did, but the ~0.5s already
+        // queued in the sink/AudioTrack keeps playing and covers
+        // burst+inference (~260ms in 1.4.9.5), so there is no entry silence
+        // and no seek. If burst does not materialise, fall back to dry
+        // passthrough before the queued audio runs out.
+        const val PRIMING_WITHHOLD_GRACE_MS = 120L
+        // 1.4.9.15: queue cover is ~0.5s; withholding 584ms (field log)
+        // drained it and the resume splice clicked ("zi"). Cap inside
+        // the cover; by then the first chunk is already inferring, so
+        // dry fallback only flashes briefly instead of backpressuring
+        // a still-accumulating chunk like the 120ms fallback did.
+        const val PRIMING_WITHHOLD_MAX_MS = 350L
+        // 1.5.1.19 first-enable stutter: burst reached the first chunk
+        // by ~115 ms (inWrite=270336 >= need=261120) but STFT inference
+        // took ~247 ms, so withholding until primed (365 ms) outran
+        // the sink queue cover and the onset stuttered briefly, even
+        // though cushion was already 10.7 s. Once the chunk is
+        // accumulated the worker is inferring and cushion is ample;
+        // releasing paced dry at 200 ms refills the sink queue while
+        // inference finishes, then the separated crossfade takes over
+        // at the aligned frame. Cost: a short dry (original) segment
+        // may be audible when inference is slow; a fast inference
+        // (<200 ms total) still primes fully withheld with no dry.
+        // 1.5.1.20: field log 2026-12-23 17:58 first enable in a
+        // vocal passage still stuttered briefly with no underrun log:
+        // withhold 214-231ms, dry release, STFT 277-282ms, primed at
+        // 548-557ms, crossfade pops=8 withheld=0. The sink queue
+        // cover on this device is evidently thinner than the assumed
+        // ~0.5s at times, so release dry a little earlier and refill
+        // deeper (dry prefill 320->480ms, crossfade prefill
+        // 240->320ms below). Emission stays whole-quantum paced; the
+        // extra prefill only deepens the queue, it does not speed
+        // playback or steepen the per-frame gain ramp. Residual
+        // limit: first chunk needs 5.92s accumulated + ~280ms QNN
+        // inference, so a short dry segment before the separated
+        // crossfade is inherent unless inference gets faster.
+        const val PRIMING_WITHHOLD_INFER_RELEASE_MS = 170L
+        const val PRIMING_WITHHOLD_PROJECTED_LIMIT_MS = 560L
+        const val PRIMING_INFER_ESTIMATE_MS = 340L
+        // 1.4.9.12 priming dry pacing: the old 120 ms grant only replaced
+        // what the withhold grace had drained from the sink queue, and the
+        // realtime allowance then trickled out as short fragments
+        // (field log: popped=1748/529/176 vs a 3763-frame buffer) whenever
+        // a burst-decode call found a few ms of allowance. Each fragment
+        // write unblocked another decoder burst, so burst+inference CPU
+        // delayed the next fragment and the queue underran in ~0.1 s cuts.
+        // Prefill 240 ms (grace drain + equal headroom), then emit dry
+        // only in whole ~80 ms chunks: allowance below one chunk is held
+        // (output withheld, decoder keeps bursting) until a full chunk
+        // has accrued at realtime pace, matching sink consumption.
+        const val PRIMING_DRY_PREFILL_MS = 480L
+        // 1.4.9.19: one pacing quantum for every fade/dry path (initial
+        // crossfade, exit crossfade, priming dry, drain-exit dry).
+        const val DRY_EMIT_QUANTUM_MS = 20L
+        // 1.4.9.13 initial-crossfade pacing: field log showed the whole
+        // 350 ms onset crossfade emitted in ~30 ms of wall time after a
+        // withheld prime (burst calls refill a drained sink queue at
+        // once), so the queue underran in 0.x s cuts around the onset.
+        // Prefill 240 ms into the queue immediately, then release the
+        // rest at realtime pace in whole 80 ms chunks like priming dry.
+        // 1.4.9.17: crossfade lengthened 350->600ms both ways; prefill stays
+        // 120ms so the remaining 480ms releases at realtime pace (whole
+        // 80ms quanta), smoothing the splice without burst-refilling.
+        // 1.4.9.15: 240ms prefill emitted the 350ms crossfade in 112ms
+        // wall time (field log), burst-refilling a drained queue and
+        // steepening the splice. 120ms still refills headroom while
+        // pacing the rest closer to realtime.
+        // 1.4.9.19 unified crossfade pacing (initial + exit): field log
+        // 1.4.9.18 showed the withheld/reprime onset at pops=25
+        // withheldPops=25 vs pops=7 withheldPops=0 for dry-fallback /
+        // drain re-enable, and exit always pops=7. The quantum was only
+        // a release threshold, not a size: emission was
+        // min(request, allowance), so when the sink queue had drained
+        // during withhold and calls burst, allowance bound every pop
+        // and the fade left as irregular ~20-40 ms fragments separated
+        // by withheld zeros, with only 120 ms of queue cover -- any
+        // scheduling hiccup underran (probabilistic stutter). The
+        // smooth paths never bound allowance: queue full, realtime
+        // ~85 ms host buffers emitted whole. Fix: same allowance
+        // (240 ms prefill, matching priming dry, + realtime accrual)
+        // and same whole-20 ms-quantum emission on every path, so a
+        // drained queue is rebuilt 240 ms deep and then fed uniform
+        // quanta; on a full queue allowance never binds and host
+        // buffers still pass whole (multiple quanta per pop).
+        const val CROSSFADE_PACING_PREFILL_MS = 320L
+        const val CROSSFADE_PACING_QUANTUM_MS = 20L
+        // 1.4.9.13 reset coalescing: track change fired 8 resets in
+        // ~0.8 s, each flushing rings/pending state and restarting
+        // priming, followed by sink underruns every ~200 ms. Resets
+        // with no input since the previous reset are the same clean
+        // state and merge into it.
+        const val RESET_MERGE_WINDOW_MS = 800L
+
+        /** Pure: redundant reset with no new input since the last one. */
+        internal fun shouldMergeReset(
+            lastResetMs: Long,
+            nowMs: Long,
+            inWriteFrames: Long,
+            vocalWriteFrames: Long,
+            sameActive: Boolean
+        ): Boolean = sameActive && lastResetMs > 0L &&
+            nowMs - lastResetMs in 0L..RESET_MERGE_WINDOW_MS &&
+            inWriteFrames == 0L && vocalWriteFrames == 0L
+
+        /** Pure: crossfade frames accrued (prefill + realtime). */
+        internal fun crossfadePacingAllowanceFrames(
+            elapsedMs: Long,
+            emittedFrames: Long,
+            sampleRate: Int
+        ): Long {
+            val rate = sampleRate.coerceAtLeast(1).toLong()
+            return rate * CROSSFADE_PACING_PREFILL_MS / 1000L +
+                elapsedMs.coerceAtLeast(0L) * rate / 1000L - emittedFrames
+        }
+
+        /**
+         * Pure: frames one pop may emit during a paced crossfade
+         * (initial or exit; same path both ways). Emission is a whole
+         * number of 20 ms quanta bounded by request/remaining/
+         * allowance, so burst calls cannot fragment the fade into
+         * allowance-sized pieces. 0 = withhold until one whole quantum
+         * has accrued; the tail is released whole once allowance
+         * covers the remaining crossfade. Emission is capped at the
+         * remaining crossfade so the pop after the fade is unpaced.
+         */
+        internal fun pacedCrossfadeFrames(
+            requestedFrames: Int,
+            remainingCrossfadeFrames: Long,
+            allowanceFrames: Long,
+            sampleRate: Int,
+            mergeTailBeyondCrossfade: Boolean = false
+        ): Int {
+            if (requestedFrames <= 0) return 0
+            if (remainingCrossfadeFrames <= 0L) return requestedFrames
+            val limit = minOf(
+                requestedFrames.toLong(), remainingCrossfadeFrames, allowanceFrames
+            )
+            if (limit <= 0L) return 0
+            if (allowanceFrames >= remainingCrossfadeFrames) {
+                // 1.5.1.21 exit tail: releasing the final fragment alone
+                // (field log: 1053 of a 3765-frame request, three exits)
+                // starves the sink for one short buffer -- the exit
+                // "zi". Merge the contiguous dry drain into the same
+                // pop so the host request is filled whole; the caller
+                // emits dry past the crossfade end and accounts the
+                // merged frames against drain pacing.
+                if (mergeTailBeyondCrossfade) return requestedFrames
+                return minOf(requestedFrames.toLong(), remainingCrossfadeFrames).toInt()
+            }
+            val quantum = minOf(
+                requestedFrames.toLong(),
+                sampleRate.coerceAtLeast(1).toLong() * CROSSFADE_PACING_QUANTUM_MS / 1000L
+            ).coerceAtLeast(1L)
+            if (limit < quantum) return 0
+            return (limit / quantum * quantum).toInt()
+        }
+
+        /** Whole-chunk dry emit size at [sampleRate]. Pure for unit tests. */
+        internal fun dryEmitQuantumFrames(sampleRate: Int): Long =
+            (sampleRate.coerceAtLeast(1).toLong() * DRY_EMIT_QUANTUM_MS / 1000L)
+                .coerceAtLeast(1L)
+
+        /**
+         * Dry frames accrued [elapsedMs] after priming dry started:
+         * upfront prefill plus realtime pace, minus already emitted.
+         * Pure for unit tests.
+         */
+        internal fun primingDryAllowanceFrames(
+            elapsedMs: Long,
+            emittedFrames: Long,
+            sampleRate: Int
+        ): Long {
+            val rate = sampleRate.coerceAtLeast(1).toLong()
+            return rate * PRIMING_DRY_PREFILL_MS / 1000L +
+                elapsedMs.coerceAtLeast(0L) * rate / 1000L - emittedFrames
+        }
+
+        /** Pure: drain-exit pacing seed; leaves 160ms initial allowance. */
+        internal fun exitDrainSeedEmittedFrames(sampleRate: Int): Long {
+            val rate = sampleRate.coerceAtLeast(1).toLong()
+            return rate * (PRIMING_DRY_PREFILL_MS - 160L) / 1000L
+        }
+
+        /**
+         * Frames to emit for one paced dry pop (priming dry and
+         * drain-exit dry; same whole-20 ms-quantum rule as the
+         * crossfades). Returns 0 (withhold) while the accrued
+         * [allowanceFrames] is below one whole quantum, so the sink
+         * never receives allowance-sized fragments; the exception is
+         * input-bound realtime priming (allowance covers everything
+         * that has arrived, e.g. seek/reset with an empty sink queue),
+         * where what has arrived is passed through instead of
+         * stalling. Pure.
+         */
+        internal fun dryEmitFrames(
+            requestedFrames: Int,
+            availableFrames: Long,
+            allowanceFrames: Long,
+            sampleRate: Int
+        ): Int {
+            if (requestedFrames <= 0 || availableFrames <= 0L) return 0
+            val limit = minOf(
+                requestedFrames.toLong(), availableFrames, allowanceFrames
+            )
+            if (limit <= 0L) return 0
+            if (allowanceFrames >= availableFrames) {
+                return minOf(requestedFrames.toLong(), availableFrames).toInt()
+            }
+            val quantum = minOf(requestedFrames.toLong(), dryEmitQuantumFrames(sampleRate))
+            if (limit < quantum) return 0
+            return (limit / quantum * quantum).toInt()
+        }
+
+        /**
+         * Output frames to request from the engine for one sink call.
+         * While priming or drain-exiting, request at least one whole
+         * pacing quantum (the engine's pacing/cushion still bounds
+         * what is emitted, in whole quanta). Steady separated
+         * playback keeps the exact input cadence. Pure.
+         */
+        internal fun outputRequestFrames(
+            requestedFrames: Int,
+            primingOrExiting: Boolean,
+            sampleRate: Int
+        ): Int = if (primingOrExiting) {
+            maxOf(requestedFrames, dryEmitQuantumFrames(sampleRate).toInt())
+        } else {
+            requestedFrames
+        }
+
+        /**
+         * Whether to keep withholding priming output at [ageMs] after
+         * activate, given [inWriteFrames] accumulated toward the
+         * [needFrames] first chunk. Pure for unit tests.
+         */
+        internal fun shouldWithholdPrimingOutput(
+            ageMs: Long,
+            inWriteFrames: Long,
+            needFrames: Long,
+            sampleRate: Int
+        ): Boolean {
+            if (ageMs >= PRIMING_WITHHOLD_MAX_MS) return false
+            if (ageMs < PRIMING_WITHHOLD_GRACE_MS) return true
+            if (inWriteFrames >= needFrames) {
+                // Worker inferring with ample cushion: withhold only
+                // while priming can still beat the queue cover; past
+                // the release point, paced dry refills the queue
+                // (1.5.1.19, see PRIMING_WITHHOLD_INFER_RELEASE_MS).
+                return ageMs < PRIMING_WITHHOLD_INFER_RELEASE_MS
+            }
+            if (ageMs <= 0L) return true
+            val ratePerMs = inWriteFrames.toDouble() / ageMs.toDouble()
+            val realtimePerMs = sampleRate.coerceAtLeast(1).toDouble() / 1000.0
+            if (ratePerMs <= realtimePerMs * 1.5) return false // not bursting
+            // 1.4.9.14 field log: decoder bursting at ~19x realtime
+            // (105289 frames in 122ms) was projected at 642ms, just past
+            // the 560ms limit, so priming fell back to dry passthrough.
+            // Dry output backpressures the decoder to realtime, turning a
+            // ~550ms prime into ~2s with an original-vocal flash. A strong
+            // burst is proof priming will finish; keep withholding until
+            // the absolute cap instead of trusting the projection.
+            // 1.5.1.10 field log: medium burst ~3.75x realtime
+            // (28145 frames in 170ms) fell in the grey zone, fell back
+            // to dry at 170ms, dry pacing then throttled the decoder to
+            // realtime and priming took 5.16s, ending in one sink
+            // underrun + reprime. A >=2.5x burst is still proof the
+            // decoder is bursting; keep withholding to the absolute
+            // cap (queue cover) instead of strangling it early.
+            if (ratePerMs > realtimePerMs * 2.5) return true
+            val projectedMs = ageMs +
+                ((needFrames - inWriteFrames).toDouble() / ratePerMs).toLong() +
+                PRIMING_INFER_ESTIMATE_MS
+            return projectedMs <= PRIMING_WITHHOLD_PROJECTED_LIMIT_MS
+        }
+        const val PRIMING_WATCHDOG_MS = 1000L
+        const val PRIMING_WATCHDOG_POP_GAP_MS = 250L
+
+        /** Pure: EOS during priming must drain, never withhold. Short
+         * remaining input (< chunk+cushion) cannot rebuild cushion. */
+        internal fun primingEosShouldDrainDry(
+            endOfStream: Boolean,
+            inWriteFrames: Long,
+            needFrames: Long,
+            targetCushionFrames: Long
+        ): Boolean = endOfStream && inWriteFrames < needFrames + targetCushionFrames
+
+        // 1.5.1.20: EOS during priming with a short tail that the host
+        // never pulls (field log 2026-12-23 17:54:42: EOS at priming
+        // age 20ms, inWrite=51460, then no pops/underruns/self-heal
+        // for 19s -- the underrun self-heal only runs on primed pops,
+        // and this engine never primed). If EOS + still buffering +
+        // tail shorter than one chunk and nobody pulled for this long,
+        // finalize EOS so the host advances instead of silence.
+        const val PRIMING_EOS_STUCK_MS = 2500L
+
+        /** Pure: priming-EOS stuck finalize decision. */
+        internal fun primingEosStuckFinalize(
+            endOfStream: Boolean,
+            bufferingInitialChunk: Boolean,
+            inWriteFrames: Long,
+            vocalReadFrames: Long,
+            needFrames: Long,
+            msSinceEosOrLastPop: Long,
+        ): Boolean = endOfStream && bufferingInitialChunk &&
+            vocalReadFrames < inWriteFrames && inWriteFrames < needFrames &&
+            msSinceEosOrLastPop >= PRIMING_EOS_STUCK_MS
+
+        /** Pure: priming watchdog force-drain decision. */
+        internal fun primingWatchdogExpired(
+            primingAgeMs: Long,
+            msSinceLastPop: Long,
+            pendingFrames: Long
+        ): Boolean = primingAgeMs >= PRIMING_WATCHDOG_MS &&
+            msSinceLastPop >= PRIMING_WATCHDOG_POP_GAP_MS && pendingFrames > 0L
+
+        // 1.5.1.19 underrun self-heal. Field log 2026-12-23 17:33:57
+        // (.18, mic tapped at the transition tail): primed with a
+        // stale vocalWrite=261120 against inWrite=8192=vocalRead, then
+        // popped=0 underruns for 17 s until the user turned separation
+        // off. Emission is clamped to inWrite, so vocalRead could
+        // never reach the stale vocalWrite, isEnded stayed false, and
+        // the proxy kept refusing the next stream's input. A primed
+        // engine whose host keeps pulling, with zero output and zero
+        // input progress for a full second, is stuck by construction
+        // and must heal instead of underrunning forever.
+        const val UNDERRUN_SELF_HEAL_MS = 1000L
+        const val UNDERRUN_SELF_HEAL_MIN_POPS = 5
+        // Pops arriving sparser than this mean pause/host stall, not a
+        // continuous underrun: the stuck window restarts.
+        const val UNDERRUN_SELF_HEAL_MAX_POP_GAP_MS = 600L
+
+        enum class UnderrunSelfHealAction { NONE, FINALIZE_EOS, RESET_REPRIME }
+
+        /**
+         * Pure: decide the self-heal for a primed zero-output pop.
+         * [stuckMs]/[zeroPops] describe the current continuous
+         * zero-pop window with unchanged input; [popGapMs] is the gap
+         * since the previous zero pop. Legitimate states never heal:
+         * inactive/buffering/exiting/repriming, an EOS tail still
+         * draining (vocalRead < inWrite), and an already-ended EOS
+         * (host is advancing; zero pops are normal there).
+         */
+        internal fun underrunSelfHealAction(
+            active: Boolean,
+            bufferingInitialChunk: Boolean,
+            modeActive: Boolean,
+            endOfStream: Boolean,
+            inWriteFrames: Long,
+            vocalWriteFrames: Long,
+            vocalReadFrames: Long,
+            inProcessedFrames: Long,
+            stuckMs: Long,
+            zeroPops: Int,
+            popGapMs: Long,
+        ): UnderrunSelfHealAction {
+            if (!active || bufferingInitialChunk || !modeActive) {
+                return UnderrunSelfHealAction.NONE
+            }
+            if (stuckMs < UNDERRUN_SELF_HEAL_MS ||
+                zeroPops < UNDERRUN_SELF_HEAL_MIN_POPS ||
+                popGapMs > UNDERRUN_SELF_HEAL_MAX_POP_GAP_MS
+            ) {
+                return UnderrunSelfHealAction.NONE
+            }
+            if (endOfStream) {
+                val tailDraining = vocalReadFrames < inWriteFrames
+                val alreadyEnded = inProcessedFrames >= inWriteFrames &&
+                    vocalReadFrames >= inWriteFrames &&
+                    vocalReadFrames >= vocalWriteFrames
+                if (tailDraining || alreadyEnded) return UnderrunSelfHealAction.NONE
+                // EOS committed but isEnded can never become true
+                // (stale vocalWrite beyond inWrite, or processed
+                // stuck): finalize so the host advances and the next
+                // stream's input is accepted again.
+                return UnderrunSelfHealAction.FINALIZE_EOS
+            }
+            // No EOS and no input progress while the host keeps
+            // pulling: reset into priming (withhold + burst, dry
+            // fallback bounded) instead of silence.
+            return UnderrunSelfHealAction.RESET_REPRIME
+        }
+
+        // 1.4.9.8 reprime-after-cancelled-exit: drain-exit stops accepting
+        // input while the dry ring drains, so cushion (inWrite - vocalRead)
+        // shrinks in realtime and vocalRead overtakes vocalWrite. Resuming
+        // separated playback with cushion below one STFT hop is unstable:
+        // the worker can only start the next chunk once cushion - vocalLead
+        // >= hop, so vocalLead must go negative (dry raw-fallback) before
+        // every chunk -- accompaniment/original alternate every hop period
+        // (field log 2026-12-20: sink underrun every ~4-5 s after repeated
+        // toggles). Reprime withholds output (sink queue covers, decoder
+        // bursts like priming) until cushion and vocal lead are stable.
+        const val REPRIME_MAX_MS = 2000L
+        // 1.4.9.9 track-transition fade-in after reset (seek/flush/new
+        // stream): the sink queue may still hold the previous track's
+        // separated tail, so the first new-stream frames ramp in over
+        // 30 ms instead of stepping (click/harsh edge). Activate does
+        // not arm it: the queued dry audio is continuous there.
+        const val TRANSITION_FADE_MS = 30L
+        const val REPRIME_COOLDOWN_MS = 5000L
+
+        /** Cushion below which separated playback cannot stay separated. */
+        internal fun stableCushionFrames(
+            isTimeDomain: Boolean,
+            isVr3Band: Boolean,
+            targetCushionFrames: Long
+        ): Long = if (!isTimeDomain && !isVr3Band) {
+            // hop + 1 s inference margin == CHUNK_SAMPLES for STFT.
+            CHUNK_SAMPLES.toLong()
+        } else {
+            targetCushionFrames
+        }
+
+        /** Pure for unit tests: must a cancelled exit rebuild cushion first? */
+        internal fun shouldReprimeOnCancel(
+            cushionFrames: Long,
+            vocalLeadFrames: Long,
+            stableCushionFrames: Long
+        ): Boolean = cushionFrames < stableCushionFrames ||
+            vocalLeadFrames < stableCushionFrames / 4L
+
+        /** Pure for unit tests: cushion rebuilt enough to resume separated. */
+        internal fun reprimeResumeReady(
+            cushionFrames: Long,
+            vocalLeadFrames: Long,
+            stableCushionFrames: Long
+        ): Boolean = cushionFrames >= stableCushionFrames &&
+            vocalLeadFrames >= stableCushionFrames / 2L
+
         private const val FALLBACK_CROSSFADE_FRAMES = 256
         private const val RING_SIZE = 1 shl 20                        // 1,048,576 frames (~23.7s)
         private const val RING_MASK = RING_SIZE - 1
@@ -687,6 +1318,95 @@ class SingSeparationEngine internal constructor(
     private var lastPrimingClockSyncMs: Long = 0L
     private var starveSinceMs: Long = 0L
     private var inRawFallback: Boolean = false
+    // 1.5.1.19 underrun self-heal window (see companion): continuous
+    // primed zero-output pops with unchanged input. Cleared by any
+    // input progress, successful pop, EOS, reset/activate/deactivate.
+    private var underrunStuckSinceMs: Long = 0L
+    private var underrunStuckPops: Int = 0
+    private var underrunStuckInputFrames: Long = -1L
+    private var underrunLastZeroPopMs: Long = 0L
+
+    /** Caller must hold [lock]. */
+    private fun clearUnderrunStuckLocked() {
+        underrunStuckSinceMs = 0L
+        underrunStuckPops = 0
+        underrunStuckInputFrames = -1L
+        underrunLastZeroPopMs = 0L
+    }
+    // Initial original -> blended crossfade (frames), armed on activate/reset-active
+    // so separation onset does not step abruptly from the dry mix to the stems.
+    private var initialCrossfadeTotalFrames: Long = 0L
+    private var initialCrossfadeRemainingFrames: Long = 0L
+    private var initialCrossfadeStartMs: Long = 0L
+    private var initialCrossfadeEmittedFrames: Long = 0L
+    private var initialCrossfadePops: Long = 0L
+    private var initialCrossfadeWithheldPops: Long = 0L
+    @Volatile private var pacingWithheldOutput: Boolean = false
+    private var lastResetMs: Long = 0L
+    private var lastResetActive: Boolean = false
+    @Volatile var mergedResetCount: Long = 0L
+        private set
+    // 1.4.9.4 dry-during-priming: emit original from inRing at realtime pace
+    // while the first chunk infers, then crossfade at the aligned frame index.
+    private var primingDryStartMs: Long = 0L
+    private var primingDryEmittedFrames: Long = 0L
+    private var primingActivateMs: Long = 0L
+    // 1.4.9.7: armed by activate() (passthrough -> separation, sink
+    // queue full of dry audio). 1.4.9.19: also armed by reset() while
+    // active, with the withhold clock starting at the first input
+    // frame of the new stream (see pushInput): the 1.4.9.18 field log
+    // showed reset priming falling back to dry for 537 ms of original
+    // vocal and taking 1173 ms to prime, because dry output
+    // backpressured the decoder and the age clock had started at the
+    // reset, ~800 ms before any input arrived, so the withhold cap
+    // was already expired. Withholding is still bounded by
+    // PRIMING_WITHHOLD_MAX_MS from first input, then dry fallback.
+    @Volatile private var primingWithholdOutput: Boolean = false
+    private var primingWithholdLogged: Boolean = false
+    @Volatile private var lastPopMs: Long = 0L
+    @Volatile private var primingPopCount: Long = 0L
+    private var primingEosLogged: Boolean = false
+    @Volatile private var endOfStreamMs: Long = 0L
+    val isWithholdingPrimingOutput: Boolean get() = primingWithholdOutput
+    /** Output intentionally withheld (priming or reprime): not an underrun. */
+    val isWithholdingOutput: Boolean
+        get() = primingWithholdOutput || isRepriming || pacingWithheldOutput
+    val primingAgeMs: Long
+        get() = if (primingActivateMs == 0L) 0L else clockMs.asLong - primingActivateMs
+    /** Priming stuck >1s with pending audio and no recent pop: host
+     * stopped pulling (曲末 burst swallowed tail); force a drain. */
+    fun shouldForcePrimingDrain(): Boolean {
+        if (!active || !isBufferingInitialChunk) return false
+        val pending = maxOf(inWriteFrames - vocalReadFrames, vocalWriteFrames - vocalReadFrames)
+        val gap = if (lastPopMs == 0L) Long.MAX_VALUE else clockMs.asLong - lastPopMs
+        return primingWatchdogExpired(primingAgeMs, gap, pending)
+    }
+    private var initialCrossfadeEndLogged: Boolean = true
+    // Single source of truth for the toggle lifecycle (1.4.9.8): exactly
+    // one mode at a time, so exit/reprime/priming flags can never disagree.
+    // EXITING = 1.4.9.4 drain-exit (crossfade blended -> dry, emit dry ring
+    // until vocalRead catches inWrite, passthrough resumes aligned).
+    // REPRIMING = exit cancelled with too little cushion: output withheld
+    // while burst decode + worker rebuild a stable cushion (see companion).
+    enum class Mode { INACTIVE, ACTIVE, EXITING, REPRIMING }
+
+    @Volatile var mode: Mode = Mode.INACTIVE
+        private set
+    val exiting: Boolean get() = mode == Mode.EXITING
+    val isRepriming: Boolean get() = mode == Mode.REPRIMING
+    private var reprimeStartMs: Long = 0L
+    private var lastReprimeEndMs: Long = -REPRIME_COOLDOWN_MS
+
+    private fun stableCushionFrames(): Long =
+        stableCushionFrames(isTimeDomain, isVr3Band, targetCushionFrames)
+    private var exitCrossfadeTotalFrames: Long = 0L
+    private var exitCrossfadeRemainingFrames: Long = 0L
+    private var exitCrossfadeStartMs: Long = 0L
+    private var exitCrossfadeEmittedFrames: Long = 0L
+    private var exitCrossfadePops: Long = 0L
+    private var exitCrossfadeWithheldPops: Long = 0L
+    private var transitionFadeTotalFrames: Long = 0L
+    private var transitionFadeRemainingFrames: Long = 0L
     @Volatile var onClockResyncNeeded: ((Boolean) -> Unit)? = null
     private var lastEmittedL: Float = 0.0f
     private var lastEmittedR: Float = 0.0f
@@ -810,6 +1530,8 @@ class SingSeparationEngine internal constructor(
     val isPrimed: Boolean get() = active && !isBufferingInitialChunk && vocalWriteFrames > 0L
     val isEndOfStream: Boolean get() = active && endOfStreamSignaled
     val availableVocalFrames: Long get() = if (active) maxOf(0L, vocalWriteFrames - vocalReadFrames) else 0L
+    /** Dry/separated frames still held in the ring (1.5.1.20 drain). */
+    val pendingFrames: Long get() = if (active) maxOf(0L, inWriteFrames - vocalReadFrames) else 0L
     val cushionFrames: Long get() = if (active) maxOf(0L, inWriteFrames - vocalReadFrames) else 0L
     val totalInputFrames: Long get() = inWriteFrames
 
@@ -826,28 +1548,49 @@ class SingSeparationEngine internal constructor(
             else -> CHUNK_SAMPLES.toLong() + hopFor(effectiveQualityMode).toLong()
         }
 
+    /** Input frames that must accumulate before the first separated frame can exist. */
+    private fun firstChunkNeedFrames(): Long = when {
+        isTimeDomain -> VINET_LOOKAHEAD.toLong() +
+            currentBackend.modelSpec.blockSize.coerceAtLeast(1).toLong() * 2L
+        isVr3Band -> dspBridge.vrChunkSamples.toLong().coerceAtLeast(1L)
+        else -> CHUNK_SAMPLES.toLong()
+    }
+
     val needsBurst: Boolean
-        get() = active && !endOfStreamSignaled && cushionFrames < targetCushionFrames
+        get() = active && mode != Mode.EXITING && !endOfStreamSignaled &&
+            cushionFrames < targetCushionFrames
+    val isExitDrained: Boolean get() = mode == Mode.EXITING && vocalReadFrames >= inWriteFrames
 
     private fun <T> withPipelineState(action: () -> T): T =
         processingLock.withLock { lock.withLock(action) }
 
-    private fun flushBuffersLocked() {
+    /** Caller must hold [lock]. Rings are only written under [lock]. */
+    private fun flushRingsLocked() {
         Arrays.fill(inRing, 0.0f)
         Arrays.fill(vocalRing, 0.0f)
         Arrays.fill(centerRing, 0.0f)
-        Arrays.fill(chunkInPcm, 0.0f)
-        Arrays.fill(chunkStftTensor, 0.0f)
-        Arrays.fill(chunkVocalTensor, 0.0f)
-        Arrays.fill(chunkVocalPcm, 0.0f)
-        Arrays.fill(chunkCenterPcm, 0.0f)
-        Arrays.fill(chunkRawVocalPcm, 0.0f)
         stftAccumRing?.let { Arrays.fill(it, 0.0f) }
         stftWeightRing?.let { Arrays.fill(it, 0.0f) }
         centerAccumRing?.let { Arrays.fill(it, 0.0f) }
         centerWeightRing?.let { Arrays.fill(it, 0.0f) }
         stftAccumEndFrame = 0L
         centerAccumEndFrame = 0L
+    }
+
+    /**
+     * Worker-owned chunk/tensor buffers. Only safe under processingLock
+     * (worker idle or between iterations): reset() runs on the audio
+     * thread and must not memset buffers an in-flight inference reads,
+     * so the pending-reset path flushes these on the worker instead.
+     * Rings are excluded there: new-stream input may already be queued.
+     */
+    private fun flushWorkerBuffersLocked() {
+        Arrays.fill(chunkInPcm, 0.0f)
+        Arrays.fill(chunkStftTensor, 0.0f)
+        Arrays.fill(chunkVocalTensor, 0.0f)
+        Arrays.fill(chunkVocalPcm, 0.0f)
+        Arrays.fill(chunkCenterPcm, 0.0f)
+        Arrays.fill(chunkRawVocalPcm, 0.0f)
         vocalPurityDsp.reset()
         Arrays.fill(vrChunkInPcm, 0.0f)
         Arrays.fill(vrInputTensor, 0.0f)
@@ -864,6 +1607,134 @@ class SingSeparationEngine internal constructor(
         pendingStartFrame = Long.MIN_VALUE
         pendingGeneration = -1L
         hasPreviousVocal = false
+        lastSlowGeneration = Long.MIN_VALUE
+        lastSlowHop = 0
+    }
+
+    private fun flushBuffersLocked() {
+        flushRingsLocked()
+        flushWorkerBuffersLocked()
+    }
+
+    /** Caller must hold [lock]. Arms the 30 ms new-stream fade-in. */
+    private fun armTransitionFadeLocked() {
+        val frames = (modelSampleRate.toLong() * TRANSITION_FADE_MS / 1000L)
+            .coerceAtLeast(1L)
+        transitionFadeTotalFrames = frames
+        transitionFadeRemainingFrames = frames
+    }
+
+    private fun clearTransitionFadeLocked() {
+        transitionFadeTotalFrames = 0L
+        transitionFadeRemainingFrames = 0L
+    }
+
+    /** Gain for the [index]-th frame of the next emitted buffer. */
+    private fun transitionFadeGainAt(index: Int): Float {
+        if (transitionFadeRemainingFrames <= 0L || transitionFadeTotalFrames <= 0L) return 1.0f
+        val done = transitionFadeTotalFrames - transitionFadeRemainingFrames
+        if (index.toLong() >= transitionFadeRemainingFrames) return 1.0f
+        val progress = (done + index + 1).toFloat() / transitionFadeTotalFrames.toFloat()
+        return SingStemMixer.smootherstep(progress)
+    }
+
+    private fun consumeTransitionFade(frames: Int) {
+        if (transitionFadeRemainingFrames > 0L && frames > 0) {
+            transitionFadeRemainingFrames =
+                maxOf(0L, transitionFadeRemainingFrames - frames.toLong())
+            if (transitionFadeRemainingFrames == 0L) transitionFadeTotalFrames = 0L
+        }
+    }
+
+    /** Caller must hold [lock]. Arms the ~150 ms dry -> blended onset crossfade. */
+    private fun armInitialCrossfadeLocked() {
+        val frames = (modelSampleRate.toLong() * SingStemMixer.INITIAL_CROSSFADE_MS / 1000L)
+            .coerceAtLeast(1L)
+        initialCrossfadeTotalFrames = frames
+        initialCrossfadeRemainingFrames = frames
+        initialCrossfadeStartMs = 0L
+        initialCrossfadeEmittedFrames = 0L
+        initialCrossfadePops = 0L
+        initialCrossfadeWithheldPops = 0L
+        initialCrossfadeEndLogged = false
+    }
+
+    fun beginExit() {
+        lock.withLock {
+            if (!active || mode == Mode.EXITING) return@withLock
+            val wasRepriming = mode == Mode.REPRIMING
+            mode = Mode.EXITING
+            clearUnderrunStuckLocked()
+            isBufferingInitialChunk = false
+            primingDryStartMs = 0L
+            primingDryEmittedFrames = 0L
+            primingWithholdOutput = false
+            clearTransitionFadeLocked()
+            clearInitialCrossfadeLocked()
+            val frames = (modelSampleRate.toLong() * SingStemMixer.EXIT_CROSSFADE_MS / 1000L).coerceAtLeast(1L)
+            exitCrossfadeTotalFrames = frames
+            exitCrossfadeStartMs = 0L
+            exitCrossfadeEmittedFrames = 0L
+            exitCrossfadePops = 0L
+            exitCrossfadeWithheldPops = 0L
+            // From REPRIMING the emitted stream is still dry (sink queue);
+            // crossfading blended -> dry would blip accompaniment in.
+            exitCrossfadeRemainingFrames =
+                if (wasRepriming || vocalWriteFrames == 0L || vocalReadFrames >= vocalWriteFrames) 0L else frames
+            logInfo("Sing engine exit crossfade start cushionFrames=${inWriteFrames - vocalReadFrames} t=${System.currentTimeMillis()}")
+            workCond.signalAll(); pacingCond.signalAll()
+        }
+    }
+
+    fun cancelExit() {
+        lock.withLock {
+            if (mode != Mode.EXITING) return@withLock
+            clearUnderrunStuckLocked()
+            clearExitCrossfadeLocked()
+            primingDryStartMs = 0L
+            primingDryEmittedFrames = 0L
+            primingWithholdOutput = false
+            starveSinceMs = 0L
+            inRawFallback = false
+            // Emitted stream is dry after the exit crossfade: fade back in.
+            armInitialCrossfadeLocked()
+            val cushion = inWriteFrames - vocalReadFrames
+            val vocalLead = vocalWriteFrames - vocalReadFrames
+            val stable = stableCushionFrames()
+            if (!endOfStreamSignaled &&
+                shouldReprimeOnCancel(cushion, vocalLead, stable)
+            ) {
+                // Drain consumed the cushion: resuming now would alternate
+                // accompaniment/original every hop (see companion). Withhold
+                // output and burst-rebuild instead; indices are preserved,
+                // so playback continues aligned with no seek.
+                mode = Mode.REPRIMING
+                reprimeStartMs = clockMs.asLong
+                logInfo("Sing engine exit cancelled -> reprime cushionFrames=$cushion vocalLeadFrames=$vocalLead stableFrames=$stable t=${System.currentTimeMillis()}")
+            } else {
+                mode = Mode.ACTIVE
+                logInfo("Sing engine exit cancelled (re-enabled during drain) cushionFrames=$cushion vocalLeadFrames=$vocalLead t=${System.currentTimeMillis()}")
+            }
+            workCond.signalAll(); pacingCond.signalAll()
+        }
+    }
+
+    private fun clearExitCrossfadeLocked() {
+        exitCrossfadeTotalFrames = 0L
+        exitCrossfadeRemainingFrames = 0L
+        exitCrossfadeStartMs = 0L
+        exitCrossfadeEmittedFrames = 0L
+        exitCrossfadePops = 0L
+        exitCrossfadeWithheldPops = 0L
+    }
+
+    private fun clearInitialCrossfadeLocked() {
+        initialCrossfadeTotalFrames = 0L
+        initialCrossfadeRemainingFrames = 0L
+        initialCrossfadeStartMs = 0L
+        initialCrossfadeEmittedFrames = 0L
+        pacingWithheldOutput = false
+        initialCrossfadeEndLogged = true
     }
 
     fun updateBackend(newBackend: InferenceBackend) {
@@ -891,9 +1762,20 @@ class SingSeparationEngine internal constructor(
             endOfStreamSignaled = false
             isBufferingInitialChunk = active
             primingFirstVocalAtMs = 0L
+            primingDryStartMs = 0L
+            primingDryEmittedFrames = 0L
+            primingActivateMs = clockMs.asLong
+            primingWithholdOutput = false
+            primingWithholdLogged = false
+                primingEosLogged = false
+                endOfStreamMs = 0L
+            mode = if (active) Mode.ACTIVE else Mode.INACTIVE
+            clearExitCrossfadeLocked()
+            if (active) armTransitionFadeLocked() else clearTransitionFadeLocked()
             lastPrimingClockSyncMs = 0L
             starveSinceMs = 0L
             inRawFallback = false
+            if (active) armInitialCrossfadeLocked() else clearInitialCrossfadeLocked()
             lastEmittedL = 0.0f
             lastEmittedR = 0.0f
             pendingPipelineReset = false
@@ -913,9 +1795,14 @@ class SingSeparationEngine internal constructor(
                 seekGeneration.incrementAndGet()
                 isBufferingInitialChunk = true
                 primingFirstVocalAtMs = 0L
+                primingDryStartMs = 0L
+                primingDryEmittedFrames = 0L
+                mode = Mode.ACTIVE
+                clearExitCrossfadeLocked()
                 lastPrimingClockSyncMs = 0L
                 starveSinceMs = 0L
                 inRawFallback = false
+                armInitialCrossfadeLocked()
                 lastEmittedL = 0.0f
                 lastEmittedR = 0.0f
                 endOfStreamSignaled = false
@@ -931,9 +1818,17 @@ class SingSeparationEngine internal constructor(
                 effectiveQualityMode = initialEffectiveQualityMode()
                 loggedFirstStftChunk = false
                 vocalPurityDsp.reset()
+                flushRingsLocked()
+                clearTransitionFadeLocked()
                 pendingPipelineReset = true
+                primingWithholdOutput = true
+                primingWithholdLogged = false
+                primingEosLogged = false
+                endOfStreamMs = 0L
                 workCond.signalAll()
                 pacingCond.signalAll()
+                primingActivateMs = clockMs.asLong
+                logInfo("Sing engine activate: priming start withholdOutput=on(queueCoverBurst) initialCrossfade=${SingStemMixer.INITIAL_CROSSFADE_MS}ms t=${System.currentTimeMillis()}")
             }
         }
     }
@@ -945,15 +1840,27 @@ class SingSeparationEngine internal constructor(
                 seekGeneration.incrementAndGet()
                 isBufferingInitialChunk = false
                 primingFirstVocalAtMs = 0L
+                primingDryStartMs = 0L
+                primingDryEmittedFrames = 0L
+                primingActivateMs = 0L
+                primingWithholdOutput = false
+                primingWithholdLogged = false
+                primingEosLogged = false
+                endOfStreamMs = 0L
+                mode = Mode.INACTIVE
+                clearExitCrossfadeLocked()
                 lastPrimingClockSyncMs = 0L
                 starveSinceMs = 0L
                 inRawFallback = false
+                clearTransitionFadeLocked()
+                clearInitialCrossfadeLocked()
                 lastEmittedL = 0.0f
                 lastEmittedR = 0.0f
                 endOfStreamSignaled = false
                 vocalPurityDsp.reset()
                 workCond.signalAll()
                 pacingCond.signalAll()
+                logInfo("Sing engine deactivate: passthrough restored (cushionFrames=${inWriteFrames - vocalReadFrames})")
             }
         }
         SingClockSync.reset()
@@ -961,6 +1868,8 @@ class SingSeparationEngine internal constructor(
 
     fun pushInput(samples: FloatArray, frameCount: Int) = lock.withLock {
         if (!active || !running) return@withLock
+        // Input progress breaks any underrun-stuck window (1.5.1.19).
+        if (frameCount > 0) clearUnderrunStuckLocked()
         require(frameCount >= 0 && frameCount <= samples.size / 2)
         check(inWriteFrames + frameCount - minOf(vocalReadFrames, inProcessedFrames) < RING_SIZE) {
             "Input ring capacity exceeded"
@@ -972,10 +1881,22 @@ class SingSeparationEngine internal constructor(
             inRing[idx] = samples[i]
         }
         inWriteFrames = wp + frameCount
+        // 1.4.9.19: reset-priming withhold clock starts when the new
+        // stream's first input actually arrives, not at the reset
+        // (field log: ~800 ms of track-change gap had already expired
+        // the withhold cap before the first frame, forcing the dry
+        // fallback that backpressured priming to 1173 ms).
+        if (frameCount > 0 && isBufferingInitialChunk && primingWithholdOutput &&
+            primingActivateMs == 0L
+        ) {
+            primingActivateMs = clockMs.asLong
+            logInfo("Sing priming withhold clock start on first input inWrite=$inWriteFrames t=${System.currentTimeMillis()}")
+        }
         workCond.signal()
     }
 
     fun canAcceptInput(frameCount: Int): Boolean {
+        if (mode == Mode.EXITING) return false
         if (!active) return true
         if (vocalWriteFrames == 0L) {
             return (inWriteFrames + frameCount) <= (targetCushionFrames + 8192)
@@ -994,7 +1915,22 @@ class SingSeparationEngine internal constructor(
 
     fun onEndOfStream() {
         lock.withLock {
+            val wasPriming = isBufferingInitialChunk || primingWithholdOutput || mode == Mode.REPRIMING
             endOfStreamSignaled = true
+            if (endOfStreamMs == 0L) endOfStreamMs = clockMs.asLong
+            if (wasPriming) {
+                // 1.5.1.17: EOS during priming (seek to tail + enable):
+                // burst swallowed the remaining audio into the ring and
+                // withhold kept it there -- silence, EOS never drained,
+                // host never advanced. Release withhold immediately and
+                // drain (dry if cushion cannot rebuild, see popAndBlend).
+                primingWithholdOutput = false
+                if (mode == Mode.REPRIMING) mode = Mode.ACTIVE
+                if (!primingEosLogged) {
+                    primingEosLogged = true
+                    logInfo("Sing EOS during priming: release withhold drain inWrite=$inWriteFrames vocalWrite=$vocalWriteFrames vocalRead=$vocalReadFrames processed=$inProcessedFrames primingAgeMs=$primingAgeMs pops=$primingPopCount shortRemaining=${primingEosShouldDrainDry(true, inWriteFrames, firstChunkNeedFrames(), targetCushionFrames)} t=${System.currentTimeMillis()}")
+                }
+            }
             if (!isTimeDomain &&
                 !isVr3Band &&
                 effectiveQualityMode != SingConfig.QualityMode.STANDARD &&
@@ -1012,6 +1948,33 @@ class SingSeparationEngine internal constructor(
     }
 
     fun isEnded(): Boolean = lock.withLock {
+        if (active && endOfStreamSignaled && isBufferingInitialChunk) {
+            // 1.5.1.20: short EOS tail during priming that the host
+            // stopped pulling: nobody will drain it and the primed
+            // underrun self-heal never runs. Finalize after the stuck
+            // window so the next stream is accepted (see companion).
+            val sinceMs = maxOf(endOfStreamMs, lastPopMs)
+            val stuckMs = if (sinceMs == 0L) 0L else clockMs.asLong - sinceMs
+            if (primingEosStuckFinalize(
+                    endOfStream = true,
+                    bufferingInitialChunk = true,
+                    inWriteFrames = inWriteFrames,
+                    vocalReadFrames = vocalReadFrames,
+                    needFrames = firstChunkNeedFrames(),
+                    msSinceEosOrLastPop = stuckMs,
+                )
+            ) {
+                logInfo("Sing priming EOS stuck self-heal: finalize EOS stuckMs=$stuckMs inWrite=$inWriteFrames vocalWrite=$vocalWriteFrames vocalRead=$vocalReadFrames processed=$inProcessedFrames t=${System.currentTimeMillis()}")
+                if (vocalWriteFrames > inWriteFrames) vocalWriteFrames = inWriteFrames
+                if (centerEndFrame > inWriteFrames) centerEndFrame = inWriteFrames
+                if (inProcessedFrames < inWriteFrames) inProcessedFrames = inWriteFrames
+                vocalReadFrames = inWriteFrames
+                isBufferingInitialChunk = false
+                primingWithholdOutput = false
+                workCond.signalAll()
+                pacingCond.signalAll()
+            }
+        }
         !active || (endOfStreamSignaled &&
             inProcessedFrames >= inWriteFrames &&
             vocalReadFrames >= inWriteFrames &&
@@ -1052,47 +2015,330 @@ class SingSeparationEngine internal constructor(
         var fireClockResync = false
         val framesOut = lock.withLock {
             if (!active) return@withLock 0
-            if (vocalWriteFrames == 0L) {
+            lastPopMs = clockMs.asLong
+            if (isBufferingInitialChunk) primingPopCount++
+            if (mode == Mode.REPRIMING) {
+                val now = clockMs.asLong
+                val cushion = inWriteFrames - vocalReadFrames
+                val vocalLead = vocalWriteFrames - vocalReadFrames
+                val ageMs = now - reprimeStartMs
+                // 1.5.1.17: timeout resume with no vocal lead drops
+                // straight into raw dry fallback and lead never
+                // rebuilds (read pointer keeps pace with input).
+                // Stay repriming until some lead exists.
+                if (!endOfStreamSignaled &&
+                    !reprimeResumeReady(cushion, vocalLead, stableCushionFrames()) &&
+                    (ageMs < REPRIME_MAX_MS || vocalLead <= 0L)
+                ) {
+                    // Withhold: sink queue keeps playing dry, decoder bursts.
+                    return@withLock 0
+                }
+                mode = Mode.ACTIVE
+                lastReprimeEndMs = now
+                starveSinceMs = 0L
+                inRawFallback = false
+                logInfo("Sing reprime resume cushionFrames=$cushion vocalLeadFrames=$vocalLead ageMs=$ageMs timeout=${ageMs >= REPRIME_MAX_MS && !endOfStreamSignaled} t=${System.currentTimeMillis()}")
+            }
+            // Caller must hold lock. Dry original from inRing at vocalRead.
+            fun emitDry(maxFrames: Int, paced: Boolean): Int {
+                val available = maxOf(0L, inWriteFrames - vocalReadFrames)
+                if (available <= 0L || maxFrames <= 0) return 0
+                var limit = minOf(maxFrames.toLong(), available)
+                if (paced) {
+                    val now = clockMs.asLong
+                    if (primingDryStartMs == 0L) {
+                        primingDryStartMs = now
+                        if (isBufferingInitialChunk) logInfo("Sing priming dry passthrough first frame t=$now activateAgeMs=${now - primingActivateMs} prefillMs=$PRIMING_DRY_PREFILL_MS quantumMs=$DRY_EMIT_QUANTUM_MS")
+                    }
+                    // Prefill the sink queue, then realtime pace in whole
+                    // chunks so burst-decoded future audio is not played
+                    // back fast and never reaches the sink as fragments.
+                    val allowance = primingDryAllowanceFrames(
+                        now - primingDryStartMs, primingDryEmittedFrames, modelSampleRate
+                    )
+                    limit = dryEmitFrames(maxFrames, available, allowance, modelSampleRate)
+                        .toLong()
+                    if (limit <= 0L) {
+                        // Intentional pacing hold, not a sink underrun.
+                        pacingWithheldOutput = true
+                        return 0
+                    }
+                    pacingWithheldOutput = false
+                }
+                val n = limit.toInt()
+            var rp = vocalReadFrames
+                for (i in 0 until n) {
+                    val idx = ((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt()
+                    val fade = transitionFadeGainAt(i)
+                    outSamples[i * 2] = inRing[idx] * fade
+                    outSamples[i * 2 + 1] = inRing[idx + 1] * fade
+                    rp++
+                }
+                consumeTransitionFade(n)
+                vocalReadFrames = rp
+                if (paced) primingDryEmittedFrames += n.toLong()
+                lastEmittedL = outSamples[(n - 1) * 2]
+                lastEmittedR = outSamples[(n - 1) * 2 + 1]
+                pacingCond.signalAll()
+                return n
+            }
+            if (mode == Mode.EXITING && exitCrossfadeRemainingFrames <= 0L) {
+                // 1.4.9.15: pace drain-exit dry in whole chunks like
+                // priming; unpaced fragments underran the sink and
+                // clicked on exit. Counters were reset in beginExit,
+                // but the exit crossfade already emitted realtime
+                // audio, so seed emitted with the prefill to avoid a
+                // second burst into a full queue.
+                if (primingDryStartMs == 0L) {
+                    // 1.4.9.16: seeding emitted=prefill made allowance
+                    // zero at drain start, so the first dry chunk waited
+                    // a full quantum while the sink queue drained --
+                    // the exit "zi" 0.2s pause (field log: exit
+                    // crossfade 349-385ms, then gap). Seed two quanta
+                    // less so ~160ms of dry refills the queue at once,
+                    // then realtime pacing resumes.
+                    primingDryEmittedFrames = exitDrainSeedEmittedFrames(modelSampleRate)
+                }
+                return@withLock emitDry(framesToOutput, paced = true)
+            }
+            if (vocalWriteFrames == 0L || vocalReadFrames >= vocalWriteFrames) {
+                if (isBufferingInitialChunk && vocalWriteFrames > 0L &&
+                    !endOfStreamSignaled
+                ) {
+                    // 1.5.1.17: dry-fallback read pointer overtook the
+                    // first separated frames (time-domain lookahead /
+                    // rapid toggle): priming would emit dry forever and
+                    // never reach the primed branch. Reprime instead:
+                    // withhold, burst-rebuild vocal lead, then fade in.
+                    isBufferingInitialChunk = false
+                    primingWithholdOutput = false
+                    primingDryStartMs = 0L
+                    primingDryEmittedFrames = 0L
+                    mode = Mode.REPRIMING
+                    reprimeStartMs = clockMs.asLong
+                    starveSinceMs = 0L
+                    inRawFallback = false
+                    armInitialCrossfadeLocked()
+                    logInfo("Sing priming dry overtook vocal -> reprime cushionFrames=${inWriteFrames - vocalReadFrames} vocalLeadFrames=${vocalWriteFrames - vocalReadFrames} t=${System.currentTimeMillis()}")
+                    return@withLock 0
+                }
                 if (isBufferingInitialChunk) {
                     val now = clockMs.asLong
                     if (now - lastPrimingClockSyncMs >= 350L) {
                         lastPrimingClockSyncMs = now
                         firePrimingPin = true
                     }
+                    if (primingWithholdOutput && !endOfStreamSignaled) {
+                        val ageMs = if (primingActivateMs == 0L) 0L else now - primingActivateMs
+                        if (shouldWithholdPrimingOutput(
+                                ageMs, inWriteFrames, firstChunkNeedFrames(), modelSampleRate
+                            )
+                        ) {
+                            if (!primingWithholdLogged) {
+                                primingWithholdLogged = true
+                                logInfo("Sing priming withhold output start ageMs=$ageMs inWrite=$inWriteFrames t=${System.currentTimeMillis()}")
+                            }
+                            // Sink queue cover keeps playing; decoder bursts.
+                            return@withLock 0
+                        }
+                        primingWithholdOutput = false
+                        val needNow = firstChunkNeedFrames()
+                        val releaseReason = when {
+                            inWriteFrames >= needNow &&
+                                ageMs >= PRIMING_WITHHOLD_INFER_RELEASE_MS ->
+                                "chunkReadyInferringEarlyRelease"
+                            ageMs >= PRIMING_WITHHOLD_MAX_MS -> "withholdCap"
+                            else -> "slowBurst"
+                        }
+                        logInfo("Sing priming withhold fallback to dry reason=$releaseReason ageMs=$ageMs inWrite=$inWriteFrames need=$needNow cushionFrames=${inWriteFrames - vocalReadFrames} t=${System.currentTimeMillis()}")
+                    }
+                    // No silence while priming: original keeps playing.
+                    // EOS: unpaced drain so tail plays out and isEnded
+                    // can fire; pacing here would strand the tail.
+                    return@withLock emitDry(framesToOutput, paced = !endOfStreamSignaled)
                 }
-                return@withLock 0
+                if (vocalWriteFrames == 0L) return@withLock 0
             }
 
             if (isBufferingInitialChunk) {
-                if (!isTimeDomain && !endOfStreamSignaled && inWriteFrames < targetCushionFrames) {
-                    val now = clockMs.asLong
-                    if (primingFirstVocalAtMs == 0L) primingFirstVocalAtMs = now
-                    if ((now - primingFirstVocalAtMs) < INITIAL_PREROLL_HOLD_MS) {
-                        if (now - lastPrimingClockSyncMs >= 350L) {
-                            lastPrimingClockSyncMs = now
-                            firePrimingPin = true
-                        }
-                        return@withLock 0
-                    }
+                // 1.5.1.10: dry-fallback prime ends with cushion/lead far
+                // below stable (field log: cushion 52664, lead 34446 vs
+                // stable 261120); crossfading straight in underran the
+                // sink ~0.15s after the fade and forced a reprime anyway.
+                // Rebuild cushion first (controlled reprime, dry queue
+                // cover + decoder burst), then fade in once stable.
+                if (!endOfStreamSignaled && !isTimeDomain &&
+                    primingDryEmittedFrames > 0L &&
+                    shouldReprimeOnCancel(
+                        inWriteFrames - vocalReadFrames,
+                        vocalWriteFrames - vocalReadFrames,
+                        stableCushionFrames()
+                    )
+                ) {
+                    isBufferingInitialChunk = false
+                    primingWithholdOutput = false
+                    primingDryStartMs = 0L
+                    primingDryEmittedFrames = 0L
+                    mode = Mode.REPRIMING
+                    reprimeStartMs = clockMs.asLong
+                    starveSinceMs = 0L
+                    inRawFallback = false
+                    armInitialCrossfadeLocked()
+                    logInfo("Sing primed unstable -> reprime before crossfade cushionFrames=${inWriteFrames - vocalReadFrames} vocalLeadFrames=${vocalWriteFrames - vocalReadFrames} stableFrames=${stableCushionFrames()} t=${System.currentTimeMillis()}")
+                    return@withLock 0
                 }
                 isBufferingInitialChunk = false
                 primingFirstVocalAtMs = 0L
                 lastPrimingClockSyncMs = 0L
                 SingClockSync.reset()
                 fireClockResync = true
-                logInfo("Sing pipeline primed and synchronized (inWrite=$inWriteFrames, vocalWrite=$vocalWriteFrames)")
+                logInfo("Sing pipeline primed firstSeparatedFrame t=${System.currentTimeMillis()} primingAgeMs=${clockMs.asLong - primingActivateMs} withheld=${primingWithholdOutput} dryEmittedFrames=$primingDryEmittedFrames inWrite=$inWriteFrames vocalWrite=$vocalWriteFrames vocalRead=$vocalReadFrames crossfadeStart=now")
+                // 1.4.9.15 splice ramp: after a withheld prime the sink
+                // queue may have drained; fade the first separated
+                // frames in over 30ms instead of stepping from the
+                // (possibly silent) queue tail.
+                if (primingWithholdOutput) armTransitionFadeLocked()
+                primingWithholdOutput = false
+                primingDryStartMs = 0L
+                primingDryEmittedFrames = 0L
             }
 
             val availableVocal = (vocalWriteFrames - vocalReadFrames).toInt()
-            val clampedFrames = minOf(framesToOutput, maxOf(0L, inWriteFrames - vocalReadFrames).toInt())
-            if (clampedFrames <= 0) return@withLock 0
+            var effectiveFramesToOutput = framesToOutput
+            // 1.4.9.19: initial and exit crossfades share one pacing
+            // path (240 ms prefill + realtime allowance, whole 20 ms
+            // quanta). Exit previously had no pacing at all and the
+            // initial fade fragmented under burst calls; now both
+            // behave identically whichever queue state they start in.
+            val pacingInitial = !endOfStreamSignaled &&
+                initialCrossfadeRemainingFrames > 0L && mode != Mode.EXITING
+            val pacingExit = !endOfStreamSignaled && !pacingInitial &&
+                exitCrossfadeRemainingFrames > 0L && mode == Mode.EXITING
+            if (pacingInitial || pacingExit) {
+                val now = clockMs.asLong
+                if (pacingInitial && initialCrossfadeStartMs == 0L) {
+                    initialCrossfadeStartMs = now
+                }
+                if (pacingExit && exitCrossfadeStartMs == 0L) {
+                    exitCrossfadeStartMs = now
+                }
+                val allowance = crossfadePacingAllowanceFrames(
+                    now - if (pacingInitial) initialCrossfadeStartMs else exitCrossfadeStartMs,
+                    if (pacingInitial) initialCrossfadeEmittedFrames else exitCrossfadeEmittedFrames,
+                    modelSampleRate
+                )
+                val paced = pacedCrossfadeFrames(
+                    framesToOutput,
+                    if (pacingInitial) initialCrossfadeRemainingFrames else exitCrossfadeRemainingFrames,
+                    allowance,
+                    modelSampleRate,
+                    mergeTailBeyondCrossfade = pacingExit
+                )
+                if (paced <= 0) {
+                    pacingWithheldOutput = true
+                    if (pacingInitial) initialCrossfadeWithheldPops++
+                    else exitCrossfadeWithheldPops++
+                    return@withLock 0
+                }
+                if (pacingInitial) initialCrossfadePops++ else exitCrossfadePops++
+                pacingWithheldOutput = false
+                effectiveFramesToOutput = paced
+            }
+            val clampedFrames = minOf(effectiveFramesToOutput, maxOf(0L, inWriteFrames - vocalReadFrames).toInt())
+            if (clampedFrames <= 0) {
+                // 1.5.1.19 underrun self-heal: primed, host pulling,
+                // nothing to emit (vocalRead caught inWrite). Track
+                // the continuous zero-pop window; heal once it proves
+                // stuck (see underrunSelfHealAction). Pacing-withheld
+                // pops return earlier and never reach here.
+                val nowMs = clockMs.asLong
+                val popGapMs = if (underrunLastZeroPopMs == 0L) 0L
+                    else nowMs - underrunLastZeroPopMs
+                if (underrunStuckSinceMs == 0L ||
+                    underrunStuckInputFrames != inWriteFrames ||
+                    popGapMs > UNDERRUN_SELF_HEAL_MAX_POP_GAP_MS
+                ) {
+                    underrunStuckSinceMs = nowMs
+                    underrunStuckPops = 0
+                    underrunStuckInputFrames = inWriteFrames
+                }
+                underrunStuckPops++
+                underrunLastZeroPopMs = nowMs
+                when (underrunSelfHealAction(
+                    active = active,
+                    bufferingInitialChunk = isBufferingInitialChunk,
+                    modeActive = mode == Mode.ACTIVE,
+                    endOfStream = endOfStreamSignaled,
+                    inWriteFrames = inWriteFrames,
+                    vocalWriteFrames = vocalWriteFrames,
+                    vocalReadFrames = vocalReadFrames,
+                    inProcessedFrames = inProcessedFrames,
+                    stuckMs = nowMs - underrunStuckSinceMs,
+                    zeroPops = underrunStuckPops,
+                    popGapMs = popGapMs,
+                )) {
+                    UnderrunSelfHealAction.NONE -> Unit
+                    UnderrunSelfHealAction.FINALIZE_EOS -> {
+                        logInfo(
+                            "Sing underrun self-heal: finalize EOS stuckMs=${nowMs - underrunStuckSinceMs} " +
+                                "zeroPops=$underrunStuckPops inWrite=$inWriteFrames vocalWrite=$vocalWriteFrames " +
+                                "vocalRead=$vocalReadFrames processed=$inProcessedFrames t=${System.currentTimeMillis()}"
+                        )
+                        // Cap stale vocal/center at the real input end
+                        // and mark processing complete: isEnded turns
+                        // true, the host advances, and the proxy stops
+                        // refusing the next stream's input.
+                        if (vocalWriteFrames > inWriteFrames) vocalWriteFrames = inWriteFrames
+                        if (centerEndFrame > inWriteFrames) centerEndFrame = inWriteFrames
+                        if (inProcessedFrames < inWriteFrames) inProcessedFrames = inWriteFrames
+                        clearUnderrunStuckLocked()
+                        workCond.signalAll()
+                        pacingCond.signalAll()
+                    }
+                    UnderrunSelfHealAction.RESET_REPRIME -> {
+                        logInfo(
+                            "Sing underrun self-heal: reset/reprime stuckMs=${nowMs - underrunStuckSinceMs} " +
+                                "zeroPops=$underrunStuckPops inWrite=$inWriteFrames vocalWrite=$vocalWriteFrames " +
+                                "vocalRead=$vocalReadFrames processed=$inProcessedFrames t=${System.currentTimeMillis()}"
+                        )
+                        clearUnderrunStuckLocked()
+                        // Reentrant on [lock]; reset re-arms priming
+                        // withhold (clock from first new input) with
+                        // the bounded dry fallback.
+                        reset()
+                    }
+                }
+                return@withLock 0
+            }
+            clearUnderrunStuckLocked()
             val toBlend = minOf(clampedFrames, maxOf(0, availableVocal))
             val isEosDrain = endOfStreamSignaled &&
                 vocalWriteFrames >= inWriteFrames &&
                 (vocalReadFrames + clampedFrames) >= inWriteFrames
             val missing = clampedFrames - toBlend
 
-            if (missing > 0 && !isEosDrain) {
+            // 1.4.9.8: separated lead exhausted with an unstable cushion
+            // (cancelled exit, priming dry-fallback, burst failure) would
+            // raw-fallback dry, then separated, alternating every hop.
+            // Rebuild cushion by withholding instead; cooldown bounds how
+            // often this can interrupt if burst decode is impossible.
+            if (mode == Mode.ACTIVE && !isBufferingInitialChunk &&
+                !endOfStreamSignaled && vocalWriteFrames > 0L &&
+                toBlend == 0 && clampedFrames > 0 &&
+                inWriteFrames - vocalReadFrames < stableCushionFrames() &&
+                (vocalWriteFrames - vocalReadFrames <= 0L ||
+                    clockMs.asLong - lastReprimeEndMs >= REPRIME_COOLDOWN_MS)
+            ) {
+                mode = Mode.REPRIMING
+                reprimeStartMs = clockMs.asLong
+                starveSinceMs = 0L
+                inRawFallback = false
+                armInitialCrossfadeLocked()
+                logInfo("Sing reprime enter (starved, unstable cushion) cushionFrames=${inWriteFrames - vocalReadFrames} vocalLeadFrames=${vocalWriteFrames - vocalReadFrames} t=${System.currentTimeMillis()}")
+                return@withLock 0
+            }
+
+            if (missing > 0 && !isEosDrain && mode != Mode.EXITING) {
                 val now = clockMs.asLong
                 if (starveSinceMs == 0L) starveSinceMs = now
                 if (!inRawFallback && (now - starveSinceMs) < STARVE_FALLBACK_MS) {
@@ -1102,6 +2348,8 @@ class SingSeparationEngine internal constructor(
                 starveSinceMs = 0L
             }
 
+            var appliedInitialLen = 0
+            var appliedExitLen = 0
             var rp = vocalReadFrames
             val isInst = isInstrumental
             val useCenter = preserveSide
@@ -1127,6 +2375,20 @@ class SingSeparationEngine internal constructor(
 
             if (toBlend > 0) {
                 val recoverLen = if (wasInFallback) minOf(toBlend, FALLBACK_CROSSFADE_FRAMES) else 0
+                val initialTotal = initialCrossfadeTotalFrames
+                val initialRemaining = initialCrossfadeRemainingFrames
+                val initialDone = if (initialTotal > 0L) initialTotal - initialRemaining else 0L
+                val initialLen = if (initialRemaining > 0L) {
+                    minOf(toBlend.toLong(), initialRemaining).toInt()
+                } else {
+                    0
+                }
+                val exitTotal = exitCrossfadeTotalFrames
+                val exitRemaining = exitCrossfadeRemainingFrames
+                val exitDone = if (exitTotal > 0L) exitTotal - exitRemaining else 0L
+                val exitLen = if (exitRemaining > 0L) minOf(toBlend.toLong(), exitRemaining).toInt() else 0
+                appliedInitialLen = initialLen
+                appliedExitLen = exitLen
                 for (i in 0 until toBlend) {
                     val idx = ((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt()
                     val inL = inRing[idx]
@@ -1181,13 +2443,38 @@ class SingSeparationEngine internal constructor(
                             inR, stemR, isInst, hasCenter, centerR, curV, curA
                         )
                     }
-                    if (i < recoverLen) {
-                        val ramp = (i + 1).toFloat() / recoverLen.toFloat()
+                    if (i < recoverLen || i < initialLen) {
+                        // Both recoveries crossfade dry inRing -> blended; take the
+                        // further-along ramp so neither reintroduces a step.
+                        var ramp = 0.0f
+                        if (i < recoverLen) {
+                            ramp = maxOf(ramp, (i + 1).toFloat() / recoverLen.toFloat())
+                        }
+                        if (i < initialLen && initialTotal > 0L) {
+                            val progress = (initialDone + i + 1).toFloat() / initialTotal.toFloat()
+                            ramp = maxOf(ramp, SingStemMixer.crossfadeRamp(progress))
+                        }
                         outSamples[i * 2] = (1.0f - ramp) * inL + ramp * blendedL
                         outSamples[i * 2 + 1] = (1.0f - ramp) * inR + ramp * blendedR
                     } else {
                         outSamples[i * 2] = blendedL
                         outSamples[i * 2 + 1] = blendedR
+                    }
+                    if (i < exitLen && exitTotal > 0L) {
+                        val progress = (exitDone + i + 1).toFloat() / exitTotal.toFloat()
+                        val ramp = SingStemMixer.crossfadeRamp(progress)
+                        outSamples[i * 2] = (1.0f - ramp) * outSamples[i * 2] + ramp * inL
+                        outSamples[i * 2 + 1] = (1.0f - ramp) * outSamples[i * 2 + 1] + ramp * inR
+                    } else if (exitTotal > 0L && exitRemaining > 0L && i >= exitLen) {
+                        // 1.5.1.21 merged exit tail: past the crossfade
+                        // end the stream is dry drain, never blended.
+                        outSamples[i * 2] = inL
+                        outSamples[i * 2 + 1] = inR
+                    }
+                    val fade = transitionFadeGainAt(i)
+                    if (fade < 1.0f) {
+                        outSamples[i * 2] *= fade
+                        outSamples[i * 2 + 1] *= fade
                     }
                     rp++
                 }
@@ -1200,8 +2487,9 @@ class SingSeparationEngine internal constructor(
                 if (toBlend == 0 && inRawFallback) {
                     for (i in 0 until clampedFrames) {
                         val idx = ((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt()
-                        outSamples[i * 2] = inRing[idx]
-                        outSamples[i * 2 + 1] = inRing[idx + 1]
+                        val fade = transitionFadeGainAt(i)
+                        outSamples[i * 2] = inRing[idx] * fade
+                        outSamples[i * 2 + 1] = inRing[idx + 1] * fade
                         rp++
                     }
                 } else {
@@ -1219,6 +2507,11 @@ class SingSeparationEngine internal constructor(
                             outSamples[i * 2] = inRing[idx]
                             outSamples[i * 2 + 1] = inRing[idx + 1]
                         }
+                        val fade = transitionFadeGainAt(i)
+                        if (fade < 1.0f) {
+                            outSamples[i * 2] *= fade
+                            outSamples[i * 2 + 1] *= fade
+                        }
                         rp++
                     }
                     if (!inRawFallback) {
@@ -1228,6 +2521,52 @@ class SingSeparationEngine internal constructor(
                 }
             }
 
+            if (initialCrossfadeRemainingFrames > 0L) {
+                initialCrossfadeEmittedFrames += clampedFrames.toLong()
+                initialCrossfadeRemainingFrames =
+                    maxOf(0L, initialCrossfadeRemainingFrames - appliedInitialLen.toLong())
+                if (initialCrossfadeRemainingFrames == 0L) {
+                    initialCrossfadeTotalFrames = 0L
+                    pacingWithheldOutput = false
+                    if (!initialCrossfadeEndLogged) {
+                        initialCrossfadeEndLogged = true
+                        val durationMs = if (initialCrossfadeStartMs > 0L) {
+                            clockMs.asLong - initialCrossfadeStartMs
+                        } else {
+                            -1L
+                        }
+                        logInfo("Sing initial crossfade end durationMs=$durationMs prefillMs=$CROSSFADE_PACING_PREFILL_MS quantumMs=$CROSSFADE_PACING_QUANTUM_MS pops=$initialCrossfadePops withheldPops=$initialCrossfadeWithheldPops t=${System.currentTimeMillis()}")
+                    }
+                    initialCrossfadeStartMs = 0L
+                    initialCrossfadeEmittedFrames = 0L
+                }
+            }
+            if (exitCrossfadeRemainingFrames > 0L) {
+                exitCrossfadeEmittedFrames += clampedFrames.toLong()
+                exitCrossfadeRemainingFrames =
+                    maxOf(0L, exitCrossfadeRemainingFrames - appliedExitLen.toLong())
+                if (exitCrossfadeRemainingFrames == 0L) {
+                    exitCrossfadeTotalFrames = 0L
+                    val durationMs = if (exitCrossfadeStartMs > 0L) {
+                        clockMs.asLong - exitCrossfadeStartMs
+                    } else {
+                        -1L
+                    }
+                    logInfo("Sing exit crossfade end, draining dry ring cushionFrames=${inWriteFrames - vocalReadFrames} durationMs=$durationMs prefillMs=$CROSSFADE_PACING_PREFILL_MS quantumMs=$CROSSFADE_PACING_QUANTUM_MS pops=$exitCrossfadePops withheldPops=$exitCrossfadeWithheldPops t=${System.currentTimeMillis()}")
+                    exitCrossfadeStartMs = 0L
+                    exitCrossfadeEmittedFrames = 0L
+                    // 1.5.1.21: dry frames merged into the tail pop
+                    // count against drain pacing (seed + merged), so
+                    // the next dry pop does not burst a second refill.
+                    val mergedDryFrames = clampedFrames - appliedExitLen
+                    if (mergedDryFrames > 0 && primingDryStartMs == 0L && !endOfStreamSignaled) {
+                        primingDryStartMs = clockMs.asLong
+                        primingDryEmittedFrames =
+                            exitDrainSeedEmittedFrames(modelSampleRate) + mergedDryFrames
+                    }
+                }
+            }
+            consumeTransitionFade(clampedFrames)
             lastEmittedL = outSamples[(clampedFrames - 1) * 2]
             lastEmittedR = outSamples[(clampedFrames - 1) * 2 + 1]
             vocalReadFrames = rp
@@ -1243,7 +2582,32 @@ class SingSeparationEngine internal constructor(
     }
 
     fun reset() {
+        var merged = false
         lock.withLock {
+            val nowMs = clockMs.asLong
+            if (shouldMergeReset(
+                    lastResetMs, nowMs, inWriteFrames, vocalWriteFrames,
+                    sameActive = active == lastResetActive
+                )
+            ) {
+                merged = true
+                mergedResetCount++
+                logInfo("Sing engine reset merged count=$mergedResetCount ageMs=${nowMs - lastResetMs} t=${System.currentTimeMillis()}")
+                return@withLock
+            }
+            lastResetMs = nowMs
+            lastResetActive = active
+            clearUnderrunStuckLocked()
+            pacingWithheldOutput = false
+            // 1.4.9.9: reset previously only zeroed indices, leaving the
+            // previous track in every ring/accumulator. Indices alone
+            // mostly hid it, but overlap-add/weighted-ensemble reads and
+            // any index slip blended stale audio into the new stream.
+            // Rings are written only under lock, so flushing them here
+            // is atomic vs push/pop/worker-write; worker chunk buffers
+            // are flushed by applyPendingResetIfNeeded under
+            // processingLock (in-flight inference must not be memset).
+            val staleCushion = inWriteFrames - vocalReadFrames
             seekGeneration.incrementAndGet()
             inWriteFrames = 0L
             inProcessedFrames = 0L
@@ -1259,17 +2623,33 @@ class SingSeparationEngine internal constructor(
             endOfStreamSignaled = false
             isBufferingInitialChunk = active
             primingFirstVocalAtMs = 0L
+            primingDryStartMs = 0L
+            primingDryEmittedFrames = 0L
+            // 1.4.9.19: withhold like activate, clock from first input
+            // (0 = awaiting it; see pushInput). Bounded by
+            // PRIMING_WITHHOLD_MAX_MS, then dry fallback as before.
+            primingActivateMs = 0L
+            primingWithholdOutput = active
+            primingWithholdLogged = false
+                primingEosLogged = false
+                endOfStreamMs = 0L
+            mode = if (active) Mode.ACTIVE else Mode.INACTIVE
+            clearExitCrossfadeLocked()
             lastPrimingClockSyncMs = 0L
             starveSinceMs = 0L
             inRawFallback = false
+            if (active) armInitialCrossfadeLocked() else clearInitialCrossfadeLocked()
+            if (active) armTransitionFadeLocked() else clearTransitionFadeLocked()
+            flushRingsLocked()
             lastEmittedL = 0.0f
             lastEmittedR = 0.0f
             pendingPipelineReset = true
             resetCount++
+            if (active) logInfo("Sing engine reset: rings flushed staleCushionFrames=$staleCushion transitionFadeMs=$TRANSITION_FADE_MS t=${System.currentTimeMillis()}")
             workCond.signalAll()
             pacingCond.signalAll()
         }
-        SingClockSync.reset()
+        if (!merged) SingClockSync.reset()
     }
 
     private fun applyPendingResetIfNeeded() {
@@ -1282,9 +2662,7 @@ class SingSeparationEngine internal constructor(
             processingLock.withLock {
                 backendToReset.resetStates()
                 dspBridge.vrReset()
-                pendingStartFrame = Long.MIN_VALUE
-                pendingGeneration = -1L
-                hasPreviousVocal = false
+                flushWorkerBuffersLocked()
             }
         }
     }

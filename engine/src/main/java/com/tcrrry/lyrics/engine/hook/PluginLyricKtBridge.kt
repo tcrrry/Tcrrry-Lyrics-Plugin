@@ -511,6 +511,227 @@ internal class PluginLyricKtBridge(
         private var queuedSeek: Long? = null
         private var chromeListener: Any? = null
         private var userScrolling = false
+        // 1.5.1.8: host controls_tap_target covers the lower ~57% of the
+        // lyrics page (guideline 42.5%) and expands there when controls
+        // auto-hide; it is clickable to tap-to-show controls, so swipes
+        // starting in the lower half never reach the lyrics view (upper
+        // half scrolls, lower half does not — also on the old build).
+        // Forward swipe gestures to the lyrics view, keep plain taps as
+        // host clicks so controls still come back on tap.
+        private var tapTarget: View? = null
+        private var tapDownX = 0f
+        private var tapDownY = 0f
+        private var tapForwarding = false
+        private val tapTargetTouch = View.OnTouchListener { source, event ->
+            if (!owns || disposed || !view.isShown) return@OnTouchListener false
+            val slop = android.view.ViewConfiguration.get(source.context).scaledTouchSlop
+            fun forward(ev: MotionEvent): Boolean {
+                val copy = MotionEvent.obtain(ev)
+                val sl = IntArray(2); source.getLocationInWindow(sl)
+                val vl = IntArray(2); view.getLocationInWindow(vl)
+                copy.offsetLocation((sl[0] - vl[0]).toFloat(), (sl[1] - vl[1]).toFloat())
+                val handled = runCatching { view.dispatchTouchEvent(copy) }.getOrDefault(false)
+                copy.recycle(); return handled
+            }
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    tapDownX = event.x; tapDownY = event.y; tapForwarding = false
+                    // Host drag-to-dismiss parent intercepts lower-half
+                    // swipes before MOVE reaches this listener (1.5.1.8
+                    // log: installed, never forwarded).
+                    source.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!tapForwarding &&
+                        (kotlin.math.abs(event.x - tapDownX) > slop ||
+                            kotlin.math.abs(event.y - tapDownY) > slop)
+                    ) {
+                        tapForwarding = true
+                        val down = MotionEvent.obtain(
+                            event.downTime, event.eventTime,
+                            MotionEvent.ACTION_DOWN, event.x, event.y, event.metaState
+                        )
+                        forward(down); down.recycle()
+                        ModernXposedRuntime.log("LyricKt tap-target swipe forwarded to lyrics")
+                    }
+                    if (tapForwarding) forward(event)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (tapForwarding) {
+                        forward(event); tapForwarding = false
+                    } else {
+                        // Plain tap: host behaviour (show controls).
+                        source.performClick()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (tapForwarding) { forward(event); tapForwarding = false }
+                    true
+                }
+                else -> true
+            }
+        }
+
+        private fun installTapTargetForwarding() {
+            if (tapTarget != null) return
+            val id = root.resources.getIdentifier(
+                "controls_tap_target", "id", ModuleConstants.TARGET_PACKAGE
+            )
+            val target = if (id != 0) root.findViewById<View>(id) else null
+            if (target == null) {
+                ModernXposedRuntime.log("LyricKt controls_tap_target not found; lower-half swipe unchanged")
+                return
+            }
+            tapTarget = target
+            target.setOnTouchListener(tapTargetTouch)
+            ModernXposedRuntime.log(
+                "LyricKt tap-target forwarding installed size=${target.width}x${target.height}"
+            )
+        }
+
+        private fun removeTapTargetForwarding() {
+            tapTarget?.setOnTouchListener(null)
+            tapTarget = null; tapForwarding = false
+        }
+
+        // 1.5.1.9: tap-target forwarding alone was invalid on device:
+        // installed (1440x987) but no swipe ever forwarded. The blocking
+        // area is the whole lower controls panel (mic row down, ~50%),
+        // larger than controls_tap_target, and the host drag-to-dismiss
+        // parent intercepts downward swipes. Own transparent overlay in
+        // the decor root, shown ONLY while controls are auto-hidden
+        // (translations button effective alpha ~0 after being shown):
+        // swipes forward to the lyrics view, plain tap shows controls.
+        // While controls are visible it is GONE, so buttons/seekbar and
+        // mic/translation overlays are untouched.
+        private var swipeOverlay: View? = null
+        private var chromeWasShown = false
+        private var swipeDownX = 0f
+        private var swipeDownY = 0f
+        private var swipeForwarding = false
+        private val swipeOverlayTouch = View.OnTouchListener { source, event ->
+            if (!owns || disposed || !view.isShown) {
+                source.visibility = View.GONE
+                return@OnTouchListener false
+            }
+            val slop = android.view.ViewConfiguration.get(source.context).scaledTouchSlop
+            fun forward(ev: MotionEvent): Boolean {
+                val copy = MotionEvent.obtain(ev)
+                val sl = IntArray(2); source.getLocationInWindow(sl)
+                val vl = IntArray(2); view.getLocationInWindow(vl)
+                copy.offsetLocation((sl[0] - vl[0]).toFloat(), (sl[1] - vl[1]).toFloat())
+                val handled = runCatching { view.dispatchTouchEvent(copy) }.getOrDefault(false)
+                copy.recycle(); return handled
+            }
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    swipeDownX = event.x; swipeDownY = event.y; swipeForwarding = false
+                    source.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!swipeForwarding &&
+                        (kotlin.math.abs(event.x - swipeDownX) > slop ||
+                            kotlin.math.abs(event.y - swipeDownY) > slop)
+                    ) {
+                        swipeForwarding = true
+                        val down = MotionEvent.obtain(
+                            event.downTime, event.eventTime,
+                            MotionEvent.ACTION_DOWN, event.x, event.y, event.metaState
+                        )
+                        forward(down); down.recycle()
+                        ModernXposedRuntime.log("LyricKt lower-overlay swipe forwarded to lyrics")
+                    }
+                    if (swipeForwarding) forward(event)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (swipeForwarding) {
+                        forward(event); swipeForwarding = false
+                    } else {
+                        source.visibility = View.GONE
+                        val clicked = tapTarget?.performClick() ?: false
+                        ModernXposedRuntime.log("LyricKt lower-overlay tap show-controls clicked=$clicked")
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (swipeForwarding) { forward(event); swipeForwarding = false }
+                    true
+                }
+                else -> true
+            }
+        }
+
+        private fun effectiveAlpha(v: View): Float {
+            var alpha = v.alpha
+            var parent = v.parent
+            while (parent is View && parent !== v.rootView) {
+                alpha *= parent.alpha
+                parent = parent.parent
+            }
+            return alpha
+        }
+
+        private fun findHostView(name: String): View? {
+            val id = root.resources.getIdentifier(name, "id", ModuleConstants.TARGET_PACKAGE)
+            return if (id != 0) root.rootView?.findViewById(id) else null
+        }
+
+        private fun updateSwipeOverlay() {
+            if (!owns || disposed || !root.isShown || !view.isShown) {
+                swipeOverlay?.visibility = View.GONE
+                return
+            }
+            val trans = findHostView("translations_button")
+            val transAlpha = trans?.let { effectiveAlpha(it) } ?: 1f
+            if (transAlpha >= 0.99f) chromeWasShown = true
+            val controlsHidden = chromeWasShown && transAlpha <= 0.05f
+            val decor = root.rootView as? android.view.ViewGroup ?: return
+            var overlay = swipeOverlay
+            if (overlay == null || overlay.parent !== decor) {
+                overlay?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+                overlay = View(root.context)
+                overlay.isClickable = false
+                overlay.setOnTouchListener(swipeOverlayTouch)
+                overlay.visibility = View.GONE
+                decor.addView(overlay, android.view.ViewGroup.LayoutParams(1, 1))
+                swipeOverlay = overlay
+                ModernXposedRuntime.log("LyricKt lower-overlay installed in decor")
+            }
+            if (!controlsHidden) {
+                if (overlay.visibility != View.GONE) overlay.visibility = View.GONE
+                return
+            }
+            // Cover from the controls panel top (mic row) to the bottom.
+            val controls = findHostView("controls")
+            val decorLoc = IntArray(2); decor.getLocationInWindow(decorLoc)
+            val top = if (controls != null && controls.height > 0) {
+                val loc = IntArray(2); controls.getLocationInWindow(loc)
+                (loc[1] - decorLoc[1]).coerceIn(0, decor.height)
+            } else (decor.height * 0.45f).toInt()
+            val lp = overlay.layoutParams
+            val height = (decor.height - top).coerceAtLeast(1)
+            if (lp.width != decor.width || lp.height != height) {
+                lp.width = decor.width; lp.height = height; overlay.layoutParams = lp
+            }
+            overlay.x = 0f; overlay.y = top.toFloat()
+            if (overlay.visibility != View.VISIBLE) {
+                overlay.visibility = View.VISIBLE
+                overlay.bringToFront()
+                ModernXposedRuntime.log(
+                    "LyricKt lower-overlay shown top=$top height=$height transAlpha=$transAlpha"
+                )
+            }
+        }
+
+        private fun removeSwipeOverlay() {
+            swipeOverlay?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+            swipeOverlay = null; swipeForwarding = false; chromeWasShown = false
+        }
         private val issueSeek = Runnable { queuedSeek?.let { target -> queuedSeek = null; performSeek(target) } }
         private val seekAfterPreview = Runnable { main.post(issueSeek) }
         private val seekDeadline = Runnable { releaseSeek("deadline") }
@@ -518,6 +739,7 @@ internal class PluginLyricKtBridge(
             override fun run() {
                 if (disposed || closed || !root.isAttachedToWindow) return
                 if (root.isShown) {
+                    runCatching { updateSwipeOverlay() }
                     refreshHostStyle()
                     runCatching { draw() }.onFailure {
                         ModernXposedRuntime.log("LyricKt display failed; restored native list", it)
@@ -648,8 +870,18 @@ internal class PluginLyricKtBridge(
             val saved = suppressedChildren.remove(native)
             if (suppressedNative[native] === this) suppressedNative.remove(native)
             if (saved != null) {
-                native.alpha = saved.alpha
-                native.visibility = saved.visibility
+                // Cold start on a no-lyrics track: the saved state can be
+                // captured before the host ever showed the native page
+                // (alpha=0/GONE). Restoring that verbatim leaves a blank
+                // lyrics page forever; the native placeholder must show.
+                native.alpha = if (saved.alpha > 0f) saved.alpha else 1f
+                native.visibility = if (saved.visibility == View.GONE) View.VISIBLE else saved.visibility
+                ModernXposedRuntime.log(
+                    "LyricKt native released savedAlpha=${saved.alpha} savedVis=${saved.visibility}"
+                )
+            } else if (native.alpha == 0f || native.visibility == View.GONE) {
+                native.alpha = 1f
+                native.visibility = View.VISIBLE
             }
         }
 
@@ -1014,6 +1246,7 @@ internal class PluginLyricKtBridge(
                 view.postOnAnimation(seekAfterPreview)
             }
             connectChromeScrollRelay()
+            installTapTargetForwarding()
             contentTransition.reveal(view, outgoing = null) {
                 !disposed && !closed && owns && document?.id == currentSong.current()?.details?.appleMusicId
             }
@@ -1121,6 +1354,8 @@ internal class PluginLyricKtBridge(
                 } }
                 userScrolling = false
                 chromeListener = null
+                removeTapTargetForwarding()
+                removeSwipeOverlay()
                 view.onSeek = null; view.setSong(null); parent.removeView(view)
             }
             val holdNative = !disposed && !forceReleaseNative && keepNativeSuppressed
@@ -1130,8 +1365,10 @@ internal class PluginLyricKtBridge(
                 val savedNative = suppressedChildren.remove(native)
                 if (suppressedNative[native] === this) suppressedNative.remove(native)
                 if (savedNative != null) {
-                    native.alpha = savedNative.alpha
-                    native.visibility = savedNative.visibility
+                    // Same cold-start blank-page guard as releaseNativeOnly:
+                    // never restore the native page to alpha=0/GONE.
+                    native.alpha = if (savedNative.alpha > 0f) savedNative.alpha else 1f
+                    native.visibility = if (savedNative.visibility == View.GONE) View.VISIBLE else savedNative.visibility
                 }
             }
             // Never restore foreign host-module views (e.g. AM++ NativeLyricsView) on song

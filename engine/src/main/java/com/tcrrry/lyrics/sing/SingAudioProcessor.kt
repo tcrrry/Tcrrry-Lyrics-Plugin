@@ -17,6 +17,7 @@ import java.nio.ByteOrder
 import java.util.Arrays
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.LongSupplier
 
 /**
@@ -44,6 +45,8 @@ data class SingMonitorSnapshot(
  * `getOutput`, `isEnded`, `onFlush`/`onReset`) to [SingSeparationEngine].
  */
 class SingAudioProcessor {
+    @Volatile private var lastUnderrunLogMs: Long = 0L
+    @Volatile private var lastBurstLogMs: Long = 0L
     companion object {
         private const val TAG = "AM++_Sing_Processor"
         private val methodCache = ConcurrentHashMap<String, Method>()
@@ -98,17 +101,61 @@ class SingAudioProcessor {
         }
     }
 
-    @Volatile var vocalVolume: Float = SingConfig.DEFAULT_VOCAL_VOLUME
+    // Dual slider volumes as one atomic snapshot so the audio thread never reads a
+    // torn vocal/accompaniment pair mid-update (e.g. two-way slider / preset).
+    private val volumeSnapshot = AtomicReference(
+        SingStemMixer.DualGains(
+            SingConfig.DEFAULT_VOCAL_VOLUME,
+            SingConfig.DEFAULT_ACCOMPANIMENT_VOLUME
+        )
+    )
+
+    var vocalVolume: Float
+        get() = volumeSnapshot.get().vocalGain
+        set(value) {
+            volumeSnapshot.updateAndGet { it.copy(vocalGain = value) }
+            publishGainHintsIfInstant()
+        }
+    var accompanimentVolume: Float
+        get() = volumeSnapshot.get().accompanimentGain
+        set(value) {
+            volumeSnapshot.updateAndGet { it.copy(accompanimentGain = value) }
+            publishGainHintsIfInstant()
+        }
+
+    /** Atomically replaces both slider volumes (preset / two-way slider / config). */
+    fun setVolumes(vocal: Float, accompaniment: Float) {
+        volumeSnapshot.set(SingStemMixer.DualGains(vocal, accompaniment))
+        publishGainHintsIfInstant()
+    }
+
+    /**
+     * Engine gain hints follow the smoothed (audible) gains, not the setter target,
+     * while a crossfade is running; [writeAvailableOutput] republishes them after
+     * each emitted buffer. With smoothing off the target is audible immediately.
+     */
+    private fun publishGainHintsIfInstant() {
+        if (smoothRamp) return
+        val snap = volumeSnapshot.get()
+        aiEngine?.vocalGainHint = SingStemMixer.perceptualGain(snap.vocalGain)
+        aiEngine?.accompanimentGainHint = SingStemMixer.perceptualGain(snap.accompanimentGain)
+    }
+
+    @Volatile
+    @set:Synchronized
+    var smoothRamp: Boolean = true
         set(value) {
             field = value
-            aiEngine?.vocalGainHint = SingStemMixer.perceptualGain(value)
+            if (!value) {
+                val snap = volumeSnapshot.get()
+                gainRamp.snap(
+                    SingStemMixer.perceptualGain(snap.vocalGain),
+                    SingStemMixer.perceptualGain(snap.accompanimentGain)
+                )
+                aiEngine?.vocalGainHint = gainRamp.currentVocal
+                aiEngine?.accompanimentGainHint = gainRamp.currentAccompaniment
+            }
         }
-    @Volatile var accompanimentVolume: Float = SingConfig.DEFAULT_ACCOMPANIMENT_VOLUME
-        set(value) {
-            field = value
-            aiEngine?.accompanimentGainHint = SingStemMixer.perceptualGain(value)
-        }
-    @Volatile var smoothRamp: Boolean = true
     @Volatile var preserveSide: Boolean = false
         set(value) {
             field = value
@@ -135,20 +182,70 @@ class SingAudioProcessor {
             aiEngine?.onClockResyncNeeded = value
         }
 
-    @Volatile
-    @set:Synchronized
-    var isEnabled: Boolean = false
-        set(value) {
-            val was = field
-            field = value
-            if (value && !was) {
-                burstBackoffUntilMs = 0L
-                backpressureCount = 0L
-            } else if (!value && was) {
-                burstBackoffUntilMs = 0L
-                aiEngine?.deactivate()
-                downResampler?.reset()
-                upResampler?.reset()
+    // Single source of truth for the toggle lifecycle (1.4.9.8): one enum
+    // instead of isEnabled + isExitingDrain booleans that could disagree
+    // across rapid toggles. EXITING = desired off, drain-exit in progress
+    // (pipeline still emitting the dry ring); isEnabled stays true there
+    // so the audio path keeps running until drained.
+    enum class ToggleState { OFF, ON, EXITING }
+
+    @Volatile var toggleState: ToggleState = ToggleState.OFF
+        private set
+
+    val isExitingDrain: Boolean get() = toggleState == ToggleState.EXITING
+    val isRepriming: Boolean get() = aiEngine?.isRepriming == true
+
+    var isEnabled: Boolean
+        get() = toggleState != ToggleState.OFF
+        @Synchronized set(value) {
+            when {
+                value && toggleState == ToggleState.EXITING -> {
+                    // Re-enabled during drain-exit: cancel exit, keep
+                    // pipeline. Engine reprimes first if the drain already
+                    // consumed the cushion (1.4.9.8 alternation fix).
+                    toggleState = ToggleState.ON
+                    aiEngine?.cancelExit()
+                    val snap = volumeSnapshot.get()
+                    gainRamp.snap(
+                        SingStemMixer.perceptualGain(snap.vocalGain),
+                        SingStemMixer.perceptualGain(snap.accompanimentGain)
+                    )
+                }
+                !value && toggleState == ToggleState.ON -> {
+                    val engine = aiEngine
+                    if (engine != null && engine.active && bufferedCushionMs > 240L) {
+                        // Drain-exit: crossfade to dry and emit buffered dry
+                        // ring; passthrough resumes aligned, no seek-back.
+                        toggleState = ToggleState.EXITING
+                        engine.beginExit()
+                        runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing drain-exit begin cushionMs=$bufferedCushionMs t=${System.currentTimeMillis()}") }
+                    } else {
+                        toggleState = ToggleState.OFF
+                        burstBackoffUntilMs = 0L
+                        clearStreamOwnership()
+                        aiEngine?.deactivate()
+                        downResampler?.reset()
+                        upResampler?.reset()
+                    }
+                }
+                value && toggleState == ToggleState.OFF -> {
+                    toggleState = ToggleState.ON
+                    burstBackoffUntilMs = 0L
+                    backpressureCount = 0L
+                    // Onset is crossfaded dry -> blended in the engine; start
+                    // gains at target so the two ramps do not stack.
+                    val snap = volumeSnapshot.get()
+                    gainRamp.snap(
+                        SingStemMixer.perceptualGain(snap.vocalGain),
+                        SingStemMixer.perceptualGain(snap.accompanimentGain)
+                    )
+                    aiEngine?.vocalGainHint = gainRamp.currentVocal
+                    aiEngine?.accompanimentGainHint = gainRamp.currentAccompaniment
+                }
+                // Repeated enable while ON, repeated disable while OFF or
+                // while EXITING (desired already off): no-op, never force
+                // an immediate deactivate that would skip the cushion.
+                else -> Unit
             }
         }
 
@@ -157,7 +254,9 @@ class SingAudioProcessor {
         private set
 
     val isPriming: Boolean
-        get() = isEnabled && aiEngine?.let { it.active && !it.isPrimed && !it.isEndOfStream } == true
+        get() = isEnabled && aiEngine?.let {
+            it.active && !it.isEndOfStream && (!it.isPrimed || it.isRepriming)
+        } == true
 
     val isEndOfStream: Boolean
         get() = aiEngine?.isEndOfStream == true
@@ -168,8 +267,10 @@ class SingAudioProcessor {
     @Volatile
     private var released = false
 
-    private var smoothedVocal: Float = SingStemMixer.perceptualGain(SingConfig.DEFAULT_VOCAL_VOLUME)
-    private var smoothedAccompaniment: Float = SingStemMixer.perceptualGain(SingConfig.DEFAULT_ACCOMPANIMENT_VOLUME)
+    private val gainRamp = SingGainRamp(
+        SingStemMixer.perceptualGain(SingConfig.DEFAULT_VOCAL_VOLUME),
+        SingStemMixer.perceptualGain(SingConfig.DEFAULT_ACCOMPANIMENT_VOLUME)
+    )
 
     private var inFloats = FloatArray(65536)
     private var outFloats = FloatArray(65536)
@@ -266,10 +367,71 @@ class SingAudioProcessor {
         )
     }
 
+    // 1.4.9.9 single-stream ownership. The engine is a singleton, but a
+    // track transition (AutoMix crossfade forces two MediaPeriods to
+    // overlap even though Sing's crossfade guard asks otherwise) runs
+    // two renderers/sinks at once, each with its own proxy/Vocals
+    // processor feeding this processor. Without ownership both streams
+    // interleaved chunk-by-chunk into the same ring: the model separated
+    // alternating slices of two songs and the output was harsh noise,
+    // and either sink's flush reset the other's priming. Now the first
+    // stream owns the engine; a different stream taking over resets the
+    // pipeline cleanly and retires the previous owner, whose remaining
+    // (fading-out) PCM passes through dry and can neither feed, reset,
+    // nor EOS the engine until it flushes/EOSes and a later stream on
+    // that sink legitimately claims again.
+    private var streamOwner: Any? = null
+    private var retiredStreamOwner: Any? = null
+    private var streamResetNeeded: Boolean = false
+    private var lastStreamSampleRate: Int = -1
+    private var lastStreamEncoding: Int = -1
+
+    private enum class StreamClaim { OWNER, TAKEOVER, REJECTED }
+
+    /** True if [owner]'s PCM would be rejected as a retired stream. */
+    @Synchronized
+    fun wouldRejectStream(owner: Any?): Boolean =
+        owner != null && streamOwner != null && streamOwner !== owner &&
+            owner === retiredStreamOwner
+
+    /** True if [owner] may control the engine (owner or unclaimed). */
+    @Synchronized
+    fun isStreamOwner(owner: Any?): Boolean =
+        owner == null || streamOwner == null || streamOwner === owner
+
+    @Synchronized
+    private fun claimStream(owner: Any?): StreamClaim {
+        if (owner == null) return StreamClaim.OWNER
+        if (streamOwner === owner) return StreamClaim.OWNER
+        if (wouldRejectStream(owner)) return StreamClaim.REJECTED
+        val takeover = streamOwner != null || streamResetNeeded
+        if (streamOwner != null) retiredStreamOwner = streamOwner
+        if (owner === retiredStreamOwner) retiredStreamOwner = null
+        streamOwner = owner
+        streamResetNeeded = false
+        if (takeover) {
+            runCatching {
+                com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing(
+                    "Sing stream takeover: new stream owns engine, previous retired to dry passthrough t=${System.currentTimeMillis()}"
+                )
+            }
+        }
+        return if (takeover) StreamClaim.TAKEOVER else StreamClaim.OWNER
+    }
+
+    private fun clearStreamOwnership() {
+        streamOwner = null
+        retiredStreamOwner = null
+        streamResetNeeded = false
+    }
+
     @Volatile private var cachedBurstClass: Class<*>? = null
     @Volatile private var cachedConsumeOut: Method? = null
     @Volatile private var cachedConsumeIn: Method? = null
     @Volatile private var burstBackoffUntilMs: Long = 0L
+    // 1.4.9.13: track change fired repeated resets; merge those with
+    // no new source frames so resamplers/gain are not reset 8 times.
+    private var lastProcessorResetMs: Long = 0L
 
     fun interface OutputBufferAllocator {
         fun allocate(byteCount: Int): ByteBuffer
@@ -289,7 +451,25 @@ class SingAudioProcessor {
         get() = aiEngine?.shortProviderName ?: "未加载"
 
     val needsBurst: Boolean
-        get() = isEnabled && (aiEngine?.needsBurst == true)
+        get() = isEnabled && !isExitingDrain && (aiEngine?.needsBurst == true)
+
+    @Synchronized
+    fun finishExitIfDrained(): Boolean {
+        if (!isExitingDrain) return false
+        val engine = aiEngine ?: return false
+        if (!engine.isExitDrained) return false
+        engine.deactivate()
+        toggleState = ToggleState.OFF
+        clearStreamOwnership()
+        val volumes = volumeSnapshot.get()
+        gainRamp.snap(
+            SingStemMixer.perceptualGain(volumes.vocalGain),
+            SingStemMixer.perceptualGain(volumes.accompanimentGain)
+        )
+        downResampler?.reset(); upResampler?.reset()
+        runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing drain-exit drained, passthrough resumed t=${System.currentTimeMillis()}") }
+        return true
+    }
 
     @Synchronized
     fun attachBackend(backend: InferenceBackend) {
@@ -298,20 +478,35 @@ class SingAudioProcessor {
 
     @Synchronized
     @JvmName("attachBackendForTest")
-    internal fun attachBackendForTest(backend: InferenceBackend, dspBridge: SingDspBridge) {
-        attachBackendInternal(backend, dspBridge = dspBridge)
+    internal fun attachBackendForTest(
+        backend: InferenceBackend,
+        dspBridge: SingDspBridge,
+        clockMs: LongSupplier = LongSupplier { System.currentTimeMillis() }
+    ) {
+        attachBackendInternal(backend, dspBridge = dspBridge, clockMs = clockMs)
     }
 
-    private fun attachBackendInternal(backend: InferenceBackend, dspBridge: SingDspBridge?) {
+    private fun attachBackendInternal(
+        backend: InferenceBackend,
+        dspBridge: SingDspBridge?,
+        clockMs: LongSupplier = LongSupplier { System.currentTimeMillis() }
+    ) {
         if (released) return
+        if (!isEnabled) {
+            val snap = volumeSnapshot.get()
+            gainRamp.snap(
+                SingStemMixer.perceptualGain(snap.vocalGain),
+                SingStemMixer.perceptualGain(snap.accompanimentGain)
+            )
+        }
         val existing = aiEngine
         if (existing != null && existing.usesBackend(backend)) {
             existing.preserveSide = preserveSide
             existing.ecoMode = ecoMode
             existing.qualityMode = qualityMode
             existing.purityMode = purityMode
-            existing.vocalGainHint = SingStemMixer.perceptualGain(vocalVolume)
-            existing.accompanimentGainHint = SingStemMixer.perceptualGain(accompanimentVolume)
+            existing.vocalGainHint = gainRamp.currentVocal
+            existing.accompanimentGainHint = gainRamp.currentAccompaniment
             existing.onClockResyncNeeded = onClockResyncNeeded
             isEngineReady = true
             return
@@ -319,7 +514,7 @@ class SingAudioProcessor {
         isEngineReady = false
         if (existing == null) {
             val created = if (dspBridge != null) {
-                SingSeparationEngine(backend, dspBridge, LongSupplier { System.currentTimeMillis() })
+                SingSeparationEngine(backend, dspBridge, clockMs)
             } else {
                 SingSeparationEngine(backend)
             }
@@ -327,8 +522,8 @@ class SingAudioProcessor {
             created.ecoMode = ecoMode
             created.qualityMode = qualityMode
             created.purityMode = purityMode
-            created.vocalGainHint = SingStemMixer.perceptualGain(vocalVolume)
-            created.accompanimentGainHint = SingStemMixer.perceptualGain(accompanimentVolume)
+            created.vocalGainHint = gainRamp.currentVocal
+            created.accompanimentGainHint = gainRamp.currentAccompaniment
             created.onClockResyncNeeded = onClockResyncNeeded
             aiEngine = created
         } else {
@@ -337,8 +532,8 @@ class SingAudioProcessor {
             existing.ecoMode = ecoMode
             existing.qualityMode = qualityMode
             existing.purityMode = purityMode
-            existing.vocalGainHint = SingStemMixer.perceptualGain(vocalVolume)
-            existing.accompanimentGainHint = SingStemMixer.perceptualGain(accompanimentVolume)
+            existing.vocalGainHint = gainRamp.currentVocal
+            existing.accompanimentGainHint = gainRamp.currentAccompaniment
             existing.onClockResyncNeeded = onClockResyncNeeded
         }
         resetResampling()
@@ -348,7 +543,9 @@ class SingAudioProcessor {
     @Synchronized
     fun detachBackend() {
         isEngineReady = false
-        isEnabled = false
+        aiEngine?.deactivate()
+        toggleState = ToggleState.OFF
+        clearStreamOwnership()
         val old = aiEngine
         aiEngine = null
         resetResampling()
@@ -381,6 +578,8 @@ class SingAudioProcessor {
     }
 
     private fun resetResampling() {
+        lastStreamSampleRate = -1
+        lastStreamEncoding = -1
         downResampler?.close()
         upResampler?.close()
         downResampler = null
@@ -415,49 +614,68 @@ class SingAudioProcessor {
         framesModel: Int
     ): Int {
         val targetRate = engine.modelSampleRate
-        val outputCapacity = ((framesModel * sampleRate.toLong() + targetRate - 1) / targetRate + 2).toInt()
-        ensureCapacity(maxOf(65536, maxOf(framesModel, outputCapacity) * 2))
+        // 1.4.9.12: while priming or drain-exiting, request at least one
+        // whole dry chunk so a short held input buffer cannot fragment
+        // the sink output into underrun-sized pieces; engine pacing
+        // (priming) and cushion/budget (exit) still bound emission.
+        val requestFrames = SingSeparationEngine.outputRequestFrames(
+            framesModel,
+            primingOrExiting = !engine.isPrimed || engine.exiting || engine.isRepriming,
+            sampleRate = targetRate
+        )
+        val outputCapacity = ((requestFrames * sampleRate.toLong() + targetRate - 1) / targetRate + 2).toInt()
+        ensureCapacity(maxOf(65536, maxOf(requestFrames, outputCapacity) * 2))
 
-        val targetV = SingStemMixer.perceptualGain(vocalVolume)
-        val targetA = SingStemMixer.perceptualGain(accompanimentVolume)
-        val startV: Float
-        val endV: Float
-        val startA: Float
-        val endA: Float
-        if (smoothRamp) {
-            val alpha = SingStemMixer.smoothingAlpha(framesModel, targetRate)
-            startV = smoothedVocal
-            endV = startV + alpha * (targetV - startV)
-            startA = smoothedAccompaniment
-            endA = startA + alpha * (targetA - startA)
-        } else {
-            startV = targetV
-            endV = targetV
-            startA = targetA
-            endA = targetA
+        val volumes = volumeSnapshot.get()
+        val rampWasActive = gainRamp.isActive
+        gainRamp.retarget(
+            SingStemMixer.perceptualGain(volumes.vocalGain),
+            SingStemMixer.perceptualGain(volumes.accompanimentGain),
+            targetRate,
+            smoothRamp
+        )
+        if (!rampWasActive && gainRamp.isActive) {
+            runCatching {
+                com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing(
+                    "Sing gain ramp start vocal ${gainRamp.currentVocal}->${gainRamp.targetVocal} " +
+                        "accompaniment ${gainRamp.currentAccompaniment}->${gainRamp.targetAccompaniment} " +
+                        "fullScaleMs=${SingStemMixer.GAIN_RAMP_FULL_SCALE_MS} t=${System.currentTimeMillis()}"
+                )
+            }
         }
+        gainRamp.prepare(requestFrames)
+        val startV = gainRamp.bufferStartVocal
+        val endV = gainRamp.bufferEndVocal
+        val startA = gainRamp.bufferStartAccompaniment
+        val endA = gainRamp.bufferEndAccompaniment
 
         val popped: Int
         val produced = if (sampleRate == targetRate) {
-            popped = engine.popAndBlend(outFloats, framesModel, startV, endV, startA, endA)
+            popped = engine.popAndBlend(outFloats, requestFrames, startV, endV, startA, endA)
             popped
         } else {
             configureResampling(sampleRate, targetRate)
-            popped = engine.popAndBlend(resampledOutFloats, framesModel, startV, endV, startA, endA)
+            popped = engine.popAndBlend(resampledOutFloats, requestFrames, startV, endV, startA, endA)
             if (popped > 0) upResampler!!.resample(resampledOutFloats, popped, outFloats) else 0
         }
-        if (popped > 0) {
-            if (!smoothRamp) {
-                smoothedVocal = targetV
-                smoothedAccompaniment = targetA
-            } else {
-                val frac = (popped.toFloat() / framesModel.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-                val nextV = if (popped >= framesModel) endV else startV + (endV - startV) * frac
-                val nextA = if (popped >= framesModel) endA else startA + (endA - startA) * frac
-                smoothedVocal = if (kotlin.math.abs(targetV - nextV) < 1e-5f) targetV else nextV
-                smoothedAccompaniment = if (kotlin.math.abs(targetA - nextA) < 1e-5f) targetA else nextA
-            }
+        // Advance only by emitted frames; a starved buffer (popped == 0) keeps
+        // the ramp parked at the current smoothed gains.
+        if (popped == 0 && !engine.isWithholdingOutput) {
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastUnderrunLogMs > 200L) { lastUnderrunLogMs = nowMs
+                runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing sink underrun popped=0 framesModel=$requestFrames t=$nowMs") } }
+        } else if (popped in 1 until requestFrames / 2 &&
+            (engine.exiting || engine.isRepriming || !engine.isPrimed)
+        ) {
+            // Short output buffers during start/exit are the audible
+            // stutter precursor the popped=0 log cannot see.
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastUnderrunLogMs > 200L) { lastUnderrunLogMs = nowMs
+                runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing short output popped=$popped framesModel=$requestFrames exiting=${engine.exiting} repriming=${engine.isRepriming} primed=${engine.isPrimed} t=$nowMs") } }
         }
+        gainRamp.commit(popped)
+        engine.vocalGainHint = gainRamp.currentVocal
+        engine.accompanimentGainHint = gainRamp.currentAccompaniment
         return writePcmOutput(allocator, produced, encoding)
     }
 
@@ -472,19 +690,75 @@ class SingAudioProcessor {
      * Zero-reflection direct PCM entry point used by [SingProxyAudioProcessor] when
      * `DefaultAudioSink` runs our injected ExoPlayer `AudioProcessor` proxy directly.
      */
+    /**
+     * Prepares the pipeline for [owner]'s stream before feeding: a
+     * takeover (new track/sink) or a sample-rate change on the same
+     * sink (new stream without a flush) resets engine + resamplers so
+     * no previous-track cushion, resampler state, or frame budget can
+     * leak into the new stream. Caller must hold the processor lock
+     * (all entry points are @Synchronized) and have claimed ownership.
+     */
+    private fun prepareStreamLocked(
+        claim: StreamClaim,
+        sampleRate: Int,
+        encoding: Int
+    ) {
+        val engine = aiEngine ?: return
+        val rateChanged = lastStreamSampleRate > 0 && sampleRate != lastStreamSampleRate
+        if (claim == StreamClaim.TAKEOVER || rateChanged) {
+            if (isExitingDrain) {
+                // User already turned separation off; the new stream
+                // stays dry instead of reviving the drain-exit pipeline.
+                engine.deactivate()
+                toggleState = ToggleState.OFF
+                clearStreamOwnership()
+            } else if (engine.active) {
+                engine.reset()
+            }
+            resetResampling()
+            Arrays.fill(inFloats, 0.0f)
+            Arrays.fill(outFloats, 0.0f)
+            Arrays.fill(resampledInFloats, 0.0f)
+            Arrays.fill(resampledOutFloats, 0.0f)
+            val volumes = volumeSnapshot.get()
+            gainRamp.snap(
+                SingStemMixer.perceptualGain(volumes.vocalGain),
+                SingStemMixer.perceptualGain(volumes.accompanimentGain)
+            )
+            engine.vocalGainHint = gainRamp.currentVocal
+            engine.accompanimentGainHint = gainRamp.currentAccompaniment
+        }
+        lastStreamSampleRate = sampleRate
+        lastStreamEncoding = encoding
+    }
+
     @Synchronized
     fun processDirect(
         inputBuffer: ByteBuffer,
         sampleRate: Int,
         channelCount: Int,
         encoding: Int,
-        allocator: OutputBufferAllocator
+        allocator: OutputBufferAllocator,
+        owner: Any? = null
     ) {
         if (!inputBuffer.hasRemaining()) return
         try {
+            finishExitIfDrained()
             val singActive = isEnabled
             val engine = aiEngine
             val bytesPerSample = PcmOutput.bytesPerSample(encoding)
+            // Retired (fading-out) stream: dry passthrough, never feed
+            // or disturb the engine the new stream owns.
+            if (singActive && wouldRejectStream(owner)) {
+                val outBytes = inputBuffer.remaining()
+                val out = allocator.allocate(outBytes)
+                out.clear()
+                PcmOutput.copy(inputBuffer, out)
+                inputBuffer.position(inputBuffer.limit())
+                out.position(outBytes)
+                out.flip()
+                return
+            }
             if (!singActive || engine == null || !isEngineReady ||
                 channelCount != 2 || sampleRate !in 8000..384000 || bytesPerSample <= 0
             ) {
@@ -501,12 +775,29 @@ class SingAudioProcessor {
                 out.flip()
                 return
             }
+            val claim = claimStream(owner)
+            prepareStreamLocked(claim, sampleRate, encoding)
+            if (!isEnabled) {
+                // Takeover during drain-exit turned the pipeline off.
+                val outBytes = inputBuffer.remaining()
+                val out = allocator.allocate(outBytes)
+                out.clear()
+                PcmOutput.copy(inputBuffer, out)
+                inputBuffer.position(inputBuffer.limit())
+                out.position(outBytes)
+                out.flip()
+                return
+            }
             if (!engine.active) {
                 engine.activate()
                 resetResampling()
+                lastStreamSampleRate = sampleRate
+                lastStreamEncoding = encoding
             } else if (sourceEnded || downResamplerDraining) {
                 engine.reset()
                 resetResampling()
+                lastStreamSampleRate = sampleRate
+                lastStreamEncoding = encoding
             }
             val frameCount = inputBuffer.remaining() / (channelCount * bytesPerSample)
             if (frameCount <= 0) {
@@ -524,6 +815,13 @@ class SingAudioProcessor {
             if (!engine.canAcceptInput(framesToAdd)) {
                 backpressureCount++
                 if (writeAvailableOutput(allocator, engine, sampleRate, encoding, framesToAdd) > 0) return
+                if (finishExitIfDrained()) {
+                    val outBytes = inputBuffer.remaining()
+                    val out = allocator.allocate(outBytes)
+                    out.clear(); PcmOutput.copy(inputBuffer, out)
+                    inputBuffer.position(inputBuffer.limit())
+                    out.position(outBytes); out.flip(); return
+                }
                 engine.awaitProgress(20)
                 val out = allocator.allocate(0)
                 out.position(0)
@@ -567,7 +865,7 @@ class SingAudioProcessor {
         var guard = 0
         while (engine.availableVocalFrames > 0L && guard < 256) {
             val toPop = minOf(2048L, engine.availableVocalFrames).toInt()
-            val popped = engine.popAndBlend(resampledOutFloats, toPop, smoothedVocal, smoothedAccompaniment)
+            val popped = engine.popAndBlend(resampledOutFloats, toPop, gainRamp.currentVocal, gainRamp.currentAccompaniment)
             if (popped <= 0) break
             guard++
         }
@@ -578,10 +876,15 @@ class SingAudioProcessor {
         sampleRate: Int,
         channelCount: Int,
         encoding: Int,
-        allocator: OutputBufferAllocator
+        allocator: OutputBufferAllocator,
+        owner: Any? = null
     ): Boolean {
+        if (!isStreamOwner(owner)) return false
         val engine = aiEngine ?: return false
-        if (!isEnabled || !engine.active || !engine.isEndOfStream) return false
+        // 1.5.1.17: also drain when priming watchdog expired (host
+        // stopped pulling after tail burst), not only at EOS.
+        if (!isEnabled || !engine.active ||
+            (!engine.isEndOfStream && !engine.shouldForcePrimingDrain())) return false
         if (channelCount != 2 || !PcmOutput.isSupportedEncoding(encoding)) return false
         if (engine.availableVocalFrames > 0L && sourceFrames <= outputFramesWritten) {
             discardTailFramesIfSourceBudgetExhausted(engine)
@@ -589,6 +892,13 @@ class SingAudioProcessor {
         val availableModel = engine.availableVocalFrames
         val written = if (availableModel > 0L) {
             writeAvailableOutput(allocator, engine, sampleRate, encoding, minOf(2048L, availableModel).toInt())
+        } else if (engine.shouldForcePrimingDrain() ||
+            (engine.isEndOfStream && engine.pendingFrames > 0L)) {
+            // 1.5.1.20: EOS short tail held dry (availableVocal=0)
+            // must still drain when the host pulls getOutput.
+            // No separated frames yet: emit pending dry so tail plays
+            // and host keeps pulling toward EOS/next track.
+            writeAvailableOutput(allocator, engine, sampleRate, encoding, 2048)
         } else if (engine.isEnded() && sampleRate != engine.modelSampleRate && !outputResamplerDrained) {
             val tail = upResampler?.finish(outFloats) ?: 0
             outputResamplerDrained = true
@@ -601,6 +911,7 @@ class SingAudioProcessor {
     fun processQueueInput(processorObj: Any, inputBuffer: ByteBuffer) {
         if (!inputBuffer.hasRemaining()) return
         try {
+            finishExitIfDrained()
             val singActive = isEnabled
             val engine = aiEngine
             if (!singActive || engine == null || !isEngineReady) {
@@ -616,6 +927,10 @@ class SingAudioProcessor {
                 return
             }
 
+            if (singActive && wouldRejectStream(processorObj)) {
+                passThrough(processorObj, inputBuffer)
+                return
+            }
             val inputFormat = findField(processorObj.javaClass, "inputAudioFormat").get(processorObj)
                 ?: run {
                     passThrough(processorObj, inputBuffer)
@@ -633,12 +948,22 @@ class SingAudioProcessor {
                 passThrough(processorObj, inputBuffer)
                 return
             }
+            val claim = claimStream(processorObj)
+            prepareStreamLocked(claim, sampleRate, encoding)
+            if (!isEnabled) {
+                passThrough(processorObj, inputBuffer)
+                return
+            }
             if (!engine.active) {
                 engine.activate()
                 resetResampling()
+                lastStreamSampleRate = sampleRate
+                lastStreamEncoding = encoding
             } else if (sourceEnded || downResamplerDraining) {
                 engine.reset()
                 resetResampling()
+                lastStreamSampleRate = sampleRate
+                lastStreamEncoding = encoding
             }
 
             val frameCount = inputBuffer.remaining() / (channelCount * bytesPerSample)
@@ -658,6 +983,7 @@ class SingAudioProcessor {
             if (!engine.canAcceptInput(framesToAdd)) {
                 backpressureCount++
                 if (writeAvailableOutput(allocator, engine, sampleRate, encoding, framesToAdd) > 0) return
+                if (finishExitIfDrained()) { passThrough(processorObj, inputBuffer); return }
                 engine.awaitProgress(20)
                 val outputBuf = allocator.allocate(0)
                 outputBuf.position(0)
@@ -698,20 +1024,66 @@ class SingAudioProcessor {
     }
 
     @Synchronized
-    fun reset() {
+    fun reset(owner: Any? = null) {
+        if (owner != null && streamOwner != null && streamOwner !== owner) {
+            // A retired stream flushing must not reset the new stream's
+            // pipeline; it only ends its retirement, so a later stream
+            // on that sink may claim (and cleanly take over) again.
+            if (owner === retiredStreamOwner) retiredStreamOwner = null
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        if (lastProcessorResetMs > 0L &&
+            nowMs - lastProcessorResetMs in 0L..SingSeparationEngine.RESET_MERGE_WINDOW_MS &&
+            sourceFrames == 0L
+        ) {
+            // Still run the engine merge check (it logs the merge);
+            // skip resampler/gain churn for the duplicate.
+            aiEngine?.reset()
+            return
+        }
+        lastProcessorResetMs = nowMs
         burstBackoffUntilMs = 0L
+        if (owner != null && streamOwner === owner) {
+            streamOwner = null
+            streamResetNeeded = false
+        }
+        if (owner == null) clearStreamOwnership()
+        if (isExitingDrain) {
+            aiEngine?.deactivate()
+            toggleState = ToggleState.OFF
+            clearStreamOwnership()
+            resetResampling()
+            val volumes = volumeSnapshot.get()
+            gainRamp.snap(
+                SingStemMixer.perceptualGain(volumes.vocalGain),
+                SingStemMixer.perceptualGain(volumes.accompanimentGain)
+            )
+            return
+        }
         aiEngine?.reset()
         resetResampling()
         Arrays.fill(inFloats, 0.0f)
         Arrays.fill(outFloats, 0.0f)
         Arrays.fill(resampledInFloats, 0.0f)
         Arrays.fill(resampledOutFloats, 0.0f)
-        smoothedVocal = SingStemMixer.perceptualGain(vocalVolume)
-        smoothedAccompaniment = SingStemMixer.perceptualGain(accompanimentVolume)
+        val volumes = volumeSnapshot.get()
+        gainRamp.snap(
+            SingStemMixer.perceptualGain(volumes.vocalGain),
+            SingStemMixer.perceptualGain(volumes.accompanimentGain)
+        )
+        aiEngine?.vocalGainHint = gainRamp.currentVocal
+        aiEngine?.accompanimentGainHint = gainRamp.currentAccompaniment
     }
 
     @Synchronized
-    fun onEndOfStream() {
+    fun onEndOfStream(owner: Any? = null) {
+        if (owner != null && streamOwner != null && streamOwner !== owner) {
+            // Retired EOS does not end retirement: late final buffers
+            // from that sink must not take the engine back. Its flush
+            // (next stream on that sink) ends retirement instead.
+            return
+        }
         if (sourceEnded) return
         sourceEnded = true
         val engine = aiEngine
@@ -724,7 +1096,10 @@ class SingAudioProcessor {
     }
 
     @Synchronized
-    fun isEnded(): Boolean {
+    fun isEnded(owner: Any? = null): Boolean {
+        // A retired stream already passed through dry; it is ended as
+        // far as its sink is concerned and must not wait on the engine.
+        if (owner != null && streamOwner != null && streamOwner !== owner) return true
         val engine = aiEngine ?: return true
         if (!isEnabled || !engine.active) return true
         return engine.isEnded() && (upResampler == null || outputResamplerDrained)
@@ -733,7 +1108,9 @@ class SingAudioProcessor {
     fun maybeBurstDecode(rendererObj: Any) {
         val engine = aiEngine ?: return
         if (!isEnabled || !engine.needsBurst) return
-        val primed = engine.isPrimed
+        // Repriming bursts like priming (output withheld, sink unblocked):
+        // full iteration budget, no primed-state backoff.
+        val primed = engine.isPrimed && !engine.isRepriming
         val now = if (primed) System.currentTimeMillis() else 0L
         if (primed && now < burstBackoffUntilMs) return
 
@@ -765,13 +1142,26 @@ class SingAudioProcessor {
             if (primed && stalled) {
                 burstBackoffUntilMs = System.currentTimeMillis() + 250L
             }
+            if (!primed) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastBurstLogMs >= 100L) {
+                    lastBurstLogMs = nowMs
+                    runCatching {
+                        com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing(
+                            "Sing ${if (engine.isRepriming) "reprime" else "priming"} burst iter=$burst stalled=$stalled inWrite=${engine.totalInputFrames} cushionMs=$bufferedCushionMs t=$nowMs"
+                        )
+                    }
+                }
+            }
         } catch (_: Throwable) {}
     }
 
     @Synchronized
     fun drainPendingOutput(processorObj: Any): ByteBuffer? {
+        if (!isStreamOwner(processorObj)) return null
         val engine = aiEngine ?: return null
-        if (!isEnabled || !engine.active || !engine.isEndOfStream) return null
+        if (!isEnabled || !engine.active ||
+            (!engine.isEndOfStream && !engine.shouldForcePrimingDrain())) return null
         val inputFormat = try {
             findField(processorObj.javaClass, "inputAudioFormat").get(processorObj) ?: return null
         } catch (_: Throwable) {
@@ -789,6 +1179,11 @@ class SingAudioProcessor {
         val availableModel = engine.availableVocalFrames
         val written = if (availableModel > 0L) {
             writeAvailableOutput(allocator, engine, sampleRate, encoding, minOf(2048L, availableModel).toInt())
+        } else if (engine.shouldForcePrimingDrain() ||
+            (engine.isEndOfStream && engine.pendingFrames > 0L)) {
+            // 1.5.1.20: EOS short tail held dry (availableVocal=0)
+            // must still drain when the host pulls getOutput.
+            writeAvailableOutput(allocator, engine, sampleRate, encoding, 2048)
         } else if (engine.isEnded() && sampleRate != engine.modelSampleRate && !outputResamplerDrained) {
             val tail = upResampler?.finish(outFloats) ?: 0
             outputResamplerDrained = true

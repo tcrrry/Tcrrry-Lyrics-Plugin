@@ -148,18 +148,22 @@ internal class SingProxyAudioProcessor @JvmOverloads constructor(
                 // first EOS pull. DefaultAudioSink never queues EOS twice for
                 // the same index. Keep the old format and re-arm the final pull.
                 if (inputEnded && !awaitingFinalInput && streamRate > 0 &&
-                    processor.isEnabled && shouldControlEngine() && sinkDraining()) {
-                    if (!processor.isEnded()) return null
+                    processor.isEnabled && processor.isStreamOwner(this) && sinkDraining()) {
+                    if (!processor.isEnded(this)) return null
                     awaitingFinalInput = true
                 }
-                val finishing = awaitingFinalInput && streamRate > 0 && processor.isEnabled && shouldControlEngine()
+                val finishing = awaitingFinalInput && streamRate > 0 && processor.isEnabled && processor.isStreamOwner(this)
                 if (inputEnded && !finishing) {
-                    if (streamRate > 0 && shouldControlEngine() && processor.isEnabled && !processor.isEnded()) {
+                    if (streamRate > 0 && processor.isStreamOwner(this) && processor.isEnabled && !processor.isEnded(this)) {
                         // Let getOutput drain this stream before accepting the next one.
                         return null
                     }
+                    // New stream on this sink: adopt the configured
+                    // (next-track) format instead of decoding its PCM
+                    // with the previous track's rate/encoding.
                     inputEnded = false
                     streamRate = -1
+                    streamEncoding = -1
                     awaitingFinalInput = false
                 }
                 if (!finishing && !isActiveNow()) {
@@ -176,35 +180,48 @@ internal class SingProxyAudioProcessor @JvmOverloads constructor(
                     streamRate = configuredSampleRate
                     streamEncoding = configuredEncoding
                 }
-                onActiveInput()
+                // A retired fading-out stream must not flip the active
+                // sink back to itself (burst/clock would follow it).
+                if (!processor.wouldRejectStream(this)) onActiveInput()
                 processor.processDirect(
                     inputBuffer = buf,
                     sampleRate = streamRate,
                     channelCount = 2,
                     encoding = streamEncoding,
-                    allocator = allocator
+                    allocator = allocator,
+                    owner = this
                 )
                 inputBlocked = buf.hasRemaining()
                 null
             }
             "queueEndOfStream" -> {
                 inputEnded = true
-                awaitingFinalInput = streamRate > 0 && processor.isEnabled && shouldControlEngine() && !processor.isEndOfStream
+                awaitingFinalInput = streamRate > 0 && processor.isEnabled && processor.isStreamOwner(this) && !processor.isEndOfStream
                 inputBlocked = false
                 null
             }
             "getOutput" -> {
-                if (inputEnded && streamRate > 0 && shouldControlEngine() && processor.isEnabled && !outputBuffer.hasRemaining()) {
+                // 1.5.1.17 priming watchdog: host may stop pulling
+                // after tail burst; drain pending even before EOS.
+                if (!inputEnded && streamRate > 0 && processor.isStreamOwner(this) &&
+                    processor.isEnabled && !outputBuffer.hasRemaining()) {
+                    processor.drainPendingDirect(
+                        sampleRate = streamRate, channelCount = 2,
+                        encoding = streamEncoding, allocator = allocator, owner = this
+                    )
+                }
+                if (inputEnded && streamRate > 0 && processor.isStreamOwner(this) && processor.isEnabled && !outputBuffer.hasRemaining()) {
                     if (awaitingFinalInput && !inputBlocked) {
                         awaitingFinalInput = false
-                        processor.onEndOfStream()
+                        processor.onEndOfStream(this)
                     }
                     if (!awaitingFinalInput) {
                         processor.drainPendingDirect(
                             sampleRate = streamRate,
                             channelCount = 2,
                             encoding = streamEncoding,
-                            allocator = allocator
+                            allocator = allocator,
+                            owner = this
                         )
                     }
                 }
@@ -215,10 +232,10 @@ internal class SingProxyAudioProcessor @JvmOverloads constructor(
             "isEnded" -> {
                 if (!inputEnded) {
                     false
-                } else if (!shouldControlEngine() || !processor.isEnabled || streamRate <= 0) {
+                } else if (!processor.isStreamOwner(this) || !processor.isEnabled || streamRate <= 0) {
                     !outputBuffer.hasRemaining()
                 } else {
-                    !awaitingFinalInput && !outputBuffer.hasRemaining() && processor.isEnded()
+                    !awaitingFinalInput && !outputBuffer.hasRemaining() && processor.isEnded(this)
                 }
             }
             "flush" -> {
@@ -227,8 +244,8 @@ internal class SingProxyAudioProcessor @JvmOverloads constructor(
                 inputBlocked = false
                 outputBuffer = emptyBuffer
                 inputEnded = false
-                if (isActiveNow() && shouldControlEngine()) {
-                    processor.reset()
+                if (processor.isEnabled && !isNativeVocalsActive()) {
+                    processor.reset(this)
                 }
                 null
             }
@@ -242,8 +259,8 @@ internal class SingProxyAudioProcessor @JvmOverloads constructor(
                 configuredSampleRate = -1
                 configuredChannelCount = -1
                 configuredEncoding = -1
-                if (processor.isEnabled && !isNativeVocalsActive() && shouldControlEngine()) {
-                    processor.reset()
+                if (processor.isEnabled && !isNativeVocalsActive()) {
+                    processor.reset(this)
                 }
                 null
             }

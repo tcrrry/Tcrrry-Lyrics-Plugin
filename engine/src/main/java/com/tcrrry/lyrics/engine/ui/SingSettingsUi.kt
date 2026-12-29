@@ -29,6 +29,29 @@ import kotlin.math.roundToInt
 
 private var activeMixerDialogRef: WeakReference<AlertDialog>? = null
 
+/**
+ * Immediate pressed feedback on ACTION_DOWN (scale + pressed state) so the
+ * visual starts with the vibration, not after click dispatch + state render.
+ * Returns false so the normal click still fires on ACTION_UP.
+ */
+private fun View.immediatePressedFeedback() {
+    setOnTouchListener { v, ev ->
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                v.isPressed = true
+                v.animate().cancel()
+                v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(70L).start()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                v.isPressed = false
+                v.animate().cancel()
+                v.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+            }
+        }
+        false
+    }
+}
+
 internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
     val ui = TcrrryLyricsSettingsUi
     val colors = SettingsUiTheme.colors(activity)
@@ -131,13 +154,19 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
                 checked,
                 enabled = !conflict || checked,
             ) { next ->
-                val (ok, msg) = SingCoordinator.setModuleEnabled(activity, next)
-                if (msg.isNotBlank()) ui.toast(activity, msg)
-                if (!ok) {
-                    renderedMasterChecked = null
+                // binaryChoice has already painted the new state; post the heavy
+                // start/stop work so that frame draws before hooks install.
+                masterHolder.alpha = .6f
+                masterHolder.post {
+                    val (ok, msg) = SingCoordinator.setModuleEnabled(activity, next)
+                    masterHolder.alpha = 1f
+                    if (msg.isNotBlank()) ui.toast(activity, msg)
+                    if (!ok) {
+                        renderedMasterChecked = null
+                    }
+                    onChanged()
+                    refreshUi(controller.state())
                 }
-                onChanged()
-                refreshUi(controller.state())
             },
         )
     }
@@ -149,10 +178,25 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
             ui.toast(activity, "请先打开上方「启用人声分离」总开关")
             return@action
         }
-        val msg = controller.toggleSeparationFromUi(!snap.separationActive)
-        if (msg.isNotBlank()) ui.toast(activity, msg)
-        onChanged()
+        val target = !(snap.separationActive || snap.separationPending)
+        // Optimistic feedback first, heavy toggle work after the frame draws.
+        separationBtn?.apply {
+            text = when {
+                target && !snap.engineReady -> "引擎加载中...将自动开启"
+                target -> "停止实时人声分离"
+                else -> "开启实时人声分离"
+            }
+            // Keep enabled: disabling mid-press cancels the ripple/pressed anim.
+            alpha = .6f
+        }
+        separationBtn?.post {
+            val msg = controller.toggleSeparationFromUi(target)
+            if (msg.isNotBlank()) ui.toast(activity, msg)
+            onChanged()
+            refreshUi(controller.state())
+        }
     }
+    separationBtn?.immediatePressedFeedback()
     activeSection.addView(separationBtn)
 
     val modelRow = ui.menuRow(activity, "神经网络模型", "点击选择或下载分离模型") {}
@@ -258,7 +302,22 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
             setPadding(ui.dp(activity, 2), ui.dp(activity, 6), ui.dp(activity, 2), ui.dp(activity, 6))
             isClickable = true
             isFocusable = true
-            setOnClickListener { controller.setStemVolumes(vGain, aGain) }
+            immediatePressedFeedback()
+            setOnClickListener {
+                // Optimistic selected style this frame; engine/config work next frame.
+                presetButtons.forEachIndexed { i, tv ->
+                    val selected = i == idx
+                    tv.setTextColor(if (selected) colors.primary else colors.text)
+                    tv.background = ui.shape(
+                        activity,
+                        if (selected) colors.selected else colors.raised,
+                        12,
+                        if (selected) colors.primary else colors.outline,
+                    )
+                    SettingsGlassMaterial.mark(tv, SettingsGlassKind.Button, accent = selected)
+                }
+                post { controller.setStemVolumes(vGain, aGain) }
+            }
         }
         presetButtons += btn
         presetRow.addView(
@@ -534,6 +593,7 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
                 nonStereoAtmos -> "当前音轨为 ${mon.rawChannelCount} 声道（可能为杜比全景声），请关闭杜比后使用"
                 !state.moduleEnabled -> "默认关闭 · 启用后按需加载/复用模型，不影响正常播放"
                 state.separationActive -> "实时分离运行中 · ${state.backendSummary}"
+                state.separationPending -> "引擎加载中，加载完成后将自动开启人声分离"
                 state.engineLoading -> "正在初始化引擎：${state.lastMessage.ifBlank { modelName }}"
                 state.engineReady -> "引擎就绪：${state.backendSummary}（$readyText）"
                 else -> "${state.lastMessage.ifBlank { readyText }} · $modelName"
@@ -551,11 +611,13 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
 
             activeSection.visibility = if (state.moduleEnabled || resolved != null) View.VISIBLE else View.GONE
             separationBtn.apply {
-                isEnabled = state.moduleEnabled && !conflictNow && !state.engineLoading
+                // Stay tappable while loading: tap queues auto-enable, tap again cancels it.
+                isEnabled = state.moduleEnabled && !conflictNow
                 alpha = if (isEnabled) 1f else .5f
                 text = when {
-                    state.engineLoading -> "引擎加载中..."
                     state.separationActive -> "停止实时人声分离"
+                    state.separationPending -> "引擎加载中...点击取消自动开启"
+                    state.engineLoading -> "开启实时人声分离（引擎加载中）"
                     else -> "开启实时人声分离"
                 }
             }
@@ -1004,10 +1066,22 @@ internal fun showSingMixerOverlay(activity: Activity, anchor: View? = null) {
             isFocusable = true
             setOnClickListener {
                 if (syncingUi) return@setOnClickListener
-                val msg = controller.toggleSeparationFromUi(!currentActive)
-                if (msg.isNotBlank()) ui.toast(activity, msg)
+                val target = !currentActive
+                // Optimistic feedback first; render() via observer settles the state.
+                text = when {
+                    target && !controller.state().engineReady -> "加载中"
+                    target -> "分离已开"
+                    else -> "开启分离"
+                }
+                // Keep enabled so the pressed/ripple animation is not cancelled.
+                alpha = .6f
+                post {
+                    val msg = controller.toggleSeparationFromUi(target)
+                    if (msg.isNotBlank()) ui.toast(activity, msg)
+                }
             }
         }
+        activePill.immediatePressedFeedback()
         headerRow.addView(activePill)
         body.addView(headerRow)
 
@@ -1065,7 +1139,22 @@ internal fun showSingMixerOverlay(activity: Activity, anchor: View? = null) {
                 setPadding(ui.dp(activity, 2), ui.dp(activity, 6), ui.dp(activity, 2), ui.dp(activity, 6))
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { controller.setStemVolumes(v, a) }
+                immediatePressedFeedback()
+                setOnClickListener {
+                    // Optimistic selected style this frame; work next frame.
+                    presetViews.forEachIndexed { i, tv ->
+                        val selected = i == idx
+                        tv.setTextColor(if (selected) colors.primary else colors.text)
+                        tv.background = ui.shape(
+                            activity,
+                            if (selected) colors.selected else colors.raised,
+                            12,
+                            if (selected) colors.primary else colors.outline,
+                        )
+                        SettingsGlassMaterial.mark(tv, SettingsGlassKind.Button, accent = selected)
+                    }
+                    post { controller.setStemVolumes(v, a) }
+                }
             }
             presetViews += btn
             presetRow.addView(
@@ -1128,21 +1217,25 @@ internal fun showSingMixerOverlay(activity: Activity, anchor: View? = null) {
         fun render(state: SingUiState) {
             syncingUi = true
             try {
-                currentActive = state.separationActive
+                currentActive = state.separationActive || state.separationPending
+                activePill.isEnabled = !state.autoDisabledByConflict
+                activePill.alpha = if (activePill.isEnabled) 1f else .5f
                 activePill.text = when {
                     state.autoDisabledByConflict -> "已互斥关闭"
-                    state.engineLoading -> "加载中"
                     state.separationActive -> "分离已开"
+                    state.separationPending -> "加载中·将自动开启"
+                    state.engineLoading -> "开启分离"
                     else -> "开启分离"
                 }
-                activePill.setTextColor(if (state.separationActive) colors.onPrimary else colors.text)
+                val pillOn = state.separationActive || state.separationPending
+                activePill.setTextColor(if (pillOn) colors.onPrimary else colors.text)
                 activePill.background = ui.shape(
                     activity,
-                    if (state.separationActive) colors.filledAccent else colors.raised,
+                    if (pillOn) colors.filledAccent else colors.raised,
                     18,
-                    if (state.separationActive) colors.filledAccent else colors.outline,
+                    if (pillOn) colors.filledAccent else colors.outline,
                 )
-                SettingsGlassMaterial.mark(activePill, SettingsGlassKind.Button, accent = state.separationActive, filled = state.separationActive)
+                SettingsGlassMaterial.mark(activePill, SettingsGlassKind.Button, accent = pillOn, filled = pillOn)
 
                 val vPct = (state.config.vocalVolume * 100f).roundToInt().coerceIn(0, 100)
                 val aPct = (state.config.accompanimentVolume * 100f).roundToInt().coerceIn(0, 100)

@@ -97,7 +97,11 @@ object ModernXposedRuntime {
 
     fun log(message: String, error: Throwable? = null) {
         runCatching { com.tcrrry.lyrics.plugin.PluginLifetime.context.log(message, error) }
-        com.tcrrry.lyrics.plugin.PluginDiagnosticLog.record(message, error)
+        if (message.startsWith("Sing")) {
+            com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing(message, error)
+        } else {
+            com.tcrrry.lyrics.plugin.PluginDiagnosticLog.record(message, error)
+        }
     }
 
     private fun findCompatibleMethod(type: Class<*>, name: String, args: Array<out Any?>): Method? {

@@ -52,6 +52,7 @@ class PluginDiagnosticLogTest {
         assertTrue(bundle.contains("Plugin Version: ${PluginDiagnosticLog.PLUGIN_VERSION}"))
         assertTrue(bundle.contains("===== 歌词 (tcrrry_lyrics_log.txt"))
         assertTrue(bundle.contains("===== 智能混音 (automix_log.txt"))
+        assertTrue(bundle.contains("===== 人声分离 (tcrrry_sing_log.txt"))
         assertFalse(bundle.contains("usb_bitperfect_log.txt"))
         assertTrue(bundle.contains("Desktop Lyrics lookup id=42"))
 
@@ -61,5 +62,6 @@ class PluginDiagnosticLogTest {
         val summary = PluginDiagnosticLog.menuSummary(app)
         assertFalse(summary.contains("USB", ignoreCase = true))
         assertTrue(summary.contains("智能混音"))
+        assertTrue(summary.contains("人声分离"))
     }
 }

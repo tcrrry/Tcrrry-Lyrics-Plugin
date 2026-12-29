@@ -18,9 +18,14 @@ import android.graphics.drawable.Drawable
  */
 internal class RegionalDissolveDrawable(
     private val oldBitmap: Bitmap,
-    private val newBitmap: Bitmap,
+    private var newBitmap: Bitmap,
     private val noiseBitmap: Bitmap,
 ) : Drawable() {
+    /** 高清封面在溶解动画期间才到达时，替换正在溶解显现的新图，避免动画结束回写最初的模糊/白图。 */
+    fun updateNewBitmap(bitmap: Bitmap) {
+        newBitmap = bitmap
+        invalidateSelf()
+    }
     var progress: Float = 0f
         set(value) {
             field = value.coerceIn(0f, 1f)

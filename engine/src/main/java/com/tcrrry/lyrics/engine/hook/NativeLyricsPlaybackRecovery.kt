@@ -17,28 +17,59 @@ internal class NativeLyricsPlaybackRecovery private constructor(
     private val songId: (Any) -> Long?,
     private val nativeDisplay: (Any) -> Boolean,
 ) : AutoCloseable {
-    private fun field(name: String) = type.lyricsDeclaredField(name).apply { isAccessible = true }
     private val getView = type.getMethod("getView")
     private val hidden = type.getMethod("isHidden")
-    private val pointer = field("h1")
-    private val adapter = field("p0")
+    private fun field(name: String) = type.lyricsDeclaredField(name).apply { isAccessible = true }
+    private fun fieldOrNull(name: String) = runCatching { field(name) }.getOrNull()
+    // 1635 restructured the fragment: pointer Y0 (SongInfoPtr), adapter i0 (kka),
+    // binding e0 (yj8, RecyclerView field X), processor S0 (f6c), callbacks
+    // T0/U0/V0/W0/X0 (so8 subtypes). Legacy names are kept when their types still
+    // validate; otherwise resolve by the audited 1635 names + type checks. The
+    // follow/share booleans have no validated 1635 counterpart, so they stay
+    // unset there instead of guessing a boolean field.
+    private val pointer = fieldOrNull("h1")?.takeIf {
+        it.type.name.endsWith("SongInfo\$SongInfoPtr") } ?: field("Y0")
+    private val adapter = fieldOrNull("p0")?.takeIf {
+        runCatching { it.type.getMethod("N") }.isSuccess } ?: field("i0")
     private val unlock = adapter.type.lyricsMethod("N")
     private val enable = adapter.type.lyricsMethod("P", Boolean::class.javaPrimitiveType)
-    private val follow = field("V0")
+    private val follow = fieldOrNull("V0")?.takeIf { it.type == Boolean::class.javaPrimitiveType }
     private val shareSuppress = runCatching {
         val name = NativeLyricsHostContract.shareSuppressFieldName() ?: "W0"
         type.getDeclaredField(name).apply { isAccessible = true }
-    }.getOrNull()?.takeIf { it.type == Boolean::class.javaPrimitiveType && it.name != follow.name }
+    }.getOrNull()?.takeIf { it.type == Boolean::class.javaPrimitiveType && it.name != follow?.name }
     private val clearShareSuppress = runCatching { type.getDeclaredMethod("s2").apply { isAccessible = true } }.getOrNull()
-    private val binding = field("n0")
-    private val recycler = binding.type.lyricsDeclaredField("f0").apply { isAccessible = true }
+    // 1635 binding (yj8) also has an f0 field, but it is a LinearLayout; the
+    // RecyclerView moved to X. Accept a binding/recycler field only when its
+    // type actually exposes getScrollState, never by name alone.
+    private fun hasScrollState(type: Class<*>) = runCatching {
+        type.getMethod("getScrollState").returnType == Int::class.javaPrimitiveType
+    }.getOrDefault(false)
+    private val binding = listOfNotNull(fieldOrNull("n0"), fieldOrNull("e0"))
+        .first { candidate -> candidate.type.declaredFields.any { hasScrollState(it.type) } }
+    private val recycler = binding.type.declaredFields
+        .filter { hasScrollState(it.type) }
+        .let { candidates ->
+            candidates.firstOrNull { it.name == "f0" }
+                ?: candidates.firstOrNull { it.name == "X" }
+                ?: candidates.single()
+        }.apply { isAccessible = true }
     private val scrollState = recycler.type.getMethod("getScrollState")
-    private val callback = field("Z0")
-    private val scroll = callback.type.getDeclaredMethod("b", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-    private val processor = field("b1")
-    private val callbacks = listOf("c1", "d1", "e1", "f1", "g1").map(::field)
-    private val process = processor.type.getDeclaredMethod("c", pointer.type, Long::class.javaPrimitiveType,
-        *callbacks.map { it.type }.toTypedArray())
+    private val callback = fieldOrNull("Z0")
+    private val scroll = callback?.let { runCatching {
+        it.type.getDeclaredMethod("b", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+    }.getOrNull() }
+    private val processor = fieldOrNull("b1")?.takeIf { candidate ->
+        candidate.type.declaredMethods.any { it.name == "c" && it.parameterCount == 7 } } ?: field("S0")
+    private val callbacks = listOf("c1", "d1", "e1", "f1", "g1").mapNotNull(::fieldOrNull)
+        .takeIf { it.size == 5 && it.all { f -> f.type != Boolean::class.javaPrimitiveType } }
+        ?: listOf("T0", "U0", "V0", "W0", "X0").map(::field)
+    private val process = processor.type.declaredMethods.single { method ->
+        method.name == "c" && method.parameterCount == 7 &&
+            method.parameterTypes[0] == pointer.type &&
+            method.parameterTypes[1] == Long::class.javaPrimitiveType &&
+            callbacks.indices.all { method.parameterTypes[it + 2].isAssignableFrom(callbacks[it].type) }
+    }.apply { isAccessible = true }
     private val adapterPointer = runCatching { adapter.type.lyricsMethod("y") }.getOrNull()
     private val browsingGetter = runCatching { adapter.type.lyricsMethod("C") }.getOrNull()
     private val setBrowsing = runCatching {
@@ -53,7 +84,7 @@ internal class NativeLyricsPlaybackRecovery private constructor(
     private val rebindAdapter = runCatching { adapter.type.lyricsMethod("g") }.getOrNull()
     private val karaokeClass = runCatching {
         type.classLoader?.lyricsClass("com.apple.android.music.player.A")
-    }.getOrNull()
+    }.getOrNull()?.takeIf { it.isAssignableFrom(adapter.type) } ?: adapter.type
     private val wordAnimationEnabled = runCatching {
         karaokeClass?.lyricsDeclaredField("A")?.apply { isAccessible = true }
     }.getOrNull()
@@ -419,15 +450,15 @@ internal class NativeLyricsPlaybackRecovery private constructor(
                 runCatching { setBrowsing?.invoke(current, false) }
                 unlock.invoke(current)
                 enable.invoke(current, true)
-                follow.setBoolean(fragment, true)
+                follow?.setBoolean(fragment, true)
                 val delay = (process.invoke(processor.get(fragment), token, position,
                     *callbacks.map { it.get(fragment) }.toTypedArray()) as? Number)?.toLong() ?: 100L
                 clock.restart(fragment, message, delay)
                 val afterIds = readHighlighted(current).orEmpty().intersect(expectedActive).ifEmpty { expectedActive }
                 val afterMapped = afterIds.map { toAdapterPos(current, it) }
                 if (afterMapped.isNotEmpty() && isTargetVisible(fragment, list, afterMapped) == false) {
-                    follow.setBoolean(fragment, true)
-                    callback.get(fragment)?.let { scroll.invoke(it, afterMapped.min(), afterMapped.max()) }
+                    follow?.setBoolean(fragment, true)
+                    callback?.get(fragment)?.let { target -> scroll?.invoke(target, afterMapped.min(), afterMapped.max()) }
                 }
                 ModernXposedRuntime.log("Native lyric stalled clock recovered: position=$position expected=$expectedActive had=$highlighted")
             }
@@ -475,8 +506,8 @@ internal class NativeLyricsPlaybackRecovery private constructor(
         runCatching { setBrowsing?.invoke(current, false) }
         unlock.invoke(current)
         enable.invoke(current, true)
-        follow.setBoolean(fragment, true)
-        callback.get(fragment)?.let { scroll.invoke(it, mappedTargets.min(), mappedTargets.max()) }
+        follow?.setBoolean(fragment, true)
+        callback?.get(fragment)?.let { target -> scroll?.invoke(target, mappedTargets.min(), mappedTargets.max()) }
         if (wordStopped || (isBrowsing && setBrowsing == null)) runCatching { rebindAdapter?.invoke(current) }
         if (clock.hasPendingEvents(fragment, message) == false && anchors.hasUpcomingLine(token, position)) {
             clock.restart(fragment, message, 100L)
@@ -584,7 +615,7 @@ internal class NativeLyricsPlaybackRecovery private constructor(
         runCatching { setBrowsing?.invoke(current, false) }
         unlock.invoke(current)
         enable.invoke(current, true)
-        follow.setBoolean(fragment, true)
+        follow?.setBoolean(fragment, true)
         val releaseValid = {
             !closed && PluginLifetime.alive && stamp == revision && owner.get() === fragment &&
                 pointer.get(fragment) === token && songId(fragment) == id && view.hasWindowFocus() &&
@@ -607,11 +638,11 @@ internal class NativeLyricsPlaybackRecovery private constructor(
                 clearNativeSuppress(fragment)
                 unlockScrollManager(fragment)
                 runCatching { setBrowsing?.invoke(current, false) }
-                follow.setBoolean(fragment, true)
+                follow?.setBoolean(fragment, true)
                 val restored = if (staged) presentation?.enter(fragment, token, at) else null
                 if (restored.isNullOrEmpty()) {
                     val anchor = if (opening) 0 else anchors.at(token, at)?.let { toAdapterPos(current, it) }
-                    if (anchor != null) scroll.invoke(callback.get(fragment), anchor, anchor)
+                    if (anchor != null) callback?.get(fragment)?.let { target -> scroll?.invoke(target, anchor, anchor) }
                 }
                 // The native adapter has entered. Reopen native event processing only
                 // after that layout, so active-word events cannot race old holders.
@@ -624,8 +655,8 @@ internal class NativeLyricsPlaybackRecovery private constructor(
                             clearNativeSuppress(fragment)
                             unlockScrollManager(fragment)
                             runCatching { setBrowsing?.invoke(current, false) }
-                            follow.setBoolean(fragment, true)
-                            scroll.invoke(callback.get(fragment), 0, 0)
+                            follow?.setBoolean(fragment, true)
+                            callback?.get(fragment)?.let { target -> scroll?.invoke(target, 0, 0) }
                         }
                     }
                     val now = clock.sample(fragment)?.position ?: at

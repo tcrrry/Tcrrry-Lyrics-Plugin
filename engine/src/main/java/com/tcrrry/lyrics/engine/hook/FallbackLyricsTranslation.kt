@@ -32,6 +32,7 @@ internal class FallbackLyricsTranslation(private val context: Context,
     private val readings = ConcurrentHashMap<String, AutoLyricsCandidate>()
     private val platformRepository by lazy { com.tcrrry.lyrics.sources.DirectLyricsRepository() }
     private val working = ConcurrentHashMap.newKeySet<String>()
+    @Volatile var onEnriched: ((Long, String) -> Unit)? = null
 
     fun invalidate(appleMusicId: Long) {
         val prefix = "$appleMusicId|"
@@ -339,6 +340,7 @@ internal class FallbackLyricsTranslation(private val context: Context,
                 }
                 try {
                     publish(true)
+                    if (done) runCatching { onEnriched?.invoke(id, progress.candidate().ttml) }
                 } finally {
                     if (done) {
                         working.remove(key)

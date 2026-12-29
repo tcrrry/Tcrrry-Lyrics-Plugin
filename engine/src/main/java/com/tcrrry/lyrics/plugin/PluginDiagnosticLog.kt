@@ -30,6 +30,9 @@ internal object PluginDiagnosticLog {
     enum class Channel(val label: String, val fileName: String) {
         LYRICS("歌词", "tcrrry_lyrics_log.txt"),
         AUTOMIX("智能混音", "automix_log.txt"),
+        // 1.4.9.3: Sing used to land in the lyrics file (or Logcat only), so
+        // users could not send vocal-separation logs at all.
+        SING("人声分离", "tcrrry_sing_log.txt"),
     }
 
     data class ChannelInfo(
@@ -51,8 +54,7 @@ internal object PluginDiagnosticLog {
     @Volatile private var hostVerName: String = ""
     @Volatile private var hostVerCode: Long = 0L
 
-    private var lastMessage = ""
-    private var lastMessageAtMs = 0L
+    private val lastMessageByChannel = HashMap<Channel, Pair<String, Long>>()
 
     private fun timeFormat() = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private fun fileStampFormat() = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
@@ -68,8 +70,7 @@ internal object PluginDiagnosticLog {
             hostVerCode = context.hostVersionCode
             attached = true
             closed = false
-            lastMessage = ""
-            lastMessageAtMs = 0L
+            lastMessageByChannel.clear()
             if (executor == null || executor?.isShutdown == true) {
                 executor = Executors.newSingleThreadExecutor { runnable ->
                     Thread(runnable, "tcrrry-diag-log").apply {
@@ -84,7 +85,8 @@ internal object PluginDiagnosticLog {
         val banner = "===== Session start ${humanStampFormat().format(Date())} " +
             "plugin=$PLUGIN_VERSION host=$hostPkg $hostVerName ($hostVerCode) " +
             "sdk=${Build.VERSION.SDK_INT} pid=${Process.myPid()} ====="
-        enqueue(activeExecutor, app, banner)
+        enqueue(activeExecutor, app, Channel.LYRICS, banner)
+        enqueue(activeExecutor, app, Channel.SING, banner)
     }
 
     fun close() {
@@ -99,7 +101,11 @@ internal object PluginDiagnosticLog {
         pendingCount.set(0)
     }
 
-    fun record(message: String, error: Throwable? = null) {
+    /** Vocal-separation (Sing) events: button presses, engine load, gain ramps, switch timing. */
+    fun recordSing(message: String, error: Throwable? = null) =
+        record(message, error, Channel.SING)
+
+    fun record(message: String, error: Throwable? = null, channel: Channel = Channel.LYRICS) {
         if (!attached || closed) return
         val clean = message.trim()
         if (clean.isEmpty() && error == null) return
@@ -108,9 +114,9 @@ internal object PluginDiagnosticLog {
         val activeExecutor: ExecutorService
         synchronized(lock) {
             if (!attached || closed) return
-            if (error == null && clean == lastMessage && now - lastMessageAtMs < 2_000L) return
-            lastMessage = clean
-            lastMessageAtMs = now
+            val last = lastMessageByChannel[channel]
+            if (error == null && last != null && clean == last.first && now - last.second < 2_000L) return
+            lastMessageByChannel[channel] = clean to now
             app = appContext ?: return
             activeExecutor = executor ?: return
         }
@@ -128,16 +134,16 @@ internal object PluginDiagnosticLog {
                 }
             }
         }
-        enqueue(activeExecutor, app, formatted)
+        enqueue(activeExecutor, app, channel, formatted)
     }
 
-    private fun enqueue(targetExecutor: ExecutorService, app: Context, line: String) {
+    private fun enqueue(targetExecutor: ExecutorService, app: Context, channel: Channel, line: String) {
         if (pendingCount.get() >= MAX_QUEUE_SIZE) return
         pendingCount.incrementAndGet()
         runCatching {
             targetExecutor.execute {
                 try {
-                    val file = resolveWritableFile(app, Channel.LYRICS) ?: return@execute
+                    val file = resolveWritableFile(app, channel) ?: return@execute
                     file.parentFile?.mkdirs()
                     FileOutputStream(file, true).use { out ->
                         out.write((line + "\n").toByteArray(Charsets.UTF_8))
@@ -259,8 +265,25 @@ internal object PluginDiagnosticLog {
 
     fun menuSummary(context: Context): String {
         val total = Channel.entries.sumOf { channelInfo(context, it).sizeBytes }
-        return if (total > 0L) "常驻记录 · 歌词 / 智能混音（共 ${formatSize(total)}）"
-        else "常驻记录 · 歌词 / 智能混音"
+        return if (total > 0L) "常驻记录 · 歌词 / 智能混音 / 人声分离（共 ${formatSize(total)}）"
+        else "常驻记录 · 歌词 / 智能混音 / 人声分离"
+    }
+
+    /**
+     * Waits (bounded) for queued async log lines to hit disk so an export/copy
+     * taken right after reproducing an issue contains the latest events.
+     * Must not be called on the main thread.
+     */
+    fun flushPending(timeoutMs: Long = 2_000L) {
+        // Never block the UI thread (clear/copy are tapped there); export runs async.
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return
+        val activeExecutor = synchronized(lock) { executor } ?: return
+        if (activeExecutor.isShutdown) return
+        runCatching {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            activeExecutor.execute { latch.countDown() }
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
     }
 
     fun buildDiagnosticHeader(context: Context): String {
@@ -290,7 +313,9 @@ internal object PluginDiagnosticLog {
         }.trimEnd()
     }
 
-    fun buildBundleText(context: Context, maxPerChannelBytes: Int = 128 * 1024): String = buildString {
+    fun buildBundleText(context: Context, maxPerChannelBytes: Int = 128 * 1024): String {
+        flushPending()
+        return buildString {
         appendLine(buildDiagnosticHeader(context))
         for (channel in Channel.entries) {
             val info = channelInfo(context, channel)
@@ -299,9 +324,15 @@ internal object PluginDiagnosticLog {
             val body = readTail(context, channel, maxPerChannelBytes)
             appendLine(if (body.isBlank()) "(暂无记录)" else body)
         }
+        }
     }
 
     fun clear(context: Context, channel: Channel? = null): Boolean {
+        flushPending()
+        if (channel == null || channel == Channel.AUTOMIX) {
+            // Drop queued AutoMix lines too, else they resurrect after clear.
+            runCatching { dev.kifranei.ampp.media.FileLogger.clearLog() }
+        }
         val targets = if (channel != null) listOf(channel) else Channel.entries
         var ok = true
         for (item in targets) {
@@ -336,11 +367,32 @@ internal object PluginDiagnosticLog {
                     out.flush()
                 } ?: throw IOException("无法写入下载文件：$fileName")
                 val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
+                val updated = resolver.update(uri, done, null, null)
+                if (updated <= 0) {
+                    // File would stay IS_PENDING=1 and invisible in Downloads.
+                    throw IOException("导出文件未能发布到下载目录（MediaStore update=$updated）")
+                }
+                // Verify the published file is actually readable/non-empty.
+                val written = runCatching {
+                    resolver.openInputStream(uri)?.use { it.readBytes().size } ?: 0
+                }.getOrDefault(0)
+                if (written <= 0) throw IOException("导出文件写入后为空：$fileName")
                 "${Environment.DIRECTORY_DOWNLOADS}/$fileName"
             } catch (error: Throwable) {
                 runCatching { resolver.delete(uri, null, null) }
-                throw error
+                // Fallback: app-external Downloads dir, still user-reachable via
+                // Android/data/<host>/files/Download without any permission.
+                val fallbackDir = runCatching {
+                    context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                }.getOrNull() ?: throw error
+                fallbackDir.mkdirs()
+                val outFile = File(fallbackDir, fileName)
+                FileOutputStream(outFile, false).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
+                if (!outFile.isFile || outFile.length() <= 0L) throw error
+                outFile.absolutePath
             }
         } else {
             val dir = logDirectory(context) ?: throw IOException("外部存储目录不可用")

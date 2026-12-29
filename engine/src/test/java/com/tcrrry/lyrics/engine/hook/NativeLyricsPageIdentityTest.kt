@@ -13,7 +13,7 @@ class NativeLyricsPageIdentityTest {
     private fun helper(factory: (Any, Any) -> Any? = { metadata, item ->
         Item(metadata as NativeLyricsPageIdentity.Identity, (item as Item).downloaded)
     }) = NativeLyricsPageIdentity(
-        { (it as Page).live }, { it as? NativeLyricsPageIdentity.Identity },
+        { listOfNotNull((it as Page).live) }, { it as? NativeLyricsPageIdentity.Identity },
         { (it as Page).item }, { (it as Item).identity }, factory,
         { page, item -> (page as Page).item = item as Item; true })
 

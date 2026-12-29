@@ -9,8 +9,73 @@ import android.os.Looper
 import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
 import com.tcrrry.lyrics.listentogether.ListenTogetherManager
+import com.tcrrry.lyrics.sing.AutoTransitionGate
 import java.lang.reflect.Method
 import java.util.WeakHashMap
+
+/**
+ * 1.4.9.10: Sing separation and the smart audio transition must never run
+ * together (dual-renderer crossfade feeds the singleton separation engine
+ * two tracks at once; field log 2026-12-20 22:08:57 transition planned 5 s
+ * but ended after 781 ms with sink underruns). While separation is running
+ * for the current track the audio transition is skipped entirely; the
+ * cover dissolve is a purely visual effect and stays allowed.
+ */
+internal object SingTransitionPolicy {
+    fun audioTransitionAllowed(runtimeEnabled: Boolean, separationActive: Boolean): Boolean =
+        runtimeEnabled && !separationActive
+
+    fun coverTransitionAllowed(runtimeEnabled: Boolean, animate: Boolean): Boolean =
+        runtimeEnabled && animate
+
+    /**
+     * 1.5.1.18: mic tapped ON mid-crossfade. Suppression stops the
+     * plugin volume drive (doFadeIn/doFadeOut early-return) and
+     * maybeStart returns false, so the incoming renderer keeps the
+     * last partial fade-in volume for the whole next track (very
+     * quiet, no noise). Whenever suppression begins while a fade is
+     * in flight the renderer volumes must be finalized first:
+     * incoming -> 1, outgoing -> 0.
+     */
+    fun shouldFinalizeVolumesOnSuppress(
+        wasSuppressed: Boolean,
+        suppressedNow: Boolean,
+        crossfadeInProgress: Boolean,
+    ): Boolean = !wasSuppressed && suppressedNow && crossfadeInProgress
+
+    /**
+     * 1.5.1.20: prepareForCrossFade can recompute a much shorter plan
+     * than the fade the host actually started (field log 2026-12-23
+     * 17:54:37: actual-start planned=7s, prepare plan=2s, timeout
+     * registered 5s). The timeout finalize then cleared
+     * crossfadeInProgress -- and with it the separation-enable gate --
+     * at +5.0s while the host fade was still running (outLevel=0.194
+     * at +4.0s, planned 7s), so a mic tap at +5.26s leaked through,
+     * suppressed the fade and left the next track silent. The
+     * finalize timeout must cover the longer of the prepare plan and
+     * the actual in-flight fade, plus the usual grace.
+     */
+    fun effectiveTransitionTimeoutMs(
+        preparePlanSec: Int,
+        actualPlannedSec: Int,
+        actualStarted: Boolean,
+    ): Long {
+        val effectiveSec = maxOf(
+            preparePlanSec,
+            if (actualStarted) actualPlannedSec else 0,
+        )
+        return (effectiveSec * 1000L + 3_000L).coerceIn(4_000L, 15_000L)
+    }
+
+    /**
+     * 1.5.1.20: a timeout finalize that fires before the actual fade
+     * could have ended must defer instead of clearing the gate.
+     * Genuine end paths (maybeStart false / reset / seek cancel)
+     * clear the actual-transition start first, so they never defer.
+     */
+    fun shouldDeferTransitionFinalize(elapsedMs: Long, plannedSec: Int): Boolean =
+        plannedSec > 0 && elapsedMs < plannedSec * 1000L + 500L
+}
 
 internal object AutoMixRescueWindow {
     fun shouldRescue(
@@ -120,6 +185,11 @@ internal class AutoTransitionIntegration(
     private val showQueueButton: () -> Boolean = { true },
     private val analysisCacheFile: java.io.File? = null,
     private val onRuntimeToggle: ((Boolean) -> Unit)? = null,
+    // Live Sing separation state, consulted at every audio-transition
+    // entry point (1.4.9.10). Previously this was folded into [enabled],
+    // which is only evaluated at install / host-mix sync, so toggling
+    // separation mid-track never actually suppressed the transition.
+    private val separationActive: () -> Boolean = { false },
 ) {
     private val ownStateCall = ThreadLocal<Boolean>()
     @Volatile
@@ -131,6 +201,59 @@ internal class AutoTransitionIntegration(
 
     @Volatile private var hostMixActive = false
     internal fun yieldsToHost() = hostMixActive
+
+    @Volatile private var lastSingSuppressed = false
+    /** True while Sing separation is running: skip audio transition, keep cover. */
+    internal fun audioSuppressedBySing(): Boolean {
+        val suppressed = separationActive()
+        if (suppressed != lastSingSuppressed) {
+            lastSingSuppressed = suppressed
+            flog(
+                if (suppressed) {
+                    "Sing separation active: smart audio transition skipped (cover dissolve only)"
+                } else {
+                    "Sing separation inactive: smart audio transition re-armed"
+                }
+            )
+            if (SingTransitionPolicy.shouldFinalizeVolumesOnSuppress(
+                    wasSuppressed = !suppressed,
+                    suppressedNow = suppressed,
+                    crossfadeInProgress = crossfadeInProgress,
+                )
+            ) {
+                // 1.5.1.18: finalize renderer volumes BEFORE the volume
+                // drive hooks go silent, otherwise the incoming track
+                // stays at the partial fade-in volume all song.
+                crossfadeInProgress = false
+                val fc = transitionFadeControl
+                if (fc != null) {
+                    // Capture levels BEFORE driving: .18 logged the
+                    // post-drive values, so "was" always read 1.0/0.0.
+                    val wasInLevel = fadeFloat("fadeInLevel")
+                    val wasOutLevel = fadeFloat("fadeOutLevel")
+                    driveRendererVolumes(fc, transitionOutHolder, transitionInHolder, 0f, 1f)
+                    flog(
+                        "Sing suppressed mid-crossfade: renderer volumes finalized " +
+                            "in=1.0 out=0.0 (was inLevel=$wasInLevel " +
+                            "outLevel=$wasOutLevel)"
+                    )
+                } else {
+                    flog("Sing suppressed mid-crossfade: no fadeControl captured, volumes not finalized")
+                }
+                restoreRendererSpeed()
+                main.post {
+                    if (transitionStartedMs > 0L) endActualTransitionLog()
+                    AutoTransitionProgressBar.setTransitionActive(false)
+                    AutoMixEqualizer.stop()
+                }
+            }
+        }
+        return suppressed
+    }
+
+    /** Audio crossfade/seek/EQ/speed may run only when Sing is not separating. */
+    private fun audioEnabled(): Boolean =
+        SingTransitionPolicy.audioTransitionAllowed(runtimeEnabled, audioSuppressedBySing())
 
     internal fun observeHostMix(scope: PluginScope) {
         val loader = MediaRuntime.context.javaClass.classLoader ?: return
@@ -201,12 +324,36 @@ internal class AutoTransitionIntegration(
         activeAnalysisProvider?.clearCache() ?: AudioAnalysisProvider.deletePersistedCache(analysisCacheFile)
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var activePlan: TransitionPlan? = null
+
+    /**
+     * Audio crossfade in flight. Every write is mirrored to
+     * [AutoTransitionGate] (1.5.1.19) so SingController can refuse a
+     * fresh separation enable for exactly this window (prepare ->
+     * maybeStart false / reset / timeout finalize / seek cancel /
+     * scope close all clear it here). Separation already on entering
+     * the transition suppresses it before this ever turns true.
+     */
     @Volatile private var crossfadeInProgress = false
+        set(value) {
+            field = value
+            AutoTransitionGate.setTransitionActive(value)
+        }
     @Volatile private var introSkipApplied = false
 
-    private fun isManualSkipOrZeroAuto(): Boolean =
-        !crossfadeInProgress && ((lastDurationMs > 0L && lastDurationMs - lastPositionMs > 15_000L) || activePlan?.durationSec == 0)
-    private var transitionFadeControl: Any? = null
+    private fun isManualSkipOrZeroAuto(): Boolean {
+        if (crossfadeInProgress) return false
+        val manual = lastDurationMs > 0L && lastDurationMs - lastPositionMs > 15_000L
+        // Sing-suppressed track change: no audio plan is computed, so a
+        // stale plan duration of 0 must not kill the cover dissolve at a
+        // natural track end. Only a genuine manual skip skips the cover.
+        if (audioSuppressedBySing()) return manual
+        return manual || activePlan?.durationSec == 0
+    }
+    @Volatile private var transitionFadeControl: Any? = null
+    // 1.5.1.18: holders of the in-flight fade, so suppression can
+    // finalize renderer volumes (incoming=1, outgoing=0) mid-fade.
+    @Volatile private var transitionOutHolder: Any? = null
+    @Volatile private var transitionInHolder: Any? = null
     private var transitionStartedMs = 0L
     private var transitionModeName: String = "?"
     private var transitionPlannedSec: Int = 0
@@ -257,6 +404,7 @@ internal class AutoTransitionIntegration(
     private var coverAnimator: android.animation.ValueAnimator? = null
     private var noiseBitmap: android.graphics.Bitmap? = null
     @Volatile private var waitingForCover = false
+    @Volatile private var waitingCoverSinceMs = 0L
     private val isSettingCover = java.util.WeakHashMap<android.widget.ImageView, Boolean>()
     // 超时兜底：切歌后如果 crossfade 迟迟不开始，允许显示新封面（避免一直停在旧封面）
     private val coverHoldHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -272,6 +420,28 @@ internal class AutoTransitionIntegration(
     private val STATE_OFF = 2
     @Volatile private var previousFadeState = STATE_OFF
     @Volatile private var previousFadeDuration: Int? = null
+    // Native engine was forced OFF because Sing started separating; the
+    // saved previous state/duration must survive until re-arm.
+    @Volatile private var singDisarmedNative = false
+
+    /** Force the host crossfade engine OFF while Sing separates. */
+    private fun disarmNativeCrossfadeForSing() {
+        if (!crossfadeStateApplied) return
+        val player = exoMediaPlayer ?: return
+        val setter = setCrossFadeStateMethod ?: return
+        synchronized(stateLock) {
+            if (!crossfadeStateApplied) return
+            crossfadeStateApplied = false
+            singDisarmedNative = true
+            runCatching {
+                ownStateCall.set(true)
+                try {
+                    setter.invoke(player, STATE_OFF)
+                } finally { ownStateCall.remove() }
+                flog("setCrossFadeState(2=OFF) disarmed for Sing separation")
+            }.onFailure { flog("disarm for Sing failed: $it") }
+        }
+    }
     private fun releaseFadeOverride() {
         if (!crossfadeStateApplied) return
         crossfadeStateApplied = false
@@ -321,6 +491,20 @@ internal class AutoTransitionIntegration(
                         if (ownStateCall.get() == true) return
                         val requested = param.args.getOrNull(0) as? Int ?: return
                         previousFadeState = requested
+                        if (runtimeEnabled && audioSuppressedBySing()) {
+                            // Sing is separating: never let the host arm its
+                            // crossfade engine, whatever it asks for. The
+                            // requested state is restored on re-arm.
+                            if (requested != STATE_OFF) param.args[0] = STATE_OFF
+                            crossfadeStateApplied = false
+                            singDisarmedNative = true
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (now - lastGuardLogMs > 10_000L) {
+                                lastGuardLogMs = now
+                                flog("拦截宿主 setCrossFadeState($requested) -> Sing 分离中强制 OFF(2)，仅封面过渡")
+                            }
+                            return
+                        }
                         if (!runtimeEnabled) {
                             if (requested != STATE_AUTOMATIC) crossfadeStateApplied = false
                             return
@@ -403,7 +587,11 @@ internal class AutoTransitionIntegration(
                         override fun afterHookedMethod(param: MethodHookParam) {
                             if (param.throwable != null) return
                             exoMediaPlayer = param.thisObject
-                            if (runtimeEnabled && !crossfadeStateApplied) {
+                            if (runtimeEnabled && audioSuppressedBySing()) {
+                                // Separation started mid-track: disarm the
+                                // host engine now, not at track end.
+                                disarmNativeCrossfadeForSing()
+                            } else if (runtimeEnabled && !crossfadeStateApplied) {
                                 armNativeCrossfadeEngineIfNeeded()
                             }
                             val value = (param.result as? Long) ?: return
@@ -483,6 +671,12 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(applePrepare, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled) return
+                        if (audioSuppressedBySing()) {
+                            crossfadeInProgress = false
+                            setCrossFadeDurationField(param.thisObject, 0)
+                            flog("prepareForCrossFade: Sing 分离中，跳过音频过渡（仅封面）")
+                            return
+                        }
                         // 新的过渡开始：prepare 阶段就要允许跳前奏（此时 period 还没被引擎锁死）
                         introSkipApplied = false
                         // 从 MediaPeriodHolder 获取当前/下一首的音频分析数据（主动调用 getAudioAnalysis）
@@ -507,9 +701,19 @@ internal class AutoTransitionIntegration(
                             crossfadeStartTimeMs = android.os.SystemClock.elapsedRealtime()
                         }
                         crossfadeInProgress = true
+                        transitionFadeControl = param.thisObject
+                        transitionOutHolder = param.args.getOrNull(0)
+                        transitionInHolder = param.args.getOrNull(1)
                         BassSwapProcessor.reset()  // 重置低频交换滤波器状态
                         // 播放条辉光和 Mixing 标签的呼吸节奏跟随当前歌曲 BPM
-                        val maxAnimMs = (plan.durationSec * 1000L + 3_000L).coerceIn(4_000L, 13_000L)
+                        // 1.5.1.20: never let a recomputed short prepare
+                        // plan shrink the finalize timeout below the
+                        // actual in-flight fade (gate leak, see policy).
+                        val maxAnimMs = SingTransitionPolicy.effectiveTransitionTimeoutMs(
+                            preparePlanSec = plan.durationSec,
+                            actualPlannedSec = transitionPlannedSec,
+                            actualStarted = transitionStartedMs > 0L,
+                        )
                         coverView?.rootView?.let(AutoTransitionProgressBar::setRootView)
                         AutoTransitionProgressBar.setBpm(analysis.current?.bpm)
                         AutoTransitionProgressBar.setTransitionActive(true, maxAnimMs)
@@ -561,6 +765,16 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(maybeStart, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
+                        if (runtimeEnabled && audioSuppressedBySing()) {
+                            // Keep the song id fresh for cover caching, but
+                            // never start the audio crossfade/seek while
+                            // Sing separates. Cover dissolve is triggered
+                            // by the cover hooks on track change.
+                            val resolvedId = param.args.getOrNull(0)?.let { analysis.extractIdFromHolder(it) }
+                            if (!resolvedId.isNullOrBlank()) currentSongId = resolvedId
+                            param.result = false
+                            return
+                        }
                         if (runtimeEnabled && ListenTogetherManager.shouldSuspendLocalMix()) {
                             param.result = false
                             return
@@ -629,6 +843,13 @@ internal class AutoTransitionIntegration(
 
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled || ListenTogetherManager.shouldSuspendLocalMix()) return
+                        if (audioSuppressedBySing()) {
+                            // No rescue, no progress/EQ, no cover trigger from
+                            // here: cover hooks own the visual transition.
+                            if (param.result == true) param.result = false
+                            lastResult = false
+                            return
+                        }
                         if (param.result == false && (activePlan?.durationSec ?: 1) > 0) {
                             val fc = param.thisObject
                             val rPos = (param.args.getOrNull(2) as? Long) ?: 0L
@@ -668,13 +889,49 @@ internal class AutoTransitionIntegration(
                                 val oldCover = lastCoverDrawable
                                 val newCover = pendingNewCover
                                 flog("cover: maybeStart true, coverView=${v != null} lastCover=${oldCover != null} pendingNew=${newCover != null}")
-                                if (true) {
+                                if (isIrregularCover(oldCover) || isIrregularCover(newCover) ||
+                                    isIrregularCover(currentCoverDrawable)) {
+                                    flog("cover: 异形封面，跳过溶解等待（只智能过渡）")
+                                    waitingForCover = false
+                                    removeCoverOverlay()
+                                    val pending = pendingNewCover
+                                    if (v != null && pending != null) {
+                                        main.post {
+                                            isSettingCover[v] = true
+                                            v.setImageDrawable(pending)
+                                            isSettingCover[v] = false
+                                            currentCoverDrawable = pending
+                                            pendingNewCover = null
+                                            lastCoverDrawable = null
+                                        }
+                                    }
+                                } else if (true) {
                                     if (v != null && oldCover != null && newCover != null) {
                                         waitingForCover = false
                                         triggerCoverDissolve(v, oldCover, newCover)
                                     } else {
                                         waitingForCover = true
+                                        waitingCoverSinceMs = System.currentTimeMillis()
+                                        val since = waitingCoverSinceMs
                                         flog("cover: crossfade 已开始但封面未切换，等待 setImageDrawable 后补触发")
+                                        // 1.5.1.13: preinstall the old-cover overlay NOW.
+                                        // Log 09:23:36: host cleared the cover to null
+                                        // 70ms before the new cover arrived and only
+                                        // then was the overlay installed, so the cover
+                                        // flashed black for ~4 frames. Cover it from
+                                        // the moment we start waiting instead.
+                                        val waitView = v
+                                        val waitOld = currentCoverDrawable
+                                            ?: waitView?.drawable?.takeUnless { isBlankArtwork(it) }
+                                        if (waitView != null && waitOld != null) {
+                                            lastCoverDrawable = waitOld
+                                            main.post {
+                                                if (waitingForCover && waitingCoverSinceMs == since) {
+                                                    runCatching { ensureCoverOverlay(waitView, waitOld) }
+                                                }
+                                            }
+                                        }
+                                        armCoverWaitTimeout(since)
                                     }
                                 }
                             }
@@ -698,7 +955,11 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(isEnabled, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
-                        if (runtimeEnabled && ListenTogetherManager.shouldSuspendLocalMix()) {
+                        if (runtimeEnabled && (audioSuppressedBySing() ||
+                                ListenTogetherManager.shouldSuspendLocalMix())
+                        ) {
+                            // Align with Sing's own crossfade guard instead of
+                            // fighting it (this hook used to force true).
                             param.result = false
                             return
                         }
@@ -720,7 +981,7 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(isTransData, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled) return
-                        if (!preferAppleCurve()) {
+                        if (audioSuppressedBySing() || !preferAppleCurve()) {
                             param.result = false
                         }
                     }
@@ -741,7 +1002,7 @@ internal class AutoTransitionIntegration(
                 var lastBypassLogMs = 0L
                 val seqHook = object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.throwable != null || !runtimeEnabled || !allowAlbumSequential()) return
+                        if (param.throwable != null || !audioEnabled() || !allowAlbumSequential()) return
                         param.result = false
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (now - lastBypassLogMs > 10_000L) {
@@ -767,7 +1028,7 @@ internal class AutoTransitionIntegration(
                 var lastRepeatLogMs = 0L
                 MediaRuntime.hookMethod(samePeriodMethod, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.throwable != null || !runtimeEnabled || !allowSingleRepeat() ||
+                        if (param.throwable != null || !audioEnabled() || !allowSingleRepeat() ||
                             ListenTogetherManager.shouldSuspendLocalMix()) return
                         param.result = false
                         val now = android.os.SystemClock.elapsedRealtime()
@@ -788,7 +1049,9 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(canFadeMethod, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null) return
-                        if (runtimeEnabled && ListenTogetherManager.shouldSuspendLocalMix()) {
+                        if (runtimeEnabled && (audioSuppressedBySing() ||
+                                ListenTogetherManager.shouldSuspendLocalMix())
+                        ) {
                             param.result = false
                             return
                         }
@@ -808,6 +1071,10 @@ internal class AutoTransitionIntegration(
 
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled || ListenTogetherManager.shouldSuspendLocalMix()) return
+                        if (audioSuppressedBySing()) {
+                            param.result = false
+                            return
+                        }
                         if (param.result != false) return
                         val outHolder = param.args.getOrNull(0)
                         val inHolder = param.args.getOrNull(1)
@@ -848,7 +1115,7 @@ internal class AutoTransitionIntegration(
             if (calcFadeIn != null) {
                 MediaRuntime.hookMethod(calcFadeIn, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.throwable != null || !runtimeEnabled) return
+                        if (param.throwable != null || !audioEnabled()) return
                         if (!crossfadeInProgress) return  // 非 crossfade 期间保持原生曲线
                         val durationMs = (activePlan?.durationSec ?: effectiveFallbackSec()) * 1000L
                         val elapsed = android.os.SystemClock.elapsedRealtime() - crossfadeStartTimeMs
@@ -879,7 +1146,7 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(writeMethod, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         // 快速守卫：crossfade 期间或已分析/已有官方分析时不触碰 AudioTrack 属性，避免实时音频线程阻塞与装箱开销
-                        if (param.throwable != null || !runtimeEnabled || crossfadeInProgress || pcmAnalyzed) return
+                        if (param.throwable != null || !audioEnabled() || crossfadeInProgress || pcmAnalyzed) return
                         if (analysis.hasAppleAnalysis(currentSongId)) return
                         val track = param.thisObject as? android.media.AudioTrack ?: return
                         val buf = param.args[0] as? java.nio.ByteBuffer ?: return
@@ -970,6 +1237,10 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(appleDuration, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled) return
+                        if (audioSuppressedBySing()) {
+                            param.result = 0
+                            return
+                        }
                         // 实时计算，不依赖 activePlan（调用时机可能早于 activePlan 设置）
                         val sec = activePlan?.durationSec
                             ?: TransitionPlanner.plan(analysis.current, analysis.next, defaultDurationSec()).durationSec
@@ -993,6 +1264,14 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(ctxDuration, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled) return
+                        if (audioSuppressedBySing()) {
+                            param.result = 0
+                            if (lastCtxSec != 0) {
+                                lastCtxSec = 0
+                                flog("MediaPlayerContext.getCrossFadeDuration() -> 0 s (Sing 分离中跳过音频过渡)")
+                            }
+                            return
+                        }
                         // 实时计算 plan：从 analysis.current/next 算动态时长，不依赖 activePlan
                         val sec = activePlan?.durationSec
                             ?: TransitionPlanner.plan(analysis.current, analysis.next, defaultDurationSec()).durationSec
@@ -1015,7 +1294,7 @@ internal class AutoTransitionIntegration(
             if (doFadeInMethod != null) {
                 doFadeInHooked = MediaRuntime.hookMethod(doFadeInMethod, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.throwable != null || !runtimeEnabled || !crossfadeInProgress || preferAppleCurve()) return
+                        if (param.throwable != null || !audioEnabled() || !crossfadeInProgress || preferAppleCurve()) return
                         val fc = param.thisObject ?: return
                         val holder = param.args.getOrNull(0) ?: return
                         val elapsedMs = android.os.SystemClock.elapsedRealtime() - crossfadeStartTimeMs
@@ -1033,7 +1312,7 @@ internal class AutoTransitionIntegration(
             if (doFadeOutMethod != null) {
                 doFadeOutHooked = MediaRuntime.hookMethod(doFadeOutMethod, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.throwable != null || !runtimeEnabled || !crossfadeInProgress || preferAppleCurve()) return
+                        if (param.throwable != null || !audioEnabled() || !crossfadeInProgress || preferAppleCurve()) return
                         val fc = param.thisObject ?: return
                         val holder = param.args.getOrNull(0) ?: return
                         val elapsedMs = android.os.SystemClock.elapsedRealtime() - crossfadeStartTimeMs
@@ -1072,7 +1351,7 @@ internal class AutoTransitionIntegration(
                 MediaRuntime.hookMethod(appleDo, object : PluginMethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (doFadeInHooked && doFadeOutHooked) return
-                        if (param.throwable != null || !runtimeEnabled || !crossfadeInProgress || preferAppleCurve()) return
+                        if (param.throwable != null || !audioEnabled() || !crossfadeInProgress || preferAppleCurve()) return
                         val fc = param.thisObject ?: return
                         val phaseName = (readFieldSafe(fc, "fadePhase") as? Enum<*>)?.name
                         if (phaseName != "FADE_OUT" && phaseName != "FADE_IN") return
@@ -1148,9 +1427,23 @@ internal class AutoTransitionIntegration(
                                         flog("cover: 缓存封面 ${w}x$h song=$id")
                                     }
                                 }
-                            } else {
+                            } else if (!isManualSkipOrZeroAuto() && !waitingForCover && !crossfadeInProgress) {
+                                // 1.5.1.13: cache fallback only for a stable
+                                // same-song reopen. Log 09:25-09:29:
+                                // currentSongId stayed "Peace|Elle Coves"
+                                // across frequent manual skips (Sing
+                                // suppression keeps the outgoing holder id),
+                                // so every white placeholder was filled with
+                                // Peace's cover over other tracks' lyrics.
+                                // During a switch, fall through to the
+                                // block-the-clear guard below instead.
                                 val song = currentSongId
                                 val bmp = song?.let { artworkBySong[it] }?.takeUnless { it.isRecycled }
+                                if (bmp != null && hasVideoLayerNear(view)) {
+                                    flog("cover: 视频层存在，白屏占位不使用封面缓存顶替（防静态帧盖视频）")
+                                    param.result = null
+                                    return
+                                }
                                 if (bmp != null && ArtworkCachePolicy.canUseCachedFallback(bmp.width, bmp.height, view.width, view.height)) {
                                     isSettingCover[view] = true
                                     view.setImageBitmap(bmp)
@@ -1165,6 +1458,65 @@ internal class AutoTransitionIntegration(
                             }
                         }
 
+                        // 1.5.1.14: only block the clear while actually
+                        // waiting for a cover / crossfading. .13 also
+                        // blocked on isManualSkipOrZeroAuto(), which is
+                        // true for most of a song (remaining > 15s), so
+                        // collapsing the lyrics page (host rebind clears
+                        // artwork_image, 10:28:13 log) entered a fake
+                        // cover wait, preinstalled overlays repeatedly
+                        // and the 8s timeout then cleared the cover,
+                        // leaving the cover page blank.
+                        // 1.5.1.13: host clears the cover to null/blank at
+                        // track switch, ~70ms before the new cover arrives.
+                        // The cache fallback above only helps when the NEW
+                        // song is already cached (currentSongId has moved
+                        // on), so the clear used to show through as a black
+                        // flash. While waiting for the cover / crossfading,
+                        // block the clear and keep the old cover (overlay
+                        // preinstalled at waiting start) until the real new
+                        // cover is captured below.
+                        if ((newDrawable == null || isBlankArtwork(newDrawable)) &&
+                            (waitingForCover || crossfadeInProgress) &&
+                            !hasVideoLayerNear(view) &&
+                            pendingNewCover == null && coverDissolve == null &&
+                            (currentCoverDrawable != null || lastCoverDrawable != null ||
+                                view.drawable != null)
+                        ) {
+                            val old = lastCoverDrawable ?: currentCoverDrawable ?: view.drawable
+                            if (old != null && !isBlankArtwork(old)) {
+                                lastCoverDrawable = old
+                                coverView = view
+                                ensureCoverOverlay(view, old)
+                            }
+                            if (!waitingForCover) {
+                                waitingForCover = true
+                                waitingCoverSinceMs = System.currentTimeMillis()
+                                armCoverWaitTimeout(waitingCoverSinceMs)
+                            }
+                            flog("cover: 过渡等待期拦截宿主置空封面（防黑闪）")
+                            param.result = null
+                            return
+                        }
+
+                        // 1.5.1.15: same-song rebind clear (collapsing
+                        // lyrics, 11:04 Save Myself blank cover): host
+                        // sets null outside any transition and may not
+                        // set a cover again for seconds. Keep the cover
+                        // already on the view; a real new cover set
+                        // afterwards still proceeds normally. No fake
+                        // waiting state is entered (the .13 failure).
+                        if ((newDrawable == null || isBlankArtwork(newDrawable)) &&
+                            !waitingForCover && !crossfadeInProgress &&
+                            pendingNewCover == null && coverDissolve == null &&
+                            view.drawable != null && !isBlankArtwork(view.drawable) &&
+                            !hasVideoLayerNear(view)
+                        ) {
+                            flog("cover: 同歌 rebind 置空，保留现封面（防空白）")
+                            param.result = null
+                            return
+                        }
+
                         if (newDrawable != null && isManualSkipOrZeroAuto() &&
                             (coverDissolve != null || coverRegional != null || coverOverlayView != null || pendingNewCover != null || AutoTransitionProgressBar.isTransitionActive())
                         ) {
@@ -1176,11 +1528,33 @@ internal class AutoTransitionIntegration(
                             return
                         }
 
+                        // 过渡已捕获首张新图/溶解进行中时，后到封面（通常是高清图）记录为最新图，
+                        // 阻止宿主直接设置（叠层下保持旧图），动画结束回写最新图而非首张模糊/白图。
+                        if (newDrawable != null && recordLatestCoverDuringTransition(view, newDrawable)) {
+                            param.result = null
+                            return
+                        }
+
                         // 关键：封面溶解动画进行中（coverDissolve != null）时，阻止引擎的 setImageDrawable 调用
                         // 否则引擎会在 crossfade 期间再次设置封面，把我们的 DissolveDrawable 替换掉，动画被打断
                         if (coverDissolve != null) {
                             flog("cover: 动画进行中，阻止 setImageDrawable 调用")
                             param.result = null
+                            return
+                        }
+
+                        // 异形封面：不扣新封面等溶解，直接切下一首封面
+                        // （智能音频过渡照常）。否则跳过溶解后旧封面滞留。
+                        if (newDrawable != null && newDrawable !is android.graphics.drawable.LayerDrawable &&
+                            !isBlankArtwork(newDrawable) &&
+                            (isIrregularCover(currentCoverDrawable) || isIrregularCover(newDrawable) ||
+                                isIrregularCover(view.drawable))) {
+                            flog("cover: 异形封面，直接切换新封面（不溶解，只智能过渡）")
+                            removeCoverOverlay()
+                            pendingNewCover = null
+                            lastCoverDrawable = null
+                            waitingForCover = false
+                            currentCoverDrawable = newDrawable.constantState?.newDrawable()?.mutate() ?: newDrawable
                             return
                         }
 
@@ -1208,14 +1582,16 @@ internal class AutoTransitionIntegration(
                                 coverHoldRunnable?.let { coverHoldHandler.removeCallbacks(it) }
                                 // 超时兜底：如果 8 秒内 crossfade 还没开始，就允许显示新封面（避免一直停在旧封面）
                                 val holdView = view
-                                val holdNew = pendingNewCover
                                 val runnable = Runnable {
                                     runCatching {
-                                        if (coverDissolve == null && !crossfadeInProgress && pendingNewCover === holdNew) {
-                                            flog("cover: 超时兜底，允许显示新封面")
+                                        // pendingNewCover 可能已被后到的高清图更新，超时显示最新图，
+                                        // 不能再用捕获时的旧引用做 identity 判断（否则永不触发）。
+                                        val latest = pendingNewCover
+                                        if (coverDissolve == null && coverRegional == null && !crossfadeInProgress && latest != null) {
+                                            flog("cover: 超时兜底，允许显示新封面（最新图）")
                                             isSettingCover[holdView] = true
-                                            holdView.setImageDrawable(holdNew)
-                                            currentCoverDrawable = holdNew
+                                            holdView.setImageDrawable(latest)
+                                            currentCoverDrawable = latest
                                             isSettingCover[holdView] = false
                                             pendingNewCover = null
                                             lastCoverDrawable = null
@@ -1290,11 +1666,53 @@ internal class AutoTransitionIntegration(
                             if (view.id == android.view.View.NO_ID) return
                             val targetId = resolveTargetImageId(view)
                             if (targetId == 0 || view.id != targetId) return
-                            val bitmap = param.args[0] as? android.graphics.Bitmap ?: return
                             if (view.width < 120 || view.height < 120) return
                             if (isSettingCover[view] == true || coverDissolve != null) return
-                            val previous = view.drawable ?: return
+                            val bitmap = param.args[0] as? android.graphics.Bitmap
+                            // 1.5.1.13: same black-flash guard as
+                            // setImageDrawable: a null/blank bitmap during
+                            // the cover wait must not clear the old cover,
+                            // and must not be captured as the "new" cover
+                            // to dissolve to.
+                            if ((bitmap == null || isBlankBitmap(bitmap)) &&
+                                (waitingForCover || crossfadeInProgress || pendingNewCover != null) &&
+                                !hasVideoLayerNear(view)
+                            ) {
+                                val old = lastCoverDrawable ?: currentCoverDrawable ?: view.drawable
+                                if (old != null && !isBlankArtwork(old)) {
+                                    lastCoverDrawable = old
+                                    coverView = view
+                                    ensureCoverOverlay(view, old)
+                                }
+                                flog("cover: 过渡等待期拦截空白 bitmap（防黑闪）")
+                                param.result = null
+                                return
+                            }
+                            if (bitmap == null) {
+                                // 1.5.1.15: same rebind-clear guard.
+                                if (!waitingForCover && !crossfadeInProgress &&
+                                    pendingNewCover == null &&
+                                    view.drawable != null && !isBlankArtwork(view.drawable) &&
+                                    !hasVideoLayerNear(view)
+                                ) {
+                                    flog("cover: 同歌 rebind 空 bitmap，保留现封面（防空白）")
+                                    param.result = null
+                                }
+                                return
+                            }
                             val incoming = android.graphics.drawable.BitmapDrawable(view.resources, bitmap)
+                            // 过渡进行中后到的高清图：记录为最新图，不要当成又一次切歌重新捕获，
+                            // 否则溶解结束仍回写首张模糊/白图，这张高清图被 param.result 吞掉。
+                            if ((pendingNewCover != null || coverRegional != null) && !isManualSkipOrZeroAuto()) {
+                                if (!isBlankBitmap(bitmap)) {
+                                    recordLatestCoverDuringTransition(view, incoming)
+                                } else {
+                                    flog("cover: 过渡期间到达空白 bitmap，保留已捕获封面")
+                                }
+                                param.result = null
+                                return
+                            }
+                            val previous = view.drawable ?: return
                             if (isManualSkipOrZeroAuto()) {
                                 if (coverRegional != null || coverOverlayView != null || pendingNewCover != null || AutoTransitionProgressBar.isTransitionActive()) {
                                     finalizeCoverTransition()
@@ -1381,6 +1799,7 @@ internal class AutoTransitionIntegration(
         fadeInHolder: Any?,
         rendererPosUs: Long,
     ): Boolean {
+        if (audioSuppressedBySing()) return false
         if (fadeOutHolder == null || fadeInHolder == null) return false
         val phaseObj = readFieldSafe(fc, "fadePhase") ?: return false
         if ((phaseObj as? Enum<*>)?.name != "IDLE") return false
@@ -1420,6 +1839,9 @@ internal class AutoTransitionIntegration(
             ?.firstOrNull { (it as? Enum<*>)?.name == "FADE_OUT" } ?: return false
 
         crossfadeInProgress = true
+        transitionFadeControl = fc
+        transitionOutHolder = fadeOutHolder
+        transitionInHolder = fadeInHolder
         crossfadeStartTimeMs = android.os.SystemClock.elapsedRealtime()
         activeFadeDurationMs = (actualSec * 1000L).coerceAtLeast(800L)
 
@@ -1508,15 +1930,18 @@ internal class AutoTransitionIntegration(
 
     /** 接管时保存原生状态与时长，关闭或让位时恢复。 */
     private fun armNativeCrossfadeEngineIfNeeded() {
-        if (hostMixActive || !runtimeEnabled) return
+        if (hostMixActive || !runtimeEnabled || audioSuppressedBySing()) return
         synchronized(stateLock) {
             if (crossfadeStateApplied) return
             val holder = exoMediaPlayer ?: return
             val setter = setCrossFadeStateMethod ?: return
             crossfadeStateApplied = true
-            previousFadeState = runCatching { holder.javaClass.getMethod("getCrossFadeState").invoke(holder) as Int }
-                .getOrDefault(previousFadeState)
-            previousFadeDuration = runCatching { holder.javaClass.getMethod("getCrossFadeDuration").invoke(holder) as Int }.getOrNull()
+            if (!singDisarmedNative) {
+                previousFadeState = runCatching { holder.javaClass.getMethod("getCrossFadeState").invoke(holder) as Int }
+                    .getOrDefault(previousFadeState)
+                previousFadeDuration = runCatching { holder.javaClass.getMethod("getCrossFadeDuration").invoke(holder) as Int }.getOrNull()
+            }
+            singDisarmedNative = false
             val armed = runCatching {
                 ownStateCall.set(true)
                 try {
@@ -1539,6 +1964,7 @@ internal class AutoTransitionIntegration(
      * 设置原生引擎的 crossfade 时长（秒）——仅启动时调用（此时无 crossfade 在进行）。
      */
     private fun applyCrossfadeDuration(sec: Int) {
+        if (audioSuppressedBySing()) return
         val holder = exoMediaPlayer ?: return
         runCatching {
             setCrossFadeDurationMethod?.invoke(holder, sec)
@@ -1619,16 +2045,113 @@ internal class AutoTransitionIntegration(
         coverHoldHandler.postDelayed(r, delayMs)
     }
 
+    /** 1.5.1.13: if no new cover ever arrives (no-artwork track), do not
+     * hold the old cover forever: after 8s still waiting with nothing
+     * captured and no crossfade running, drop the overlay and let the
+     * host blank show. */
+    private fun armCoverWaitTimeout(since: Long) {
+        coverHoldHandler.postDelayed({
+            if (waitingForCover && waitingCoverSinceMs == since &&
+                !crossfadeInProgress &&
+                pendingNewCover == null && coverDissolve == null &&
+                coverRegional == null
+            ) {
+                flog("cover: waitingForCover 超时无新封面，撤防闪 overlay")
+                waitingForCover = false
+                coverOverlayView?.let { ov ->
+                    ov.animate().cancel()
+                    (ov.parent as? android.view.ViewGroup)?.removeView(ov)
+                }
+                coverOverlayView = null
+                val cv = coverView
+                // 1.5.1.14: never clear a known cover on timeout. The
+                // wait can be entered by a page-switch rebind of the
+                // SAME song (10:28 log); clearing here left the cover
+                // page blank with no host re-set coming. Restore the
+                // last/current cover; only a genuinely coverless
+                // track (nothing known) stays blank.
+                val known = lastCoverDrawable ?: currentCoverDrawable
+                lastCoverDrawable = null
+                if (cv != null && known != null && !isBlankArtwork(known) &&
+                    !hasVideoLayerNear(cv)) {
+                    isSettingCover[cv] = true
+                    cv.setImageDrawable(known)
+                    isSettingCover[cv] = false
+                    currentCoverDrawable = known
+                    flog("cover: waitingForCover 超时，恢复已知封面（不置空）")
+                }
+            }
+        }, 8000L)
+    }
+
+
+    // 1.5.1.16: motion artwork / MV cover guard. While a sibling
+    // TextureView/SurfaceView video layer is visible near the cover,
+    // the host legitimately hides/clears the static artwork_image.
+    // Retaining the static cover (same-song rebind guard), topping a
+    // white placeholder from cache with VISIBLE+alpha=1, or preinstalling
+    // the old-cover overlay can leave a static frame over the video
+    // (cardigan MV portrait, 2026-12-23). With a video layer present:
+    // do not intercept the host clear, do not cache-top, no overlay.
+    private fun hasVideoLayerNear(view: android.view.View): Boolean {
+        return runCatching {
+            var node: android.view.View = view
+            repeat(4) {
+                val parent = node.parent as? android.view.ViewGroup ?: return@runCatching false
+                for (i in 0 until parent.childCount) {
+                    if (isVideoLayer(parent.getChildAt(i), 2)) return@runCatching true
+                }
+                node = parent
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    private fun isVideoLayer(v: android.view.View?, depth: Int): Boolean {
+        if (v == null || v.visibility != android.view.View.VISIBLE || v.alpha < 0.05f) return false
+        if (v is android.view.TextureView || v is android.view.SurfaceView) return true
+        val name = v.javaClass.name
+        if (name.contains("Video") && (name.contains("View") || name.contains("Surface"))) return true
+        if (depth > 0 && v is android.view.ViewGroup) {
+            for (i in 0 until v.childCount) {
+                if (isVideoLayer(v.getChildAt(i), depth - 1)) return true
+            }
+        }
+        return false
+    }
+
+    private fun removeCoverOverlay() {
+        coverOverlayView?.let { ov ->
+            ov.animate().cancel()
+            (ov.parent as? android.view.ViewGroup)?.removeView(ov)
+        }
+        coverOverlayView = null
+    }
+
     private fun ensureCoverOverlay(view: android.widget.ImageView, oldCover: android.graphics.drawable.Drawable): android.widget.ImageView? {
+        if (hasVideoLayerNear(view)) {
+            flog("cover: 视频层存在，跳过 old-cover overlay（防静态帧盖视频）")
+            removeCoverOverlay()
+            return null
+        }
         val w = view.width
         val h = view.height
         if (w < 120 || h < 120) return null
         val existing = coverOverlayView
         if (existing != null && existing.parent != null) {
             if (existing.width == w && existing.height == h) return existing
-            existing.animate().cancel()
-            (existing.parent as? android.view.ViewGroup)?.removeView(existing)
-            coverOverlayView = null
+            // 1.5.1.14: artwork size animates during lyrics
+            // expand/collapse; resize/reposition the overlay in
+            // place instead of remove/re-add every rebind (10:28:13
+            // log: six preinstalls in 350ms), which churned the
+            // cover container layout mid-transition.
+            val lp = existing.layoutParams
+            if (lp != null && (lp.width != w || lp.height != h)) {
+                lp.width = w; lp.height = h; existing.layoutParams = lp
+            }
+            existing.x = view.left.toFloat()
+            existing.y = view.top.toFloat()
+            return existing
         }
         val parent = view.parent as? android.view.ViewGroup ?: return null
         val (bmpW, bmpH) = ArtworkCachePolicy.targetRasterSize(w, h, oldCover.intrinsicWidth, oldCover.intrinsicHeight)
@@ -1657,9 +2180,76 @@ internal class AutoTransitionIntegration(
         return d.intrinsicWidth <= 1 && d.intrinsicHeight <= 1
     }
 
-    private fun triggerCoverDissolve(view: android.widget.ImageView, oldCover: android.graphics.drawable.Drawable, newCover: android.graphics.drawable.Drawable) {
+    /**
+     * 封面过渡已捕获首张新图（pendingNewCover）或溶解动画进行中时，宿主还会再设置封面：
+     * 高清图往往比缓存的模糊小图/白色占位晚到。旧逻辑不记录这次到达，动画结束时把
+     * 最初捕获的模糊/白图写回，覆盖中途到达的高清图且宿主不再重设，封面一直模糊。
+     * 这里把 pendingNewCover 始终更新为最新到达的非空白封面，并同步溶解中的新图；
+     * 动画结束与 finalize 都回写 pendingNewCover，即最新图。返回 true 表示已接管，
+     * 调用方应阻止宿主本次设置（叠层动画期间宿主视图保持旧图）。
+     */
+    private fun recordLatestCoverDuringTransition(
+        view: android.widget.ImageView,
+        drawable: android.graphics.drawable.Drawable,
+    ): Boolean {
+        if (pendingNewCover == null && coverRegional == null) return false
+        if (isBlankArtwork(drawable)) {
+            flog("cover: 过渡期间到达空白占位，保留已捕获封面")
+            return true
+        }
+        val copy = drawable.constantState?.newDrawable()?.mutate() ?: drawable
+        pendingNewCover = copy
+        coverView = view
+        val regional = coverRegional
+        if (regional != null && view.width > 0 && view.height > 0) {
+            runCatching {
+                val bmp = drawableToBitmap(copy, view.width, view.height)
+                regional.updateNewBitmap(bmp)
+                lastCoverBitmap = bmp
+            }
+        }
+        flog("cover: 过渡期间记录最新封面 ${drawable.javaClass.simpleName} ${drawable.intrinsicWidth}x${drawable.intrinsicHeight}")
+        return true
+    }
+
+    /** Irregular (non-square) artwork: dissolve overlay is square-slot
+     *  geometry and leaves the next cover blank after an irregular track
+     *  (2026-12-29 Daymarks). Skip dissolve, smart audio transition only. */
+    private fun isIrregularCover(drawable: android.graphics.drawable.Drawable?): Boolean {
+        val w = drawable?.intrinsicWidth ?: return false
+        val h = drawable.intrinsicHeight
+        if (w <= 0 || h <= 0) return false
+        return kotlin.math.abs(w.toFloat() / h.toFloat() - 1f) > 0.05f
+    }
+
+    private fun triggerCoverDissolve(view: android.widget.ImageView, oldCover: android.graphics.drawable.Drawable, capturedNewCover: android.graphics.drawable.Drawable) {
         runCatching {
             if (coverRegional != null) return@runCatching
+            if (isIrregularCover(oldCover) || isIrregularCover(capturedNewCover) ||
+                isIrregularCover(pendingNewCover)) {
+                flog("cover: 异形封面，跳过溶解过渡（只智能过渡）")
+                removeCoverOverlay()
+                val newCover = pendingNewCover ?: capturedNewCover
+                isSettingCover[view] = true
+                view.setImageDrawable(newCover)
+                isSettingCover[view] = false
+                currentCoverDrawable = newCover.constantState?.newDrawable()?.mutate() ?: newCover
+                pendingNewCover = null
+                lastCoverDrawable = null
+                waitingForCover = false
+                return@runCatching
+            }
+            // 捕获后、动画启动前高清图可能已到达并更新 pendingNewCover，溶解目标用最新图。
+            val newCover = pendingNewCover ?: capturedNewCover
+            if (hasVideoLayerNear(view)) {
+                flog("cover: 视频层存在，跳过封面溶解（防静态帧盖视频）")
+                removeCoverOverlay()
+                currentCoverDrawable = newCover.constantState?.newDrawable()?.mutate() ?: newCover
+                pendingNewCover = null
+                lastCoverDrawable = null
+                waitingForCover = false
+                return@runCatching
+            }
             val w = view.width
             val h = view.height
             if (w < 120 || h < 120) {
@@ -1712,19 +2302,27 @@ internal class AutoTransitionIntegration(
                 addListener(object : android.animation.AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: android.animation.Animator) {
                         runCatching {
+                            // 已被 finalize 收尾（coverRegional 已置空并回写最新图）时，
+                            // cancel 触发的 end 不能再把捕获的旧图写回。
+                            if (coverRegional !== dissolve) return@runCatching
                             coverOverlayView?.let { ov ->
                                 ov.animate().cancel()
                                 (ov.parent as? android.view.ViewGroup)?.removeView(ov)
                             }
                             coverOverlayView = null
+                            // 回写动画期间最新到达的封面（高清图），而不是最初捕获的模糊/白图。
+                            val latest = pendingNewCover ?: newCover
+                            val latestBitmap = if (latest === newCover) newBitmap
+                                else runCatching { drawableToBitmap(latest, w, h) }.getOrDefault(newBitmap)
+                            val finalCover = if (isBlankBitmap(latestBitmap) && !isBlankBitmap(newBitmap)) newCover else latest
                             isSettingCover[view] = true
-                            if (isBlankBitmap(newBitmap)) {
+                            if (isBlankBitmap(latestBitmap) && isBlankBitmap(newBitmap)) {
                                 flog("cover: 新封面仍是空白占位，先保留旧封面")
                             } else {
-                                view.setImageDrawable(newCover)
+                                view.setImageDrawable(finalCover)
                             }
                             isSettingCover[view] = false
-                            currentCoverDrawable = newCover.constantState?.newDrawable()?.mutate() ?: newCover
+                            currentCoverDrawable = finalCover.constantState?.newDrawable()?.mutate() ?: finalCover
                             if (coverRegional === dissolve) coverRegional = null
                             if (!crossfadeInProgress) {
                                 pendingNewCover = null
@@ -1834,6 +2432,8 @@ internal class AutoTransitionIntegration(
 
     private fun startActualTransitionLog(fadeControl: Any?, outHolder: Any?, inHolder: Any?, plan: TransitionPlan?) {
         transitionFadeControl = fadeControl
+        transitionOutHolder = outHolder
+        transitionInHolder = inHolder
         transitionStartedMs = android.os.SystemClock.elapsedRealtime()
         transitionModeName = plan?.mode?.name ?: "?"
         transitionPlannedSec = plan?.durationSec ?: 0
@@ -1883,6 +2483,8 @@ internal class AutoTransitionIntegration(
         setFloatField(transitionFadeControl, "fadeInLevel", 1f)
         setFloatField(transitionFadeControl, "fadeOutLevel", 0f)
         transitionFadeControl = null
+        transitionOutHolder = null
+        transitionInHolder = null
         transitionStartedMs = 0L
         introSkipApplied = false
     }
@@ -1909,6 +2511,23 @@ internal class AutoTransitionIntegration(
             main.post { finalizeCoverTransition() }
             return
         }
+        // 1.5.1.20: timeout finalize must not clear the transition
+        // (and the separation-enable gate) while the actual host fade
+        // is still within its planned window; reschedule for the
+        // remainder instead. Real end paths clear transitionStartedMs
+        // via endActualTransitionLog() before calling this.
+        if (crossfadeInProgress && transitionStartedMs > 0L) {
+            val elapsedMs = android.os.SystemClock.elapsedRealtime() - transitionStartedMs
+            if (SingTransitionPolicy.shouldDeferTransitionFinalize(elapsedMs, transitionPlannedSec)) {
+                val deferMs = (transitionPlannedSec * 1000L + 500L - elapsedMs).coerceAtLeast(250L)
+                flog("cover: finalizeCoverTransition deferred ${deferMs}ms (actual fade still running elapsed=${elapsedMs}ms planned=${transitionPlannedSec}s)")
+                transitionEndRunnable?.let { coverHoldHandler.removeCallbacks(it) }
+                val endRunnable = Runnable { finalizeCoverTransition() }
+                transitionEndRunnable = endRunnable
+                coverHoldHandler.postDelayed(endRunnable, deferMs)
+                return
+            }
+        }
         runCatching {
             val wasActive = crossfadeInProgress ||
                 coverDissolve != null ||
@@ -1931,14 +2550,17 @@ internal class AutoTransitionIntegration(
             transitionEndRunnable = null
             visualFinalizeRunnable?.let { coverHoldHandler.removeCallbacks(it) }
             visualFinalizeRunnable = null
-            coverRegionalAnimator?.cancel()
+            // 先置空 coverRegional 再 cancel：animator 的 onAnimationEnd 据此识别
+            // 已被 finalize 收尾，不再回写捕获图；最终封面由下面统一写 pendingNewCover（最新图）。
+            val regionalAnimator = coverRegionalAnimator
             coverRegionalAnimator = null
+            coverRegional = null
+            regionalAnimator?.cancel()
             coverOverlayView?.let { ov ->
                 ov.animate().cancel()
                 (ov.parent as? android.view.ViewGroup)?.removeView(ov)
             }
             coverOverlayView = null
-            coverRegional = null
             coverOverlayAnimator?.cancel()
             coverOverlayAnimator = null
             coverOverlay?.let { overlay -> (overlay.parent as? android.view.ViewGroup)?.removeView(overlay) }
@@ -1954,7 +2576,7 @@ internal class AutoTransitionIntegration(
                 isSettingCover[v] = false
             } else {
                 val newCover = pendingNewCover
-                if (v != null && newCover != null) {
+                if (v != null && newCover != null && !isBlankArtwork(newCover)) {
                     isSettingCover[v] = true
                     v.setImageDrawable(newCover)
                     currentCoverDrawable = newCover.constantState?.newDrawable()?.mutate() ?: newCover

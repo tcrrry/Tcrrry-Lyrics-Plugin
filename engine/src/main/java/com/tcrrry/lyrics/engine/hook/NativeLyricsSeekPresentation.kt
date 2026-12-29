@@ -12,11 +12,28 @@ import android.os.SystemClock
  */
 internal class NativeLyricsSeekPresentation private constructor(private val type: Class<*>) : AutoCloseable {
     private fun field(name: String) = type.lyricsDeclaredField(name).apply { isAccessible = true }
-    private val adapter = field("p0")
-    private val karaoke = type.classLoader!!.lyricsClass("com.apple.android.music.player.A")
+    private fun fieldOrNull(name: String) = runCatching { field(name) }.getOrNull()
+    // 1635: adapter moved p0 ([I array) -> i0 (kka, superclass gkl owns
+    // O/v/w/y and the payload-key enum gkl$a); player.A no longer exists.
+    // Accept a field only when its type actually exposes the O update.
+    private val adapter = listOfNotNull(fieldOrNull("p0"), fieldOrNull("i0"))
+        .first { candidate ->
+            runCatching {
+                candidate.type.getMethod("O", List::class.java, Int::class.javaPrimitiveType,
+                    java.lang.reflect.Array.newInstance(Pair::class.java, 0).javaClass)
+            }.isSuccess
+        }
+    private val karaoke: Class<*> = runCatching {
+        type.classLoader!!.lyricsClass("com.apple.android.music.player.A")
+    }.getOrNull()?.takeIf { it.isAssignableFrom(adapter.type) }
+        ?: generateSequence(adapter.type as Class<*>?) { it.superclass }
+            .first { candidate ->
+                runCatching { type.classLoader!!.loadClass(candidate.name + "\$a")
+                    .getField("WORD_HIGHLIGHT_IDS") }.isSuccess
+            }
     private val update = adapter.type.lyricsMethod("O", List::class.java, Int::class.javaPrimitiveType,
         java.lang.reflect.Array.newInstance(Pair::class.java, 0).javaClass)
-    private val keyType = type.classLoader!!.loadClass(adapter.type.name + "\$a")
+    private val keyType = type.classLoader!!.loadClass(karaoke.name + "\$a")
     private fun key(name: String) = keyType.getField(name).get(null)
     private val words = key("WORD_HIGHLIGHT_IDS")
     private val background = key("BG_WORD_HIGHLIGHT_IDS")
@@ -36,7 +53,13 @@ internal class NativeLyricsSeekPresentation private constructor(private val type
     internal var mediaPosition: (() -> Long?)? = null
 
     init {
-        val implementation = runCatching { karaoke.lyricsMethod("O", *update.parameterTypes) }.getOrDefault(update)
+        // 1635: karaoke resolves to abstract gkl (O abstract, cannot hook);
+        // concrete adapter kka declares O itself. Hook the declared concrete
+        // implementation, never the abstract superclass method.
+        val implementation = listOf(adapter.type, karaoke).firstNotNullOfOrNull { cls ->
+            runCatching { cls.getDeclaredMethod("O", *update.parameterTypes) }
+                .getOrNull()?.takeIf { !java.lang.reflect.Modifier.isAbstract(it.modifiers) }
+        } ?: update
         ModernXposedRuntime.hookMethod(implementation, object : ModernMethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (param.thisObject !== active.get() || owned.get() != 0) return

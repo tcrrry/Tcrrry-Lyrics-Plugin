@@ -40,6 +40,7 @@ data class SingUiState @JvmOverloads constructor(
     val runtimeDiagnostics: String = "",
     val isBenchmarking: Boolean = false,
     val benchmarkSummary: String = "",
+    val separationPending: Boolean = false,
     val autoDisabledByConflict: Boolean = false,
     val conflictReason: String = "",
     val monitor: SingMonitorSnapshot = SingMonitorSnapshot()
@@ -114,7 +115,11 @@ internal class SingController(
     @Volatile private var moduleEnabled = false
     @Volatile private var config: SingConfig = loadInitialConfig()
     @Volatile private var separationActive = false
+    /** User asked to enable separation while the engine was still loading. */
+    @Volatile private var pendingSeparationEnable = false
     @Volatile private var engineLoading = false
+    /** Identity of the in-flight backend init, for deduping repeat schedule calls. */
+    @Volatile private var initInFlightKey: String? = null
     @Volatile private var downloadProgress: SingDownloadProgress? = null
     @Volatile private var isDownloading = false
     @Volatile private var isCheckingCatalog = false
@@ -163,7 +168,8 @@ internal class SingController(
             isTwoWaySlider = { config.twoWaySlider },
             onExternalConflictDetected = { autoDisableDueToConflict() },
             currentAccompanimentVolume = { config.accompanimentVolume },
-            onNativeSliderDragFinished = { flushPendingConfigPersist(sync = false) }
+            onNativeSliderDragFinished = { flushPendingConfigPersist(sync = false) },
+            currentSeparationActive = { separationActive || pendingSeparationEnable }
         )
         hooks.install()
         pipelineHooks = hooks
@@ -174,14 +180,18 @@ internal class SingController(
             autoDisableDueToConflict()
         }
 
-        // Warm up backend asynchronously ONLY if a verified model is already present locally
-        // and the previous process did not crash natively while loading Sing.
+        // Warm up backend asynchronously ONLY if a model file is already present
+        // locally and the previous process did not crash natively while loading
+        // Sing. Quick size check only: full SHA-256 runs on the init executor,
+        // never on the caller's (often main) thread.
         if (nativeInitLockFile.isFile) {
             val crashedModel = runCatching { nativeInitLockFile.readText().trim() }.getOrDefault("")
             runCatching { nativeInitLockFile.delete() }
             lastError = "上次加载人声分离引擎${if (crashedModel.isNotBlank()) "（$crashedModel）" else ""}发生底层异常退出，已暂停启动自动加载以防止闪退；请在设置中重新下载或手动重试"
             runtime.log("Sing 检测到上次原生加载崩溃锁，已跳过本次启动自动预加载: $crashedModel", null)
-        } else if (resolveConfiguredVersion(config)?.let { modelManager.isReady(it.second) } == true) {
+        } else if (resolveConfiguredVersion(config)?.let {
+                modelManager.quickIntegrityCheck(it.second) == SingModelIntegrity.READY
+            } == true) {
             scheduleBackendInit()
         }
         publishState()
@@ -191,9 +201,11 @@ internal class SingController(
     @Synchronized
     fun stop() {
         flushPendingConfigPersist(sync = true)
+        pendingSeparationEnable = false
         if (!moduleEnabled && pipelineHooks == null && !separationActive) return
         moduleEnabled = false
         initGeneration.incrementAndGet()
+        initInFlightKey = null
         engineLoading = false
         conflictWatcher?.let { runCatching { it.close() } }
         conflictWatcher = null
@@ -223,7 +235,9 @@ internal class SingController(
             if (closed) return
             val wasEnabled = moduleEnabled || pipelineHooks != null || separationActive
             moduleEnabled = false
+            pendingSeparationEnable = false
             initGeneration.incrementAndGet()
+            initInFlightKey = null
             engineLoading = false
             conflictWatcher?.let { runCatching { it.close() } }
             conflictWatcher = null
@@ -287,6 +301,7 @@ internal class SingController(
         runtimeDiagnostics = if (separationActive) audioProcessor.runtimeDiagnosticsSummary() else "",
         isBenchmarking = isBenchmarking,
         benchmarkSummary = benchmarkSummary,
+        separationPending = pendingSeparationEnable,
         autoDisabledByConflict = autoDisabledByConflict,
         conflictReason = conflictReason,
         monitor = audioProcessor.monitorSnapshot()
@@ -365,8 +380,12 @@ internal class SingController(
     fun setStemVolumes(vocal: Float, accompaniment: Float) {
         val v = SingConfig.clampGain(vocal)
         val a = SingConfig.clampGain(accompaniment)
-        audioProcessor.vocalVolume = v
-        audioProcessor.accompanimentVolume = a
+        runtime.log(
+            "Sing preset/volume press vocal=$v accompaniment=$a active=$separationActive " +
+                "engineReady=${audioProcessor.isEngineReady} t=${System.currentTimeMillis()}",
+            null
+        )
+        audioProcessor.setVolumes(v, a)
         val next = config.copy(vocalVolume = v, accompanimentVolume = a)
         config = next
         persistDebounced(next)
@@ -375,8 +394,16 @@ internal class SingController(
     }
 
     fun toggleSeparationFromUi(enable: Boolean): String {
+        runtime.log(
+            "Sing separation button press enable=$enable active=$separationActive " +
+                "pending=$pendingSeparationEnable engineReady=${audioProcessor.isEngineReady} " +
+                "engineLoading=$engineLoading t=${System.currentTimeMillis()}",
+            null
+        )
         val ok = handleSeparationToggle(enable, fromHost = false)
-        if (ok) {
+        // Pending enable: host mode/seek sync happens when the engine actually
+        // activates (see scheduleBackendInit), not while it is still loading.
+        if (ok && (!enable || separationActive)) {
             pipelineHooks?.notifyHostSeparationState(enable)
         }
         return if (ok) lastMessage else lastError.ifBlank { "无法切换人声分离状态" }
@@ -394,14 +421,51 @@ internal class SingController(
             return false
         }
         if (!enable) {
+            val wasPending = pendingSeparationEnable
+            pendingSeparationEnable = false
             if (!separationActive && !audioProcessor.isEnabled) {
+                lastError = ""
+                lastMessage = if (wasPending) {
+                    "已取消自动开启人声分离"
+                } else {
+                    "人声分离已关闭"
+                }
+                publishState()
                 return true
             }
             deactivateSeparationInternal(reason = "已关闭人声分离，恢复原生播放链路", immediateBadgeRestore = false)
             return true
         }
         if (separationActive && audioProcessor.isEnabled) {
+            lastError = ""
+            publishState()
             return true
+        }
+        if (pendingSeparationEnable && engineLoading) {
+            // Already queued: keep the original request, do not re-hash/re-init.
+            lastError = ""
+            publishState()
+            return true
+        }
+        // 1.5.1.19: no fresh enable while the smart audio transition
+        // is running (mic tap, settings switch and mixer pill all
+        // funnel through here). Returning false keeps every visual
+        // state unlit: the mic optimistic toggle only applies on
+        // accept, the host setMode/setVocalAttenuationMode hooks
+        // swallow the mode change, and the settings/mixer UI settles
+        // back from publishState. Already-active / drain-exit /
+        // pending separation is handled above and never reaches here,
+        // so separation that entered the transition already on keeps
+        // suppressing it as before. Tap again after the transition
+        // ends to enable normally.
+        if (AutoTransitionGate.shouldBlockSeparationEnable(
+                enable = true,
+                alreadyActive = separationActive || pendingSeparationEnable ||
+                    audioProcessor.isEnabled,
+                transitionActive = AutoTransitionGate.isTransitionActive(),
+            )
+        ) {
+            return blockEnableDuringTransition(fromHost)
         }
 
         val resolved = resolveConfiguredVersion(config)
@@ -413,7 +477,8 @@ internal class SingController(
         }
         val (model, version) = resolved
         if (!audioProcessor.isEngineReady) {
-            val integrity = modelManager.checkIntegrity(version)
+            // Quick existence/size check only; SHA-256 runs on the init executor.
+            val integrity = modelManager.quickIntegrityCheck(version)
             if (integrity != SingModelIntegrity.READY) {
                 lastError = when (integrity) {
                     SingModelIntegrity.MISSING -> "模型 ${model.name} 尚未下载，请先在模型管理中下载"
@@ -425,17 +490,60 @@ internal class SingController(
                 publishState()
                 return false
             }
+            // Model present but engine not ready: accept the tap now and activate
+            // automatically once init succeeds instead of failing with "retry later".
+            pendingSeparationEnable = true
+            lastError = ""
             scheduleBackendInit()
-            lastError = "正在加载模型 ${model.name}，请稍候数秒后重试"
-            showToast(lastError)
+            if (audioProcessor.isEngineReady) {
+                // Init finished synchronously-fast / was already ready after all.
+                pendingSeparationEnable = false
+                activateSeparationInternal()
+                return true
+            }
+            lastMessage = "正在加载模型 ${model.name}，加载完成后将自动开启人声分离"
+            if (fromHost) showToast(lastMessage)
             publishState()
-            return false
+            return true
         }
 
+        pendingSeparationEnable = false
+        activateSeparationInternal()
+        return true
+    }
+
+    /**
+     * 1.5.1.19: reject a fresh enable during a smart transition.
+     * Feedback: toast (host mic path; settings/mixer toast the
+     * returned message themselves), a brief 智能混音 pill flash via
+     * the gate listener, and a diagnostic log line. No pending flag
+     * is left behind, so nothing auto-enables when the transition
+     * ends; the user taps again. Caller must hold the monitor.
+     */
+    private fun blockEnableDuringTransition(fromHost: Boolean): Boolean {
+        pendingSeparationEnable = false
+        lastError = AutoTransitionGate.BLOCKED_MESSAGE
+        val pillFlashed = AutoTransitionGate.notifyEnableBlocked()
+        runtime.log(
+            "Sing enable blocked: auto-transition in progress fromHost=$fromHost " +
+                "pillFlash=$pillFlashed t=${System.currentTimeMillis()}",
+            null
+        )
+        runCatching {
+            com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing(
+                "Sing enable blocked during auto-transition fromHost=$fromHost pillFlash=$pillFlashed t=${System.currentTimeMillis()}"
+            )
+        }
+        if (fromHost) showToast(AutoTransitionGate.BLOCKED_MESSAGE)
+        publishState()
+        return false
+    }
+
+    /** Caller must hold this controller's monitor. */
+    private fun activateSeparationInternal() {
         lastError = ""
         lastMessage = "实时人声分离已开启 (${audioProcessor.activeProviderShort})"
-        audioProcessor.vocalVolume = config.vocalVolume
-        audioProcessor.accompanimentVolume = config.accompanimentVolume
+        audioProcessor.setVolumes(config.vocalVolume, config.accompanimentVolume)
         separationActive = true
         audioProcessor.isEnabled = true
         SingBadgeState.onSingModeChanged(true)
@@ -444,7 +552,6 @@ internal class SingController(
             null
         )
         publishState()
-        return true
     }
 
     @Synchronized
@@ -452,6 +559,7 @@ internal class SingController(
         reason: String,
         immediateBadgeRestore: Boolean = false
     ) {
+        pendingSeparationEnable = false
         separationActive = false
         audioProcessor.isEnabled = false
         if (immediateBadgeRestore) {
@@ -466,8 +574,7 @@ internal class SingController(
 
     private fun handleNativeSliderChange(rawLevel: Float) {
         val mapped = SingStemMixer.mapNativeSlider(rawLevel, config.twoWaySlider, config.accompanimentVolume)
-        audioProcessor.vocalVolume = mapped.vocalGain
-        audioProcessor.accompanimentVolume = mapped.accompanimentGain
+        audioProcessor.setVolumes(mapped.vocalGain, mapped.accompanimentGain)
         val next = config.copy(
             vocalVolume = mapped.vocalGain,
             accompanimentVolume = mapped.accompanimentGain
@@ -558,6 +665,9 @@ internal class SingController(
 
     fun deleteModel(version: SingModelVersion): String {
         val currentSelected = resolveConfiguredVersion(config)?.second?.fileName == version.fileName
+        if (currentSelected) {
+            pendingSeparationEnable = false
+        }
         if (currentSelected && separationActive) {
             deactivateSeparationInternal("模型已删除，已停止人声分离")
         }
@@ -666,27 +776,47 @@ internal class SingController(
         return "开始实测后端推理速度，请稍候数秒..."
     }
 
+    /**
+     * Queues backend init on [initExecutor]. Returns immediately after publishing
+     * the loading state: the SHA-256 integrity check and backend construction both
+     * run on the executor, never on the caller's thread. Repeat calls for the same
+     * model/config while an init is in flight are deduped; a changed config
+     * supersedes the in-flight init via [initGeneration].
+     */
+    @Synchronized
     private fun scheduleBackendInit() {
-        val gen = initGeneration.incrementAndGet()
         val snapConfig = config
         val resolved = resolveConfiguredVersion(snapConfig)
         if (resolved == null) {
-            releaseBackendQuietly()
+            initGeneration.incrementAndGet()
+            initInFlightKey = null
+            pendingSeparationEnable = false
             engineLoading = false
+            releaseBackendQuietly()
+            if (separationActive) {
+                deactivateSeparationInternal(reason = "尚未选择分离模型，已停止人声分离")
+            }
             publishState()
             return
         }
         val (entry, version) = resolved
-        val integrity = modelManager.checkIntegrity(version)
-        if (integrity != SingModelIntegrity.READY) {
-            releaseBackendQuietly()
-            engineLoading = false
-            lastError = modelManager.statusDescription(version)
-            publishState()
+        val key = listOf(
+            entry.id,
+            version.fileName,
+            snapConfig.hardwareTarget.name,
+            snapConfig.cpuThreads.toString(),
+            snapConfig.mnnLowPrecision.toString()
+        ).joinToString("|")
+        if (engineLoading && initInFlightKey == key) {
             return
         }
-
+        val gen = initGeneration.incrementAndGet()
+        initInFlightKey = key
         engineLoading = true
+        runtime.log(
+            "Sing engine load start model=${entry.id}/${version.fileName} pendingEnable=$pendingSeparationEnable t=${System.currentTimeMillis()}",
+            null
+        )
         lastError = ""
         lastMessage = "正在加载 ${entry.name} (${version.precision.uppercase()})..."
         publishState()
@@ -698,31 +828,91 @@ internal class SingController(
                 nativeInitLockFile.writeText("${entry.id}:${version.fileName}:${deviceProfile.primaryAbi}")
             }
             try {
-                val file = modelManager.modelFile(version)
-                val backend = backendFactory.createBackend(entry, version, file, snapConfig)
-                if (closed || !moduleEnabled || gen != initGeneration.get()) {
-                    try { backend.close() } catch (_: Throwable) {}
+                val integrity = modelManager.checkIntegrity(version)
+                if (closed || !moduleEnabled || gen != initGeneration.get()) return@execute
+                if (integrity != SingModelIntegrity.READY) {
+                    val message = when (integrity) {
+                        SingModelIntegrity.MISSING ->
+                            "模型 ${entry.name} 尚未下载，请先在模型管理中下载"
+                        SingModelIntegrity.SIZE_MISMATCH ->
+                            "模型 ${version.fileName} 文件不完整，请重新下载"
+                        SingModelIntegrity.CORRUPTED ->
+                            "模型 ${version.fileName} SHA-256 校验失败，请重新下载"
+                        SingModelIntegrity.READY -> ""
+                    }
+                    synchronized(this) {
+                        if (closed || gen != initGeneration.get()) return@execute
+                        val wasPending = pendingSeparationEnable
+                        pendingSeparationEnable = false
+                        initInFlightKey = null
+                        engineLoading = false
+                        releaseBackendQuietly()
+                        if (separationActive) {
+                            deactivateSeparationInternal(reason = message)
+                        }
+                        lastError = message
+                        if (wasPending) showToast(message)
+                        publishState()
+                    }
                     return@execute
                 }
-                val previous: InferenceBackend?
+                val file = modelManager.modelFile(version)
+                val backend = backendFactory.createBackend(entry, version, file, snapConfig)
+                var activatePending = false
+                var blockedPending = false
                 synchronized(this) {
-                    previous = currentBackend
+                    if (closed || !moduleEnabled || gen != initGeneration.get()) {
+                        try { backend.close() } catch (_: Throwable) {}
+                        return@execute
+                    }
+                    val previous = currentBackend
                     currentBackend = backend
                     audioProcessor.attachBackend(backend)
+                    if (previous != null && previous !== backend) {
+                        try { previous.close() } catch (_: Throwable) {}
+                    }
+                    initInFlightKey = null
+                    engineLoading = false
+                    lastError = ""
+                    lastMessage = "引擎就绪：${backend.shortProviderName}"
+                    runtime.log("Sing 推理引擎就绪: ${backend.providerName}", null)
+                    if (pendingSeparationEnable && !separationActive &&
+                        AutoTransitionGate.isTransitionActive()
+                    ) {
+                        // 1.5.1.19: engine finished loading into a
+                        // running transition. Drop the pending enable
+                        // instead of activating mid-crossfade; the
+                        // user taps again after the transition ends.
+                        blockedPending = true
+                        blockEnableDuringTransition(fromHost = true)
+                    } else if (pendingSeparationEnable && !separationActive) {
+                        pendingSeparationEnable = false
+                        activatePending = true
+                        activateSeparationInternal()
+                    } else {
+                        publishState()
+                    }
                 }
-                if (previous != null && previous !== backend) {
-                    try { previous.close() } catch (_: Throwable) {}
+                if (activatePending) {
+                    // Host mode + seek sync now that separation is really on.
+                    pipelineHooks?.notifyHostSeparationState(true)
+                } else if (blockedPending) {
+                    // Pending tap may have lit the mic optimistically;
+                    // make sure it does not stay lit.
+                    pipelineHooks?.notifyHostSeparationState(false)
                 }
-                engineLoading = false
-                lastError = ""
-                lastMessage = "引擎就绪：${backend.shortProviderName}"
-                runtime.log("Sing 推理引擎就绪: ${backend.providerName}", null)
-                publishState()
             } catch (t: Throwable) {
-                engineLoading = false
-                lastError = "推理引擎初始化失败：${t.message ?: t.javaClass.simpleName}（不影响正常播放）"
-                runtime.log("Sing 推理后端初始化失败", t)
-                publishState()
+                synchronized(this) {
+                    if (gen != initGeneration.get()) return@execute
+                    val wasPending = pendingSeparationEnable
+                    pendingSeparationEnable = false
+                    initInFlightKey = null
+                    engineLoading = false
+                    lastError = "推理引擎初始化失败：${t.message ?: t.javaClass.simpleName}（不影响正常播放）"
+                    runtime.log("Sing 推理后端初始化失败", t)
+                    if (wasPending) showToast(lastError)
+                    publishState()
+                }
             } finally {
                 runCatching { nativeInitLockFile.delete() }
             }
@@ -741,15 +931,16 @@ internal class SingController(
         return entry to ver
     }
 
+    /** UI-thread safe: existence/size only, no SHA-256. */
     private fun hasAnyReadyModel(): Boolean {
         val resolved = resolveConfiguredVersion(config)
-        return resolved != null && modelManager.isReady(resolved.second)
+        return resolved != null &&
+            modelManager.quickIntegrityCheck(resolved.second) == SingModelIntegrity.READY
     }
 
     private fun applyConfigToProcessor(cfg: SingConfig) {
-        audioProcessor.vocalVolume = cfg.vocalVolume
-        audioProcessor.accompanimentVolume = cfg.accompanimentVolume
         audioProcessor.smoothRamp = cfg.smoothVocalRamp
+        audioProcessor.setVolumes(cfg.vocalVolume, cfg.accompanimentVolume)
         audioProcessor.preserveSide = cfg.preserveSide
         audioProcessor.ecoMode = cfg.ecoMode
         audioProcessor.qualityMode = cfg.qualityMode
@@ -802,7 +993,11 @@ internal class SingController(
         }
     }
 
-    fun isSeparationActiveNow(): Boolean = separationActive || audioProcessor.isEnabled
+    fun isSeparationActiveNow(): Boolean =
+        // Pending enable and drain-exit (audioProcessor still enabled)
+        // count as separating: the audio transition must stay skipped
+        // until separation has fully stopped for the current track.
+        separationActive || pendingSeparationEnable || audioProcessor.isEnabled
 
     @Synchronized
     override fun close() {

@@ -1,6 +1,7 @@
 package com.tcrrry.lyrics.engine.hook
 
 import android.app.Application
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import com.tcrrry.lyrics.engine.config.TargetConfigClient
@@ -104,6 +105,7 @@ internal class AppleMusicCustomLyricsTarget(
         }
         val nativeText = com.tcrrry.lyrics.metadata.amprovider.xposed.internal.WeakIdentityMap<Any, String>()
         val preparedSource = java.util.concurrent.ConcurrentHashMap<Long, String>()
+        val preparedTtml = java.util.concurrent.ConcurrentHashMap<Long, String>()
         val importedNativeText = java.util.concurrent.ConcurrentHashMap<Long, String>()
         NativeLyricsAuxiliaryControls.documentFallback = { ptr -> parser.documentOf(ptr) ?: nativeText[ptr] }
         registration.onClose {
@@ -140,7 +142,43 @@ internal class AppleMusicCustomLyricsTarget(
         val missingMetadataRetries = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
         var activeFragment: WeakReference<Any>? = null
         lateinit var readyReapply: CustomLyricsReadyReapply
-        var publishToPage: (Long) -> Unit = { id -> readyReapply.onReplacementPublished(id) }
+        // Notify the media plugin (same process) that replacement lyrics were
+        // published, so its Lyricon integration can re-capture the installed
+        // pointer instead of relying on its bounded translation retries.
+        fun notifyMediaLyricsPublished(id: Long) {
+            runCatching {
+                val ttml = preparedTtml[id] ?: runCatching {
+                    config.customLyricsManifest().entries.firstOrNull { it.appleMusicId == id }
+                        ?.let { fileReader.read(it) }
+                }.getOrNull()
+                val enrichedTtml = ttml?.let {
+                    runCatching { nativeEnrichment.enrichWithTrack(id,
+                        AutoLyricsCandidate(preparedSource[id] ?: "APPLE_NATIVE", it), null).ttml }.getOrNull()
+                }
+                val translations = (enrichedTtml ?: ttml)?.let { TtmlSubtitleTrack.subtitleValues(it) }.orEmpty()
+                ModernXposedRuntime.log("lyrics published translations=${translations.size} id=$id")
+                val json = org.json.JSONObject()
+                translations.forEach { (index, text) -> json.put(index.toString(), text) }
+                application.sendBroadcast(Intent("dev.kifranei.ampp.media.action.TCRRRY_LYRICS_PUBLISHED")
+                    .setPackage(application.packageName).putExtra("song_id", id)
+                    .putExtra("translations", json.toString()))
+                ModernXposedRuntime.log("lyrics published broadcast id=$id")
+            }
+        }
+        var publishToPage: (Long) -> Unit = { id -> readyReapply.onReplacementPublished(id); notifyMediaLyricsPublished(id) }
+        nativeEnrichment.onEnriched = { id, ttml ->
+            runCatching {
+                val translations = TtmlSubtitleTrack.subtitleValues(ttml)
+                ModernXposedRuntime.log("enriched translations broadcast=${'$'}{translations.size} id=${'$'}id")
+                val json = org.json.JSONObject()
+                translations.forEach { (index, text) -> json.put(index.toString(), text) }
+                application.sendBroadcast(android.content.Intent(
+                    "dev.kifranei.ampp.media.action.TCRRRY_LYRICS_PUBLISHED")
+                    .setPackage(application.packageName)
+                    .putExtra("song_id", id)
+                    .putExtra("translations", json.toString()))
+            }
+        }
         var retryReadyPage: (Long) -> Unit = {}
         var pageHasReplacement: (Long) -> Boolean = { false }
         val userRefreshes = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
@@ -334,6 +372,7 @@ internal class AppleMusicCustomLyricsTarget(
                 onCandidatePrepared = { id, candidate ->
                     exhaustedLookupIds.remove(id)
                     preparedSource[id] = candidate.source
+                    preparedTtml[id] = candidate.ttml
                     CurrentLyricsSourceStatus.rememberMatchStatus(application, id, "歌词已准备好，等待歌词页装载")
                     CurrentLyricsSourceStatus.rememberCandidate(
                         application, id, candidate.source, candidate.ttml,
@@ -880,6 +919,7 @@ internal class AppleMusicCustomLyricsTarget(
                 }
             }
             publishToPage = { id ->
+                notifyMediaLyricsPublished(id)
                 resultBridge.onReplacementPublished(id)
                 val xml = if (currentSong.current()?.details?.appleMusicId == id) {
                     readyReplacementFor(id)?.let(parser::documentOf)?.also { doc ->
@@ -1151,6 +1191,7 @@ internal class AppleMusicCustomLyricsTarget(
             }
         }
         publishToPage = { id ->
+            notifyMediaLyricsPublished(id)
             activeFragment?.get()?.let { fragment ->
                 if (fragmentUsable(fragment) && currentSong.current()?.details?.appleMusicId == id) {
                     refreshPageIdentity(fragment)

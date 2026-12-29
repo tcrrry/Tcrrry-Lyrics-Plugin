@@ -3435,7 +3435,7 @@ internal object TcrrryLyricsSettingsUi {
         body.addView(
             label(
                 activity,
-                "常驻轻量记录（单文件自动限额滚动，不影响播放），遇到歌词或混音异常可直接导出发给开发者排查。",
+                "常驻轻量记录（单文件自动限额滚动，不影响播放），遇到歌词、混音或人声分离异常可直接导出全部日志到下载目录发给开发者排查。",
                 12.5f,
                 colors.secondary,
             ).apply { setLineSpacing(0f, 1.25f) },

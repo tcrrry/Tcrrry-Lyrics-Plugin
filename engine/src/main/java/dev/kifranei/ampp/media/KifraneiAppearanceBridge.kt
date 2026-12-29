@@ -515,7 +515,11 @@ internal object KifraneiAppearanceBridge {
                 val integration = AutoTransitionIntegration(
                     build = build,
                     loader = loader,
-                    enabled = { config(app).autoTransition && !SingCoordinator.isSeparationActive() },
+                    // 1.4.9.10: enabled is the user preference only (cover
+                    // dissolve stays on); live Sing state suppresses just
+                    // the audio transition inside the integration.
+                    enabled = { config(app).autoTransition },
+                    separationActive = { SingCoordinator.isSeparationActive() },
                     defaultDurationSec = { config(app).autoTransitionDuration },
                     speedMatch = { false },
                     animate = { config(app).autoTransitionAnimate },

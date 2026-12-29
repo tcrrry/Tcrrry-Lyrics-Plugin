@@ -11,6 +11,7 @@ import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -24,6 +25,7 @@ import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
 import android.widget.TextView
+import com.tcrrry.lyrics.sing.AutoTransitionGate
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
@@ -89,6 +91,8 @@ internal object AutoTransitionProgressBar {
     private val miniCoverAnimators = WeakHashMap<ImageView, ValueAnimator>()
     private val titleFadeTimes = WeakHashMap<TextView, Long>()
     private val badgeAnimators = WeakHashMap<TextView, ValueAnimator>()
+    private val flashAnimators = WeakHashMap<TextView, ValueAnimator>()
+    private var gateFlashListener: (() -> Boolean)? = null
 
     @Volatile private var active = false
     @Volatile private var visualActive = false
@@ -185,6 +189,11 @@ internal object AutoTransitionProgressBar {
     }
 
     fun install(scope: PluginScope, packageName: String): Boolean {
+        // 1.5.1.19: mic tap blocked during a transition -> flash the
+        // 智能混音 pill so the user sees why separation did not start.
+        val flashListener: () -> Boolean = { flashSmartMixBadge() }
+        gateFlashListener = flashListener
+        AutoTransitionGate.setEnableBlockedListener(flashListener)
         runCatching {
             val onResume = android.app.Activity::class.java.getDeclaredMethod("onResume")
             MediaRuntime.observeMethod(onResume, object : PluginMethodHook() {
@@ -238,12 +247,16 @@ internal object AutoTransitionProgressBar {
         installMiniCoverCrossfadeObserver(scope)
         scope.onClose {
             active = false
+            gateFlashListener?.let { AutoTransitionGate.clearEnableBlockedListener(it) }
+            gateFlashListener = null
             main.post {
                 watchdogRunnable?.let { main.removeCallbacks(it) }
                 watchdogRunnable = null
                 visualActive = false
                 for (anim in badgeAnimators.values.toList()) runCatching { anim.cancel() }
                 badgeAnimators.clear()
+                for (anim in flashAnimators.values.toList()) runCatching { anim.cancel() }
+                flashAnimators.clear()
                 restoreBadges()
                 detachAllGlowOverlays()
             }
@@ -299,6 +312,134 @@ internal object AutoTransitionProgressBar {
 
     fun isTransitionActive(): Boolean =
         active || visualActive || glowOverlays.isNotEmpty() || badgeSpans.isNotEmpty()
+
+    /**
+     * 1.5.1.19: brief highlight of the 智能混音 pill (the audio badge
+     * whose text is swapped to [labelText] during a transition) when a
+     * separation enable tap is blocked mid-transition. A translucent
+     * rounded background fades in/out with a small scale pulse, then
+     * the exact pre-flash background/scale are restored; the badge
+     * text, span wave and host state are never touched, and nothing
+     * stays lit. Returns false when no pill view is currently known
+     * (caller falls back to log + toast + unlit mic).
+     */
+    fun flashSmartMixBadge(): Boolean {
+        var scheduled = false
+        val work = Runnable {
+            runCatching {
+                if (badgeViews.isEmpty()) scanActiveWindowsForViews()
+                val targets = badgeViews.keys.filter {
+                    it.isShown && it.text?.toString() == labelText
+                }
+                if (targets.isEmpty()) {
+                    MediaRuntime.log("auto_transition: smart-mix pill flash skipped (no pill view)")
+                    FileLogger.log("smart-mix pill flash skipped (no pill view)")
+                    return@runCatching
+                }
+                targets.forEach { flashBadge(it) }
+                MediaRuntime.log("auto_transition: smart-mix pill flash targets=${targets.size}")
+                FileLogger.log("smart-mix pill flash targets=${targets.size}")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            // Badge maps are main-thread confined; decide synchronously
+            // so the caller can log whether the pill was found.
+            if (badgeViews.isEmpty()) scanActiveWindowsForViews()
+            scheduled = badgeViews.keys.any {
+                it.isShown && it.text?.toString() == labelText
+            }
+            work.run()
+        } else {
+            // Off-main caller: schedule and report optimistically; the
+            // runnable logs if no pill turns out to exist.
+            scheduled = true
+            main.post(work)
+        }
+        return scheduled
+    }
+
+    /** Caller must be on the main thread. */
+    private fun flashBadge(badge: TextView) {
+        // 1.5.1.20: flash the WHOLE pill, not just the text. Field
+        // screenshot 2026-12-23 17:56: only the 智能混音 characters
+        // brightened while the pill outline/background/icon stayed
+        // dim, because the flash background+scale were applied to the
+        // badge TextView alone (its own background is nulled during
+        // the transition; the visible pill is its parent container
+        // holding icon + text). Apply background, stroke and scale
+        // pulse to that parent so icon, text and pill brighten
+        // together, then restore exactly. Fall back to the badge
+        // itself when the parent is not a plausible pill container.
+        val parent = badge.parent as? ViewGroup
+        val pill: View = if (parent != null &&
+            parent.childCount in 1..4 &&
+            badge.width > 0 && parent.width in badge.width..(badge.width * 3) &&
+            badge.height > 0 && parent.height in 1..(badge.height * 5 / 2 + 1)
+        ) parent else badge
+        // A repeat blocked tap restarts the pulse from the restored
+        // state instead of stacking backgrounds.
+        flashAnimators.remove(badge)?.cancel()
+        val priorBackground = pill.background
+        val priorScaleX = pill.scaleX
+        val priorScaleY = pill.scaleY
+        val density = badge.resources.displayMetrics.density
+        val radius = (pill.height.takeIf { it > 0 }?.div(2f) ?: 10f * density)
+        val flashBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(Color.argb(0, 255, 255, 255))
+            setStroke((1.5f * density).roundToInt().coerceAtLeast(1), Color.argb(0, 255, 255, 255))
+        }
+        pill.background = flashBg
+        FileLogger.log(
+            "smart-mix pill flash wholePill=${pill !== badge} " +
+                "pill=${pill.width}x${pill.height} badge=${badge.width}x${badge.height}"
+        )
+        // Two pulses over ~900 ms: noticeable, then fully restored.
+        val anim = ValueAnimator.ofFloat(0f, 1f, 0.25f, 1f, 0f)
+        anim.duration = 900L
+        anim.interpolator = AccelerateDecelerateInterpolator()
+        anim.addUpdateListener { a ->
+            val k = (a.animatedValue as Float).coerceIn(0f, 1f)
+            flashBg.setColor(Color.argb((150f * k).roundToInt(), 255, 255, 255))
+            flashBg.setStroke(
+                (1.5f * density).roundToInt().coerceAtLeast(1),
+                Color.argb((255f * k).roundToInt(), 255, 255, 255),
+            )
+            val scale = 1f + 0.16f * k
+            pill.scaleX = priorScaleX * scale
+            pill.scaleY = priorScaleY * scale
+        }
+        fun restore() {
+            runCatching {
+                pill.scaleX = priorScaleX
+                pill.scaleY = priorScaleY
+                if (pill.background === flashBg) {
+                    // Whole-pill: prior is the host pill background,
+                    // correct both mid-transition and after it ends.
+                    // Badge-only fallback keeps the pre-1.5.1.20 rule:
+                    // restoreBadges owns the badge background once the
+                    // transition has ended.
+                    pill.background = if (pill !== badge) priorBackground
+                    else if (active && badgeSpans.containsKey(badge)) priorBackground
+                    else badgeBackgrounds[badge]
+                }
+            }
+        }
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                if (flashAnimators[badge] !== animation) return
+                flashAnimators.remove(badge)
+                restore()
+            }
+
+            override fun onAnimationCancel(animation: android.animation.Animator) {
+                restore()
+            }
+        })
+        flashAnimators[badge] = anim
+        anim.start()
+    }
 
     fun setTransitionActive(active: Boolean, maxDurationMs: Long = 13_000L) {
         this.active = active

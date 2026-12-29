@@ -57,7 +57,8 @@ internal class SingPipelineHooks @JvmOverloads constructor(
     private val isTwoWaySlider: () -> Boolean = { false },
     private val onExternalConflictDetected: () -> Unit = {},
     private val currentAccompanimentVolume: () -> Float = { processor.accompanimentVolume },
-    private val onNativeSliderDragFinished: () -> Unit = {}
+    private val onNativeSliderDragFinished: () -> Unit = {},
+    private val currentSeparationActive: () -> Boolean = { processor.isEnabled && !processor.isExitingDrain }
 ) : AutoCloseable {
 
     companion object {
@@ -393,6 +394,13 @@ internal class SingPipelineHooks @JvmOverloads constructor(
         const val DOUBLE_TAP_CONFIRM_WINDOW_MS = 250L
         const val VOCAL_TAP_MAX_HOLD_MS = 500L
         const val VOCAL_LONG_PRESS_EXTRA_DELAY_MS = 180L
+        const val VOCAL_LONG_PRESS_MIXER_MS = 400L
+
+        // 1.4.9.31: landscape has no native volume slider, so long-press
+        // always opens the mixer; portrait separation-on expands slider.
+        @JvmStatic
+        fun shouldOpenMixerOnLongPress(separationActive: Boolean, landscape: Boolean): Boolean =
+            landscape || !separationActive
 
         @JvmStatic
         fun shouldSuppressQualityBadge(
@@ -400,6 +408,198 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             karaokeVisible: Boolean,
             fallbackAvoidanceActive: Boolean
         ): Boolean = if (karaokeViewPresent) karaokeVisible else fallbackAvoidanceActive
+
+        /**
+         * Host hides vocal_ctrl (GONE) on tracks without lyrics even though
+         * isVocalAttenuationAllowed is forced true, stranding an active
+         * separation with no way to toggle it off. GONE therefore becomes
+         * VISIBLE whenever Sing is ready (or already separating); INVISIBLE
+         * is left alone because it belongs to immersive auto-hide.
+         */
+        @JvmStatic
+        fun resolveMicVisibility(requested: Int, separationActive: Boolean, singReady: Boolean): Int =
+            if (requested == View.GONE && (separationActive || singReady)) View.VISIBLE else requested
+
+        /**
+         * Guard-loop restore decision: only while separating, and only when
+         * sibling lyrics controls (translations button) are shown, so an
+         * immersive INVISIBLE/alpha fade is never fought.
+         */
+        @JvmStatic
+        fun shouldRestoreMic(
+            separationActive: Boolean,
+            micVisibility: Int,
+            micAlpha: Float,
+            siblingControlsShown: Boolean
+        ): Boolean = separationActive && siblingControlsShown &&
+            (micVisibility != View.VISIBLE || micAlpha < 0.99f)
+
+        /**
+         * 1.4.9.30: overlay must not outlive the lyrics page. After a
+         * dynamic cover ends the host returns to the control page with
+         * the mic faded to alpha=0 (isShown stays true), and the stale
+         * overlay over the menu button toggled separation on menu taps.
+         * Show the overlay only while the mic is effectively visible:
+         * own alpha, ancestor alpha and on-screen rect all present.
+         * No-lyrics shield alpha (~0.35) still passes; blank-page
+         * alpha=0 passes again once alphaRestore sets it back to 1.
+         */
+        /**
+         * 1.5.1.2: alphaRestore must never interrupt immersive auto-hide.
+         * The .32 hostShielded check merged mic+translations, so a
+         * translations button disabled for "no translation" made a plain
+         * lyrics-page fade look host-shielded and the restore cancelled
+         * the host animation, breaking its hidden state (lyrics would
+         * not scroll, swipe-down only exited). Restore a control only
+         * when that control itself is shielded AND its alpha is stable
+         * (no-lyrics shield ~0.35 / blank page 0), never mid-fade.
+         */
+        @JvmStatic
+        fun isAlphaFading(previousAlpha: Float, alpha: Float): Boolean =
+            previousAlpha >= 0f && alpha < previousAlpha - 0.02f
+
+        @JvmStatic
+        fun shouldAlphaRestore(
+            micAlpha: Float,
+            transAlpha: Float,
+            micShielded: Boolean,
+            transShielded: Boolean,
+            micFading: Boolean,
+            transFading: Boolean,
+            autoHideEpisode: Boolean = false
+        ): Boolean = !autoHideEpisode && (
+            (micShielded && micAlpha < 0.99f && !micFading) ||
+                (transShielded && transAlpha < 0.99f && !transFading)
+            )
+
+        /**
+         * 1.5.1.10: rapid mic taps interrupt the host expand/collapse
+         * animation and can leave only the mic at alpha~0 (still
+         * enabled/clickable, translations fully shown). That is not
+         * auto-hide (both controls fade) and not the no-lyrics shield
+         * (mic disabled), so the shielded-only restore never fired and
+         * the mic stayed transparent until tapped again. Restore when
+         * the mic alone is faded, translations are fully shown and
+         * alpha is stable (not mid-fade).
+         */
+        @JvmStatic
+        fun shouldRestoreMicAlphaOnly(
+            micAlpha: Float,
+            transAlpha: Float,
+            transShown: Boolean,
+            micFading: Boolean,
+            autoHideEpisode: Boolean = false
+        ): Boolean = !autoHideEpisode && transShown &&
+            micAlpha < 0.99f && transAlpha >= 0.99f && !micFading
+
+        /**
+         * 1.5.1.11: 00:15 log proved the mic can vanish with alpha=1.0
+         * and isShown=true (guard alpha=1.0, screenshot mic missing,
+         * translations shown): rapid taps interrupt the host
+         * expand/collapse animation, which the alpha-only restore
+         * cannot see. The 450ms visual-state coalescing is the main
+         * prevention; this is only a last-resort scale repair.
+         *
+         * 1.5.1.12: 09:19 log showed the .11 restore was overbroad.
+         * The control's own translationY (-982 collapsed / -835
+         * expanded, height 256/403) is legitimate host positioning,
+         * and icon-sized children legitimately stay alpha=0/INVISIBLE
+         * in one state (MaskingView is the lit highlight layer, hidden
+         * while separation is off; xp0 is a state glyph). Restoring
+         * those left the mic permanently lit and made the guard fight
+         * the host every tick. Only near-zero scale is unambiguous.
+         */
+        @JvmStatic
+        fun isMicContentStuck(
+            scaleX: Float,
+            scaleY: Float,
+            translationX: Float,
+            translationY: Float,
+            width: Int,
+            height: Int
+        ): Boolean =
+            kotlin.math.abs(scaleX) < 0.5f || kotlin.math.abs(scaleY) < 0.5f
+
+        @JvmStatic
+        fun shouldRestoreMicContent(
+            transAlpha: Float,
+            transShown: Boolean,
+            autoHideEpisode: Boolean = false
+        ): Boolean = !autoHideEpisode && transShown && transAlpha >= 0.99f
+
+        /**
+         * 1.5.1.22: rapid double tap can leave the expanded pill
+         * (273x403, alpha=1, shown) with every content child hidden
+         * by the interrupted host expand/collapse animation: a long
+         * blank bar, separation still on, long-press slider dead.
+         * Outer-view checks cannot see it. Blank = expanded height
+         * while no sized child is effectively visible.
+         */
+        @JvmStatic
+        fun isMicBlankExpanded(
+            containerShown: Boolean,
+            containerAlpha: Float,
+            containerHeight: Int,
+            sizedChildCount: Int,
+            visibleChildCount: Int
+        ): Boolean = containerShown && containerAlpha >= 0.99f &&
+            containerHeight >= 320 && sizedChildCount > 0 && visibleChildCount == 0
+
+        /**
+         * 1.5.1.14: register-time unhide must not fight host page
+         * state. 10:28 log/screenshots: separation off, lyrics page
+         * mounted, mic shown=false alpha=0, yet the cover-page
+         * chrome (duplicate title/progress/play row) stayed over the
+         * lyrics and the cover page was blank after collapsing.
+         * Forcing a GONE mic VISIBLE+alpha=1 on every register
+         * (separation off, merely Sing-ready) keeps the lyrics
+         * chrome group in a shown layout during cover<->lyrics
+         * transitions. Unhide only while separating, or when the
+         * translations sibling is shown (lyrics controls really up,
+         * incl. no-lyrics shield where the button must stay
+         * reachable to toggle separation on).
+         */
+        @JvmStatic
+        fun shouldUnhideMicOnRegister(
+            separationActive: Boolean,
+            translationsShown: Boolean
+        ): Boolean = separationActive || translationsShown
+
+        /**
+         * 1.5.1.3: the descending-alpha check alone was not enough. The
+         * guard ticks every 400ms, so an auto-hide fade can finish
+         * between ticks; once alpha is stable at 0 the host may also
+         * have disabled the hidden controls, which looked exactly like
+         * the no-lyrics shield and alphaRestore/unshield fired,
+         * breaking the host hidden state again (lyrics would not
+         * scroll after controls auto-hid). Latch an auto-hide episode:
+         * controls that were fully shown and then faded to ~0 stay
+         * untouched until the host shows them again on its own.
+         * No-lyrics shield (~0.35, never ~0) and blank page (alpha 0
+         * without ever being shown) do not latch.
+         */
+        @JvmStatic
+        fun nextAutoHideEpisode(
+            episode: Boolean,
+            chromeWasShown: Boolean,
+            effectiveMicAlpha: Float,
+            transAlpha: Float
+        ): Boolean = when {
+            effectiveMicAlpha >= 0.99f && transAlpha >= 0.99f -> false
+            episode -> true
+            chromeWasShown && effectiveMicAlpha < 0.05f -> true
+            else -> false
+        }
+
+        @JvmStatic
+        fun shouldShowMicOverlay(
+            isShown: Boolean,
+            micAlpha: Float,
+            ancestorAlpha: Float,
+            rectVisibleFraction: Float,
+            windowVisible: Boolean
+        ): Boolean = isShown && windowVisible && micAlpha > 0.05f &&
+            ancestorAlpha > 0.02f && rectVisibleFraction >= 0.5f
 
         data class PlayerSheetBehaviorMethods(
             val onInterceptTouchEvent: Method,
@@ -688,6 +888,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
         var doubleTapCandidate: Boolean = false
         var lastTapUpTimeMs: Long = 0L
         var pendingSingleTapRunnable: Runnable? = null
+        var pendingTapPressedView: WeakReference<View>? = null
         var lastDetentZone: SliderDetentZone = SliderDetentZone.NONE
         var lastHapticMs: Long = 0L
         var inOnScroll: Boolean = false
@@ -699,7 +900,11 @@ internal class SingPipelineHooks @JvmOverloads constructor(
         var fingerDown: Boolean = false
         var allowNativeShowPress: Boolean = false
         var pendingLongPressExpandRunnable: Runnable? = null
+        var pendingLongPressMixerRunnable: Runnable? = null
+        var longPressMixerHandled: Boolean = false
         var pendingShowPressEvent: MotionEvent? = null
+        var optimisticDesired: Boolean? = null
+        var optimisticPrevious: Boolean? = null
         var preScrollFloats: FloatArray? = null
     }
 
@@ -721,6 +926,8 @@ internal class SingPipelineHooks @JvmOverloads constructor(
     @Volatile private var internalSeekInProgress = false
     @Volatile private var syncingHostState = false
     @Volatile private var suppressHostInitLevelUntilMs: Long = 0L
+    @Volatile private var suppressNativeLevelUntilMs: Long = 0L
+    @Volatile private var suppressHostModeUntilMs: Long = 0L
     @Volatile private var lastNativeSliderDragMs: Long = 0L
     @Volatile private var lastNativeSliderRaw: Float = 0f
     @Volatile private var vocalControlFloor: Float? = null
@@ -749,6 +956,34 @@ internal class SingPipelineHooks @JvmOverloads constructor(
     @Volatile private var audioProcessorClass: Class<*>? = null
     @Volatile private var audioFormatClass: Class<*>? = null
     @Volatile private var badgeStateSub: AutoCloseable? = null
+    // 1.4.9.23 mic visibility guard (no-lyrics tracks); replaces the
+    // reverted 1.4.9.21/.22 landscape positioning.
+    private val micViews = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+    @Volatile private var micGuard: Runnable? = null
+    @Volatile private var micLogMs: Long = 0L
+    @Volatile private var micOverlay: View? = null
+    @Volatile private var micOverlayTarget: WeakReference<View>? = null
+    @Volatile private var lastNativeMicDownMs: Long = 0L
+    @Volatile private var transOverlay: View? = null
+    @Volatile private var transOverlayTarget: WeakReference<View>? = null
+    // 1.4.9.29 blank-page: host can leave mic/translate alpha=0 after a
+    // cold start on a no-lyrics track (buttons missing, page blank).
+    // Restore alpha once per fade episode; re-arm only after the host
+    // shows them again, so we never fight the fade every 400ms (.24 spinner).
+    @Volatile private var alphaRestoreArmed: Boolean = true
+    @Volatile private var alphaLowTicks: Int = 0
+    @Volatile private var lastMicAlpha: Float = -1f
+    @Volatile private var lastTransAlpha: Float = -1f
+    // 1.5.1.3 auto-hide episode latch (see nextAutoHideEpisode).
+    @Volatile private var chromeWasShown: Boolean = false
+    @Volatile private var autoHideEpisode: Boolean = false
+    @Volatile private var micAlphaOnlyLowTicks: Int = 0
+    // 1.5.1.10: coalesce host visual-state applies; rapid taps queued
+    // r()/p() expand/collapse calls (twice per tap: optimistic+notify)
+    // that interrupted each other's animation and left the mic alpha~0.
+    @Volatile private var visualStateGeneration: Long = 0L
+    @Volatile private var lastVisualStateAppliedMs: Long = 0L
+    @Volatile private var micContentStuckTicks: Int = 0
 
     private fun isActiveSink(sink: Any): Boolean {
         val cur = activeSinkRef?.get()
@@ -892,6 +1127,8 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 for (st in vocalGestureStates.values) {
                     st.pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
                     st.pendingSingleTapRunnable = null
+                    st.pendingTapPressedView?.get()?.isPressed = false
+                    st.pendingTapPressedView = null
                     cancelPendingLongPressExpand(st)
                     st.fingerDown = false
                     st.allowNativeShowPress = false
@@ -910,6 +1147,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             vocalGestureHookInstalled = false
             detectedSliderFractionField = null
             vocalControlRef = null
+            micGuard?.let { mainHandler.removeCallbacks(it) }; micGuard = null; micViews.clear()
             cachedSetSliderFractionMethod = null
             lastObservedSliderFraction = Float.NaN
             activeVocalDrag = false
@@ -1166,6 +1404,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
 
     private fun requestSyncSeek(controller: Any?, targetMs: Long, delayMs: Long = 80L) {
         if (targetMs < 0L) return
+        runtime.log("Sing sync seek scheduled targetMs=$targetMs delayMs=$delayMs t=${System.currentTimeMillis()}", null)
         cancelPendingSyncSeek()
         val task = object : Runnable {
             override fun run() {
@@ -1226,6 +1465,175 @@ internal class SingPipelineHooks @JvmOverloads constructor(
         }
     }
 
+
+    /**
+     * 1.5.1.12: last-resort repair for a mic left invisible by an
+     * interrupted host expand/collapse animation: restore near-zero
+     * scale only. Never touch translation (host positioning, e.g.
+     * translationY=-982 collapsed) or child alpha/visibility
+     * (MaskingView highlight and state glyphs are legitimately
+     * hidden in one state; restoring them left the mic always lit
+     * in 1.5.1.11). Returns true if anything was repaired.
+     */
+    private fun restoreMicContentIfStuck(mic: View, reason: String): Boolean {
+        var repaired = false
+        fun fix(v: View, isSelf: Boolean) {
+            if (isMicContentStuck(
+                    v.scaleX, v.scaleY, v.translationX, v.translationY, v.width, v.height
+                )
+            ) {
+                logMicForce(
+                    "micContentRestore $reason view=${v.javaClass.simpleName} self=$isSelf " +
+                        "alpha=${v.alpha} scale=${v.scaleX}x${v.scaleY} " +
+                        "trans=${v.translationX},${v.translationY} size=${v.width}x${v.height} vis=${v.visibility}"
+                )
+                runCatching {
+                    v.animate()?.cancel()
+                    if (kotlin.math.abs(v.scaleX) < 0.5f) v.scaleX = 1f
+                    if (kotlin.math.abs(v.scaleY) < 0.5f) v.scaleY = 1f
+                    v.invalidate()
+                }
+                repaired = true
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) fix(v.getChildAt(i), false)
+        }
+        runCatching { fix(mic, true) }
+        if (repaired) runCatching { mic.invalidate() }
+        return repaired
+    }
+
+    private fun micContentStuck(mic: View): Boolean {
+        var stuck = false
+        fun scan(v: View) {
+            if (stuck) return
+            if (isMicContentStuck(v.scaleX, v.scaleY, v.translationX, v.translationY, v.width, v.height)) {
+                stuck = true; return
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) scan(v.getChildAt(i))
+        }
+        runCatching { scan(mic) }
+        return stuck
+    }
+
+    /**
+     * 1.5.1.22: settle-time repair for the blank expanded pill.
+     * Only when every sized child is effectively hidden (never the
+     * .11 overbroad restore): bring children back, except the
+     * MaskingView highlight while separation is off (.12 lesson).
+     */
+    private fun restoreBlankExpandedMic(mic: View, desired: Boolean): Boolean {
+        if (mic !is ViewGroup) return false
+        val children = mutableListOf<View>()
+        fun collect(v: View) {
+            if (v is ViewGroup) for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i); children.add(c); collect(c)
+            }
+        }
+        runCatching { collect(mic) }
+        val sized = children.filter { it.width > 0 && it.height > 0 }
+        val visible = sized.count {
+            it.visibility == View.VISIBLE && it.alpha > 0.05f &&
+                kotlin.math.abs(it.scaleX) >= 0.5f && kotlin.math.abs(it.scaleY) >= 0.5f
+        }
+        if (!isMicBlankExpanded(mic.isShown, mic.alpha, mic.height, sized.size, visible)) return false
+        logMicForce(
+            "micBlankRestore desired=$desired size=${mic.width}x${mic.height} children=" +
+                sized.joinToString(",") {
+                    "${it.javaClass.simpleName}:${it.width}x${it.height}:a=${it.alpha}:vis=${it.visibility}:s=${it.scaleX}x${it.scaleY}"
+                }
+        )
+        for (c in sized) {
+            if (!desired && c.javaClass.simpleName.contains("Masking")) continue
+            runCatching {
+                c.animate()?.cancel()
+                if (c.visibility == View.INVISIBLE) c.visibility = View.VISIBLE
+                if (c.alpha < 0.99f) c.alpha = 1f
+                if (kotlin.math.abs(c.scaleX) < 0.5f) c.scaleX = 1f
+                if (kotlin.math.abs(c.scaleY) < 0.5f) c.scaleY = 1f
+                c.invalidate()
+            }
+        }
+        mic.invalidate()
+        return true
+    }
+
+    /** Drive host VocalAttenuationControl visual (1635: r(Z)=to ON expand, p(Z)=to OFF collapse).
+     * Rotation leaves several mic instances registered (portrait clone + landscape);
+     * vocalControlRef may point at a detached one whose r/p throws, so apply to the
+     * tapped view first and every attached registered instance. */
+    fun applyHostVisualState(desired: Boolean, source: String, preferred: View? = null) {
+        val generation = ++visualStateGeneration
+        // 1.5.1.22: coalesce window 450->700ms (host expand/collapse
+        // outlasts 450ms; a second tap inside it froze the pill blank).
+        // 1.5.1.11: 40ms coalescing was not enough: taps ~150ms apart
+        // each applied r()/p() and interrupted the previous host
+        // expand/collapse animation, leaving the mic invisible with
+        // alpha=1. Apply immediately only if the previous apply is
+        // >=450ms old (animation settled); otherwise defer to that
+        // boundary so a tap burst applies once, with the final state.
+        val nowMs = System.currentTimeMillis()
+        val sinceApplied = nowMs - lastVisualStateAppliedMs
+        val delayMs = if (lastVisualStateAppliedMs == 0L || sinceApplied >= 700L) 40L
+            else (700L - sinceApplied).coerceAtLeast(40L)
+        mainHandler.postDelayed({
+            if (generation != visualStateGeneration) return@postDelayed
+            lastVisualStateAppliedMs = System.currentTimeMillis()
+            suppressHostModeUntilMs = System.currentTimeMillis() + 1200L
+            suppressNativeLevelUntilMs = System.currentTimeMillis() + 1200L
+            val targets = LinkedHashSet<View>()
+            preferred?.takeIf { it.javaClass.simpleName == "VocalAttenuationControl" }?.let { targets.add(it) }
+            synchronized(micViews) { micViews.keys.toList() }
+                .filter { it.javaClass.simpleName == "VocalAttenuationControl" && it.isAttachedToWindow }
+                .forEach { targets.add(it) }
+            vocalControlRef?.get()?.takeIf { it.isAttachedToWindow }?.let { targets.add(it) }
+            var ok=false; var method="none"; var error=""
+            for (ctrlView in targets) {
+                // 1635 landscape: p(true)/r(true) throws inside the host
+                // onTouchStateListener before the collapse/expand coroutine is
+                // launched, so the bar never animates. The boolean only gates
+                // that listener (host mode sync is suppressed by us anyway);
+                // false still runs the native animation. Fall back to true.
+                val m = findMethod(ctrlView.javaClass, if (desired) "r" else "p", Boolean::class.javaPrimitiveType!!)
+                if (m != null) {
+                    for (arg in booleanArrayOf(false, true)) {
+                        try { m.invoke(ctrlView, arg); method=m.name+"("+arg+")"; ok=true; break }
+                        catch (t: Throwable) {
+                            val cause=(t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+                            error=cause.javaClass.simpleName+":"+cause.message
+                        }
+                    }
+                }
+                ctrlView.invalidate()
+            }
+            if (!ok) {
+                for (ctrlView in targets) runCatching {
+                    ctrlView.isSelected = desired; ctrlView.isActivated = desired
+                    if (ctrlView is android.view.ViewGroup) for (i in 0 until ctrlView.childCount) {
+                        ctrlView.getChildAt(i).isActivated = desired
+                        ctrlView.getChildAt(i).isSelected = desired
+                    }
+                    method="activatedFallback"; ok=true
+                }
+            }
+            runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing visualState applied desired=$desired source=$source method=$method ok=$ok targets=${targets.size} err=$error t=${System.currentTimeMillis()}") }
+            // After the host animation settles, repair a mic left
+            // transparent by an interrupted expand/collapse.
+            mainHandler.postDelayed({
+                if (generation != visualStateGeneration) return@postDelayed
+                val targets2 = synchronized(micViews) { micViews.keys.toList() }
+                    .filter { it.javaClass.simpleName == "VocalAttenuationControl" && it.isAttachedToWindow && it.isShown }
+                for (ctrlView in targets2) {
+                    if (ctrlView.alpha < 0.99f) {
+                        logMicForce("visualState settle alphaRestore alpha=${ctrlView.alpha} desired=$desired")
+                        runCatching { ctrlView.animate()?.cancel(); ctrlView.alpha = 1f; ctrlView.invalidate() }
+                    }
+                    restoreMicContentIfStuck(ctrlView, "visualState settle desired=$desired")
+                    restoreBlankExpandedMic(ctrlView, desired)
+                }
+            }, 650L)
+        }, delayMs)
+    }
+
     fun notifyHostSeparationState(active: Boolean) {
         val controller = controllerRef?.get() ?: return
         val posBefore = readControllerPosition(controller)
@@ -1233,11 +1641,13 @@ internal class SingPipelineHooks @JvmOverloads constructor(
         if (active) {
             suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
         }
+        applyHostVisualState(active, "notify")
         mainHandler.post {
             syncingHostState = true
             try {
-                val m = findMethod(controller.javaClass, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)
-                m?.invoke(controller, if (active) 1 else 0)
+                // 1.4.9.6: do NOT invoke host setVocalAttenuationMode / sync seek on
+                // enable: both flush the sink queue -> ~0.5s silence while priming
+                // dry frames are discarded. Engine + r()/p() visual already applied.
                 if (active) {
                     val normalized = SingStemMixer.unmapNativeSlider(
                         currentVocalVolume(),
@@ -1261,9 +1671,8 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             } finally {
                 syncingHostState = false
             }
-            if (active && posBefore >= 0L) {
-                requestSyncSeek(controller, posBefore, delayMs = 80L)
-            } else if (!active && posBefore >= 0L && cushionMs > 240L) {
+            if (false) {
+            } else if (!active && posBefore >= 0L && cushionMs > 240L && !processor.isExitingDrain) {
                 val delayMs = cushionMs - 240L
                 cancelPendingSyncSeek()
                 val disableSeekTask = object : Runnable {
@@ -2021,7 +2430,9 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 override fun before(call: PluginCall) {
                     val target = call.receiver ?: return
                     val buf = call.arguments.firstOrNull() as? ByteBuffer ?: return
-                    if (processor.isEnabled && buf.hasRemaining()) {
+                    if (processor.isEnabled && buf.hasRemaining() &&
+                        !processor.wouldRejectStream(target)
+                    ) {
                         activeVocalsRef = WeakReference(target)
                     }
                     processor.processQueueInput(target, buf)
@@ -2034,10 +2445,9 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     if (!processor.isEnabled) return
-                    val cur = activeVocalsRef?.get()
-                    if (cur != null && cur === call.receiver) {
-                        processor.reset()
-                    }
+                    // Ownership decides: a retired stream's flush only
+                    // ends its retirement, never resets the new stream.
+                    call.receiver?.let { processor.reset(it) }
                 }
             }))
         }
@@ -2046,10 +2456,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     if (!processor.isEnabled) return
-                    val cur = activeVocalsRef?.get()
-                    if (cur != null && cur === call.receiver) {
-                        processor.onEndOfStream()
-                    }
+                    call.receiver?.let { processor.onEndOfStream(it) }
                 }
             }))
         }
@@ -2075,7 +2482,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun after(call: PluginCall) {
                     if (processor.isEnabled && call.result == true) {
-                        call.returnResult(processor.isEnded())
+                        call.returnResult(processor.isEnded(call.receiver))
                     }
                 }
             }))
@@ -2203,6 +2610,13 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 override fun before(call: PluginCall) {
                     call.receiver?.let { controllerRef = WeakReference(it) }
                     if (syncingHostState) return
+                    // Host animates slider level on tap before mode change; that
+                    // flip rewrote preset gains (vocal0->1/accomp1->0) and made
+                    // separation-on ineffective. Only real drags may set level.
+                    if (!activeVocalDrag &&
+                        (processor.isExitingDrain ||
+                            System.currentTimeMillis() < suppressNativeLevelUntilMs)
+                    ) return
                     // Only apply native slider level when Sing is actively running.
                     if (!processor.isEnabled) return
                     val raw = (call.arguments.firstOrNull() as? Number)?.toFloat() ?: 0f
@@ -2242,10 +2656,14 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 override fun before(call: PluginCall) {
                     val controller = call.receiver ?: return
                     controllerRef = WeakReference(controller)
+                    if (System.currentTimeMillis() < suppressHostModeUntilMs) {
+                        runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing hostMode suppressed visualSync t=${System.currentTimeMillis()}") }
+                        call.returnResult(null); return
+                    }
                     if (syncingHostState) return
                     val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
                     val wantEnable = mode == 1
-                    val wasActive = processor.isEnabled
+                    val wasActive = currentSeparationActive()
                     val now = System.currentTimeMillis()
                     if (wasActive != wantEnable && shouldThrottleRapidToggle(now - lastHostToggleMs)) {
                         call.returnResult(null)
@@ -2299,11 +2717,9 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                         call.returnResult(null)
                         return
                     }
-                    if (!wasActive && wantEnable && accepted && posBefore >= 0L) {
-                        requestSyncSeek(controller, posBefore, delayMs = 80L)
-                    }
+                    // 1.4.9.6: no sync seek on enable (sink flush silence).
 
-                    if (wasActive && !wantEnable && posBefore >= 0L && cushionMs > 240L) {
+                    if (wasActive && !wantEnable && posBefore >= 0L && cushionMs > 240L && !processor.isExitingDrain) {
                         val delayMs = cushionMs - 240L
                         cancelPendingSyncSeek()
                         val disableSeekTask = object : Runnable {
@@ -2379,10 +2795,596 @@ internal class SingPipelineHooks @JvmOverloads constructor(
         }
     }
 
+
+    private fun idNameOf(v: View): String = try {
+        if (v.id == View.NO_ID) "" else v.resources.getResourceEntryName(v.id) ?: ""
+    } catch (_: Throwable) { "" }
+
+    private fun collectAll(root: View, out: MutableList<View>) {
+        out.add(root)
+        if (root is ViewGroup) for (i in 0 until root.childCount) collectAll(root.getChildAt(i), out)
+    }
+
+    private fun isMicCandidate(v: View): Boolean =
+        v.javaClass.simpleName == "VocalAttenuationControl" || idNameOf(v) == "vocal_ctrl"
+
+    private fun logMic(msg: String) {
+        val now = System.currentTimeMillis()
+        if (now - micLogMs < 3000L) return
+        micLogMs = now
+        runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing micVis $msg t=$now") }
+    }
+
+    private fun logMicForce(msg: String) {
+        runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing micVis $msg t=${System.currentTimeMillis()}") }
+    }
+
+    /** Track a host mic view; un-hide it if the host already GONE'd it. */
+    private fun registerMicView(v: View) {
+        micViews[v] = true
+        if (v.javaClass.simpleName == "VocalAttenuationControl" &&
+            (v.isAttachedToWindow || vocalControlRef?.get()?.isAttachedToWindow != true)) {
+            vocalControlRef = WeakReference(v)
+        }
+        val transShownForRegister = runCatching {
+            val root = v.rootView
+            val tid = root?.resources?.getIdentifier(
+                "translations_button", "id", runtime.hostPackageName
+            ) ?: 0
+            tid != 0 && root?.findViewById<View>(tid)?.isShown == true
+        }.getOrDefault(false)
+        if (v.visibility == View.GONE &&
+            shouldUnhideMicOnRegister(currentSeparationActive(), transShownForRegister) &&
+            resolveMicVisibility(View.GONE, currentSeparationActive(), isSingReadyForUi()) == View.VISIBLE
+        ) {
+            logMic("register unhide ${v.javaClass.simpleName}/${idNameOf(v)} sep=${currentSeparationActive()}")
+            v.visibility = View.VISIBLE
+            if (v.alpha < 0.99f) { v.animate()?.cancel(); v.alpha = 1f }
+        }
+        ensureMicGuard()
+    }
+
+    private fun discoverMicViews(root: View?) {
+        if (root == null) return
+        val all = mutableListOf<View>(); collectAll(root, all)
+        all.filter { isMicCandidate(it) }.forEach { registerMicView(it) }
+    }
+
+    /**
+     * While separating, restore a mic the host hid for a no-lyrics track
+     * (INVISIBLE/alpha/ancestor), but only when sibling lyrics controls are
+     * shown so immersive auto-hide is untouched. Never moves the view.
+     */
+
+    // 1.4.9.25: host touch never reaches mic gesture listener on no-lyrics
+    // tracks (en/clk already true, alpha shielded, overlay/intercept above).
+    // Own transparent overlay over mic bounds handles tap/long-press only
+    // while separation active and host alpha shield detected.
+    private fun ancestorAlphaOf(v: View): Float {
+        var alpha = 1f
+        var parent = v.parent
+        while (parent is View && parent !== v.rootView) {
+            alpha *= parent.alpha
+            parent = parent.parent
+        }
+        return alpha
+    }
+
+    private fun rectVisibleFractionOf(v: View): Float {
+        if (v.width <= 0 || v.height <= 0) return 0f
+        val rect = android.graphics.Rect()
+        if (!v.getGlobalVisibleRect(rect)) return 0f
+        val area = rect.width().toFloat() * rect.height().toFloat()
+        return area / (v.width.toFloat() * v.height.toFloat())
+    }
+
+    private fun isOverlayTargetVisible(v: View): Boolean = shouldShowMicOverlay(
+        isShown = v.isShown,
+        micAlpha = v.alpha,
+        ancestorAlpha = ancestorAlphaOf(v),
+        rectVisibleFraction = rectVisibleFractionOf(v),
+        windowVisible = v.windowVisibility == View.VISIBLE
+    )
+
+    private fun isLandscape(v: View?): Boolean {
+        if (v == null) return false
+        val root = v.rootView
+        if (root != null && root.width > 0 && root.height > 0) return root.width > root.height
+        return v.resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    }
+
+    private fun ensureMicOverlay(mic: View) {
+        if (autoHideEpisode || !isOverlayTargetVisible(mic)) { hideMicOverlay(); return }
+        val root = mic.rootView as? ViewGroup ?: return
+        var ov = micOverlay
+        if (ov == null || ov.parent !== root) {
+            ov?.let { (it.parent as? ViewGroup)?.removeView(it) }
+            ov = View(mic.context)
+            ov.isClickable = false
+            var downAt = 0L; var longFired = false; var longTask: Runnable? = null; var nativeHandled = false
+            ov.setOnTouchListener { _, ev ->
+                val target = micOverlayTarget?.get()
+                // 1.5.1.7: buttons hidden (auto-hide) -> overlay must
+                // disappear and never consume any part of the gesture,
+                // or it blocks lyrics scrolling under it.
+                if (target == null || !isOverlayTargetVisible(target)) {
+                    hideMicOverlay(); return@setOnTouchListener false
+                }
+                fun forward(): Boolean {
+                    if (target == null || !target.isAttachedToWindow) return false
+                    val copy = MotionEvent.obtain(ev)
+                    val ml = IntArray(2); target.getLocationInWindow(ml)
+                    val ol = IntArray(2); ov.getLocationInWindow(ol)
+                    copy.offsetLocation((ol[0] - ml[0]).toFloat(), (ol[1] - ml[1]).toFloat())
+                    val handled = runCatching { target.dispatchTouchEvent(copy) }.getOrDefault(false)
+                    copy.recycle(); return handled
+                }
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        // Lyrics page gone (control page/menu): let the
+                        // touch fall through instead of toggling the mic.
+                        if (target == null || !isOverlayTargetVisible(target)) {
+                            logMicForce("overlay down passThrough alpha=${target?.alpha}")
+                            return@setOnTouchListener false
+                        }
+                        downAt = ev.eventTime; longFired = false
+                        val before = lastNativeMicDownMs
+                        forward()
+                        nativeHandled = lastNativeMicDownMs != before
+                        logMicForce("overlay down nativeHandled=$nativeHandled sep=${currentSeparationActive()}")
+                        if (!nativeHandled) {
+                            val task = Runnable {
+                                if (!shouldOpenMixerOnLongPress(
+                                        currentSeparationActive(), isLandscape(target)
+                                    )) return@Runnable
+                                longFired = true
+                                target?.let { t ->
+                                    runCatching { t.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+                                    logMicForce("overlay longPress openMixer landscape=${isLandscape(t)} sep=${currentSeparationActive()}")
+                                    onLongPressVocalControl(t)
+                                }
+                            }
+                            longTask = task; mainHandler.postDelayed(task, 400L)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> { forward(); true }
+                    MotionEvent.ACTION_UP -> {
+                        longTask?.let { mainHandler.removeCallbacks(it) }
+                        forward()
+                        if (!nativeHandled && !longFired && ev.eventTime - downAt < 400L) {
+                            val desired = !currentSeparationActive()
+                            logMicForce("overlay tap fallback toggle desired=$desired")
+                            if (onUserToggleSeparation(desired)) {
+                                applyHostVisualState(desired, "overlayTap")
+                                notifyHostSeparationState(desired)
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> { longTask?.let { mainHandler.removeCallbacks(it) }; forward(); true }
+                    else -> true
+                }
+            }
+            root.addView(ov, ViewGroup.LayoutParams(1, 1))
+            micOverlay = ov
+            logMic("overlay installed")
+        }
+        micOverlayTarget = WeakReference(mic)
+        val loc = IntArray(2); mic.getLocationInWindow(loc)
+        val rloc = IntArray(2); root.getLocationInWindow(rloc)
+        val lp = ov.layoutParams
+        if (lp.width != mic.width || lp.height != mic.height) {
+            lp.width = mic.width; lp.height = mic.height; ov.layoutParams = lp
+        }
+        val nx = (loc[0] - rloc[0]).toFloat(); val ny = (loc[1] - rloc[1]).toFloat()
+        if (kotlin.math.abs(ov.x - nx) > 0.5f) ov.x = nx
+        if (kotlin.math.abs(ov.y - ny) > 0.5f) ov.y = ny
+        if (ov.visibility != View.VISIBLE) { ov.visibility = View.VISIBLE; ov.bringToFront() }
+    }
+    private fun hideMicOverlay() { micOverlay?.visibility = View.GONE }
+
+    // 1.4.9.27: same host shield hits translations_button on no-lyrics
+    // tracks (alpha faded, touch intercepted above). Transparent overlay
+    // forwards touch to the button; fallback performClick if unhandled.
+    private fun ensureTransOverlay(trans: View) {
+        if (autoHideEpisode || !isOverlayTargetVisible(trans)) { hideTransOverlay(); return }
+        val root = trans.rootView as? ViewGroup ?: return
+        var ov = transOverlay
+        if (ov == null || ov.parent !== root) {
+            ov?.let { (it.parent as? ViewGroup)?.removeView(it) }
+            ov = View(trans.context)
+            ov.isClickable = false
+            var downAt = 0L; var forwardedHandled = false
+            ov.setOnTouchListener { _, ev ->
+                val target = transOverlayTarget?.get()
+                if (target == null || !isOverlayTargetVisible(target)) {
+                    hideTransOverlay(); return@setOnTouchListener false
+                }
+                fun forward(): Boolean {
+                    if (target == null || !target.isAttachedToWindow) return false
+                    val copy = MotionEvent.obtain(ev)
+                    val tl = IntArray(2); target.getLocationInWindow(tl)
+                    val ol = IntArray(2); ov.getLocationInWindow(ol)
+                    copy.offsetLocation((ol[0] - tl[0]).toFloat(), (ol[1] - tl[1]).toFloat())
+                    val handled = runCatching { target.dispatchTouchEvent(copy) }.getOrDefault(false)
+                    copy.recycle(); return handled
+                }
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        if (target == null || !isOverlayTargetVisible(target)) {
+                            return@setOnTouchListener false
+                        }
+                        downAt = ev.eventTime; forwardedHandled = forward()
+                        logMicForce("trans overlay down handled=$forwardedHandled")
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> { forward(); true }
+                    MotionEvent.ACTION_UP -> {
+                        val upHandled = forward()
+                        if (!forwardedHandled && !upHandled && ev.eventTime - downAt < 400L) {
+                            logMicForce("trans overlay tap fallback performClick")
+                            target?.let { t ->
+                                t.isEnabled = true; t.isClickable = true
+                                runCatching { t.performClick() }
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> { forward(); true }
+                    else -> true
+                }
+            }
+            root.addView(ov, ViewGroup.LayoutParams(1, 1))
+            transOverlay = ov
+            logMic("trans overlay installed")
+        }
+        transOverlayTarget = WeakReference(trans)
+        val loc = IntArray(2); trans.getLocationInWindow(loc)
+        val rloc = IntArray(2); root.getLocationInWindow(rloc)
+        val lp = ov.layoutParams
+        if (lp.width != trans.width || lp.height != trans.height) {
+            lp.width = trans.width; lp.height = trans.height; ov.layoutParams = lp
+        }
+        val nx = (loc[0] - rloc[0]).toFloat(); val ny = (loc[1] - rloc[1]).toFloat()
+        if (kotlin.math.abs(ov.x - nx) > 0.5f) ov.x = nx
+        if (kotlin.math.abs(ov.y - ny) > 0.5f) ov.y = ny
+        if (ov.visibility != View.VISIBLE) { ov.visibility = View.VISIBLE; ov.bringToFront() }
+    }
+    private fun hideTransOverlay() { transOverlay?.visibility = View.GONE }
+
+    private fun ensureMicGuard() {
+        if (micGuard != null) return
+        val r = object : Runnable {
+            override fun run() {
+                if (!installed) { micGuard = null; return }
+                try {
+                    // 1.4.9.29: process only the single visible mic. Stale
+                    // mic instances (other sheets) previously hid the
+                    // overlays installed for the visible one, and gating on
+                    // Sing-ready left a shown mic unclickable. Overlay
+                    // forwarding is harmless when native touch works.
+                    run {
+                        val views = synchronized(micViews) { micViews.keys.toList() }
+                        val best = views.filter { it.isAttachedToWindow }
+                            .maxByOrNull { (if (it.isShown) 1L shl 40 else 0L) + it.width.toLong() * it.height }
+                        logMic("guard views=${views.size} shown=${best?.isShown} alpha=${best?.alpha} scale=${best?.scaleX}x${best?.scaleY} size=${best?.width}x${best?.height} sep=${currentSeparationActive()} ready=${isSingReadyForUi()}")
+                        for (mic in listOfNotNull(best)) {
+                            // 1.5.1.3: update auto-hide latch before any
+                            // continue, so a fade ending in INVISIBLE /
+                            // ancestor-alpha 0 still latches the episode.
+                            run {
+                                val rootE = mic.rootView
+                                val transIdE = rootE?.resources?.getIdentifier(
+                                    "translations_button", "id", runtime.hostPackageName) ?: 0
+                                val transE = if (transIdE != 0) rootE?.findViewById<View>(transIdE) else null
+                                val effE = mic.alpha * ancestorAlphaOf(mic)
+                                val transEAlpha = transE?.alpha ?: 1f
+                                if (effE >= 0.99f && transEAlpha >= 0.99f) chromeWasShown = true
+                                val wasE = autoHideEpisode
+                                autoHideEpisode = nextAutoHideEpisode(
+                                    autoHideEpisode, chromeWasShown, effE, transEAlpha
+                                )
+                                if (autoHideEpisode != wasE) {
+                                    logMicForce(
+                                        "autoHideEpisode=$autoHideEpisode effMic=$effE trans=$transEAlpha " +
+                                            "shown=${mic.isShown} micEn=${mic.isEnabled} micClk=${mic.isClickable} " +
+                                            "transEn=${transE?.isEnabled} transClk=${transE?.isClickable}"
+                                    )
+                                    if (autoHideEpisode) alphaLowTicks = 0
+                                }
+                                // 1.5.1.7: as soon as the buttons are
+                                // hidden (auto-hide episode or both faded
+                                // out), the mic/translation overlays must
+                                // disappear so they cannot block lyrics
+                                // scrolling in the lower half.
+                                if (autoHideEpisode || (effE <= 0.05f && transEAlpha <= 0.05f)) {
+                                    hideMicOverlay(); hideTransOverlay()
+                                }
+                            }
+                            if (!mic.isShown) { hideMicOverlay(); hideTransOverlay(); continue }
+                            // 1.4.9.30: lyrics page not visible (dynamic
+                            // cover ended -> control page): ancestors faded
+                            // or mic clipped off-screen. Hide overlays and
+                            // do not alphaRestore/unshield there, or the
+                            // overlay sits over the menu button.
+                            val ancAlpha = ancestorAlphaOf(mic)
+                            val rectFrac = rectVisibleFractionOf(mic)
+                            if (ancAlpha <= 0.02f || rectFrac < 0.5f ||
+                                mic.windowVisibility != View.VISIBLE
+                            ) {
+                                logMic("guard pageHidden ancAlpha=$ancAlpha rect=$rectFrac alpha=${mic.alpha}")
+                                hideMicOverlay(); hideTransOverlay(); continue
+                            }
+                            ensureMicOverlay(mic)
+                            val hiddenAncestors = mutableListOf<View>()
+                            var parent = mic.parent
+                            while (parent is View && parent !== mic.rootView) {
+                                if (parent.visibility != View.VISIBLE) hiddenAncestors.add(parent)
+                                parent = parent.parent
+                            }
+                            // 1.4.9.24: host also shields no-lyrics controls
+                            // (disabled/non-clickable, alpha ~0.35) so visible
+                            // mic/translate receive no touch (no tap log).
+                            // Restore interaction on mic, translate, ancestors.
+                            val root0 = mic.rootView
+                            val transId0 = root0?.resources?.getIdentifier(
+                                "translations_button", "id", runtime.hostPackageName) ?: 0
+                            val trans0 = if (transId0 != 0) root0?.findViewById<View>(transId0) else null
+                            if (trans0 != null && trans0.isShown) ensureTransOverlay(trans0) else hideTransOverlay()
+                            // Blank page after cold start (no-lyrics): mic and
+                            // translate stay alpha=0, so the buttons are
+                            // missing even though overlays work. Restore alpha
+                            // once per episode (2 low ticks = not mid-animation),
+                            // then stay out of the host fade until it shows
+                            // them again on its own.
+                            val micAlpha = mic.alpha
+                            val transAlpha = trans0?.alpha ?: 1f
+                            // 1.4.9.32: immersive auto-hide also fades mic/trans
+                            // (alpha 0.86->0 over ~seconds, still enabled).
+                            // Restoring alpha mid-fade cancelled the host
+                            // animation and broke its hidden state: lyrics
+                            // would not scroll, swipe-down only exited.
+                            // Only restore when host-shielded (no-lyrics:
+                            // disabled/non-clickable), never for plain fade.
+                            // 1.5.1.2: shield is per-control (a translations
+                            // button disabled for no-translation must not
+                            // make the mic look shielded) and alpha must be
+                            // stable, so a descending auto-hide fade is
+                            // never interrupted even if a control is disabled.
+                            val micShielded = !mic.isEnabled || !mic.isClickable
+                            val transShielded = trans0 != null &&
+                                (!trans0.isEnabled || !trans0.isClickable)
+                            val micFading = isAlphaFading(lastMicAlpha, micAlpha)
+                            val transFading = isAlphaFading(lastTransAlpha, transAlpha)
+                            lastMicAlpha = micAlpha; lastTransAlpha = transAlpha
+                            // 1.5.1.3: latch auto-hide episode. Effective
+                            // alpha includes ancestors (host may fade the
+                            // chrome group, not the mic itself).
+                            val effMicAlpha = micAlpha * ancAlpha
+                            if (effMicAlpha >= 0.99f && transAlpha >= 0.99f) {
+                                chromeWasShown = true
+                            }
+                            val wasEpisode = autoHideEpisode
+                            autoHideEpisode = nextAutoHideEpisode(
+                                autoHideEpisode, chromeWasShown, effMicAlpha, transAlpha
+                            )
+                            if (autoHideEpisode != wasEpisode) {
+                                logMicForce(
+                                    "autoHideEpisode=$autoHideEpisode effMic=$effMicAlpha " +
+                                        "trans=$transAlpha micEn=${mic.isEnabled} micClk=${mic.isClickable} " +
+                                        "transEn=${trans0?.isEnabled} transClk=${trans0?.isClickable}"
+                                )
+                                if (autoHideEpisode) alphaLowTicks = 0
+                            }
+                            if (micAlpha >= 0.99f && transAlpha >= 0.99f) {
+                                alphaRestoreArmed = true; alphaLowTicks = 0
+                            } else if (alphaRestoreArmed && mic.width > 0 &&
+                                trans0?.isShown == true && shouldAlphaRestore(
+                                    micAlpha, transAlpha, micShielded, transShielded,
+                                    micFading, transFading, autoHideEpisode
+                                )
+                            ) {
+                                alphaLowTicks++
+                                if (alphaLowTicks >= 2) {
+                                    alphaRestoreArmed = false; alphaLowTicks = 0
+                                    logMicForce("alphaRestore mic=$micAlpha trans=$transAlpha micShielded=$micShielded transShielded=$transShielded sep=${currentSeparationActive()}")
+                                    if (micShielded && !micFading) {
+                                        runCatching { mic.animate()?.cancel(); mic.alpha = 1f }
+                                        // 1.5.1.13: do NOT un-fade ancestors.
+                                        // The title/star row shares the mic's
+                                        // chrome-group ancestors and the host
+                                        // fades it out on the lyrics page;
+                                        // restoring ancestor alpha brought the
+                                        // title row back on top of the
+                                        // translation/mic row after frequent
+                                        // track switches (09:25 screenshot:
+                                        // title+star overlapping both buttons
+                                        // while separation was on). Restore
+                                        // only the controls themselves; a
+                                        // genuinely hidden page is already
+                                        // excluded by the ancAlpha guard above.
+                                        logMic("alphaRestore ancAlpha=$ancAlpha (ancestors untouched)")
+                                    }
+                                    if (transShielded && !transFading) {
+                                        trans0?.let { t -> runCatching { t.animate()?.cancel(); t.alpha = 1f } }
+                                    }
+                                    // Alpha back to 1: overlay may show now.
+                                    ensureMicOverlay(mic)
+                                    trans0?.let { if (it.isShown) ensureTransOverlay(it) }
+                                }
+                            } else {
+                                alphaLowTicks = 0
+                            }
+                            // 1.5.1.10: mic alone transparent (rapid taps),
+                            // translations fully shown: restore mic alpha
+                            // after 2 stable ticks; repeatable, not once
+                            // per episode, since each burst of taps can
+                            // re-interrupt the host animation.
+                            if (mic.width > 0 && shouldRestoreMicAlphaOnly(
+                                    micAlpha, transAlpha, trans0?.isShown == true,
+                                    micFading, autoHideEpisode
+                                )
+                            ) {
+                                micAlphaOnlyLowTicks++
+                                if (micAlphaOnlyLowTicks >= 2) {
+                                    micAlphaOnlyLowTicks = 0
+                                    logMicForce("alphaRestore micOnly mic=$micAlpha trans=$transAlpha sep=${currentSeparationActive()}")
+                                    runCatching { mic.animate()?.cancel(); mic.alpha = 1f; mic.invalidate() }
+                                    ensureMicOverlay(mic)
+                                }
+                            } else {
+                                micAlphaOnlyLowTicks = 0
+                            }
+                            // 1.5.1.11/.12: mic invisible with alpha=1
+                            // (stuck near-zero scale only; translation
+                            // and child alpha/visibility are legitimate
+                            // host state) while translations are fully
+                            // shown: repair after 2 stable ticks so a
+                            // legit expand/collapse animation is never
+                            // interrupted mid-flight.
+                            if (mic.width > 0 && shouldRestoreMicContent(
+                                    transAlpha, trans0?.isShown == true, autoHideEpisode
+                                ) && micContentStuck(mic)
+                            ) {
+                                micContentStuckTicks++
+                                if (micContentStuckTicks >= 2) {
+                                    micContentStuckTicks = 0
+                                    restoreMicContentIfStuck(mic, "guard")
+                                    ensureMicOverlay(mic)
+                                }
+                            } else {
+                                micContentStuckTicks = 0
+                            }
+                            // 1.5.1.2: never unshield mid auto-hide fade either;
+                            // re-enabling controls while the host is hiding
+                            // them can break its hidden state the same way.
+                            // 1.5.1.14: unshield only on the lyrics page
+                            // (translations sibling shown); enabling
+                            // ancestors/controls during cover<->lyrics
+                            // transitions fights host chrome state.
+                            val shielded = !autoHideEpisode && !micFading && !transFading &&
+                                trans0?.isShown == true &&
+                                (micShielded || transShielded ||
+                                    hiddenAncestors.any { !it.isEnabled })
+                            if (shielded) {
+                                logMic("unshield mic en=${mic.isEnabled} clk=${mic.isClickable} alpha=${mic.alpha} trans en=${trans0?.isEnabled} clk=${trans0?.isClickable} alpha=${trans0?.alpha}")
+                                var par = mic.parent
+                                while (par is View && par !== mic.rootView) {
+                                    if (!par.isEnabled) par.isEnabled = true
+                                    par = par.parent
+                                }
+                                if (micShielded) { mic.isEnabled = true; mic.isClickable = true }
+                                // Do not cancel host fade / force alpha: fighting
+                                // it every 400ms retriggers recompose+lyrics fetch.
+                                // 1.4.9.29: host shield also applies at
+                                // alpha=1; never hide overlay for alpha.
+                                ensureMicOverlay(mic)
+                                // Only unshield translations together with the
+                                // mic (no-lyrics shield); alone it usually
+                                // means no translation for this track.
+                                if (micShielded && transShielded) {
+                                    trans0?.let { it.isEnabled = true; it.isClickable = true }
+                                }
+                            }
+                            if (mic.isShown && mic.alpha >= 0.99f && mic.isEnabled) {
+                                ensureMicOverlay(mic)
+                                continue
+                            }
+                            val root = mic.rootView ?: continue
+                            val transId = root.resources.getIdentifier(
+                                "translations_button", "id", runtime.hostPackageName
+                            )
+                            val trans = if (transId != 0) root.findViewById<View>(transId) else null
+                            val siblingsShown = trans?.isShown == true
+                            val restoreSelf = !autoHideEpisode && shouldRestoreMic(
+                                separationActive = true,
+                                micVisibility = mic.visibility,
+                                micAlpha = mic.alpha,
+                                siblingControlsShown = siblingsShown
+                            )
+                            if (autoHideEpisode) continue
+                            if (!restoreSelf && hiddenAncestors.isEmpty()) continue
+                            if (!siblingsShown) continue
+                            logMic(
+                                "guard restore ${mic.javaClass.simpleName}/${idNameOf(mic)} " +
+                                    "vis=${mic.visibility} alpha=${mic.alpha} " +
+                                    "ancestors=${hiddenAncestors.map { "${it.javaClass.simpleName}/${idNameOf(it)}:${it.visibility}" }}"
+                            )
+                            // 1.5.1.13: never resurrect hidden ancestors
+                            // either (same title-row overlap as above);
+                            // only the mic itself.
+                            mic.visibility = View.VISIBLE
+                            ensureMicOverlay(mic)
+                        }
+                    }
+                } catch (_: Throwable) {}
+                mainHandler.postDelayed(this, 400L)
+            }
+        }
+        micGuard = r
+        mainHandler.post(r)
+    }
+
+    /**
+     * Block the host's GONE write on the mic itself (no-lyrics tracks).
+     * View.setVisibility is hooked globally but only GONE writes on mic
+     * candidates are touched; also hook a control-class override if present,
+     * since an optimized super-call may bypass the View entry.
+     */
+    private fun installMicVisibilityHook(controlCls: Class<*>) {
+        val targets = mutableListOf<Method>()
+        runCatching {
+            targets.add(
+                View::class.java.getDeclaredMethod("setVisibility", Int::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+            )
+        }
+        runCatching {
+            controlCls.getDeclaredMethod("setVisibility", Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+                .takeIf { it.declaringClass == controlCls }
+                ?.let { targets.add(it) }
+        }
+        for (m in targets) {
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    val requested = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
+                    if (requested != View.GONE) return
+                    val v = call.receiver as? View ?: return
+                    if (!micViews.containsKey(v) && !isMicCandidate(v)) return
+                    val resolved = resolveMicVisibility(
+                        requested, currentSeparationActive(), isSingReadyForUi()
+                    )
+                    if (resolved == requested) return
+                    if (call.arguments.isNotEmpty()) call.arguments[0] = resolved
+                    logMic("block GONE ${v.javaClass.simpleName}/${idNameOf(v)} sep=${currentSeparationActive()}")
+                    registerMicView(v)
+                }
+            }))
+        }
+    }
+
     private fun installVocalControlTouchHooks(cl: ClassLoader) {
         val controlCls = findClass(VOCAL_CONTROL_VIEW, cl)
             ?: findClass(VOCAL_CONTROL_VIEW_FALLBACK, cl)
             ?: return
+        // 1.4.9.23: mic must stay reachable on no-lyrics tracks. Register it
+        // on attach and block host GONE writes; no positioning is touched
+        // (1.4.9.21/.22 landscape positioning reverted to 1.4.9.20 behavior).
+        installMicVisibilityHook(controlCls)
+        ensureMicGuard()
+        try {
+            val m = View::class.java.getDeclaredMethod("onAttachedToWindow")
+            m.isAccessible = true
+            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    val v = call.receiver as? View ?: return
+                    if (controlCls.isInstance(v)) registerMicView(v)
+                }
+            }))
+        } catch (_: Throwable) {}
         // Discover Apple Music's native non-zero vocal floor constant (if present) for linear rescaling.
         try {
             for (f in controlCls.declaredFields) {
@@ -2419,7 +3421,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 m.isAccessible = true
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun before(call: PluginObservation) {
-                        (call.receiver as? View)?.let { vocalControlRef = WeakReference(it) }
+                        (call.receiver as? View)?.let { registerMicView(it) }
                     }
                 }))
             }
@@ -2430,7 +3432,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 override fun before(call: PluginCall) {
                     val ctrlView = call.receiver as? View
                     if (ctrlView != null) {
-                        vocalControlRef = WeakReference(ctrlView)
+                        registerMicView(ctrlView)
                     }
                     val value = (call.arguments.firstOrNull() as? Number)?.toFloat() ?: return
                     if (value.isFinite()) {
@@ -2488,9 +3490,45 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 vocalGestureStates.getOrPut(listener) { VocalTouchGestureState() }
             }
 
-        fun openMixerFromDoubleTap(state: VocalTouchGestureState, controlView: View, v: View?) {
+        fun clearPendingTapFeedback(state: VocalTouchGestureState) {
+            // 1.5.1.12: long press twitched twice — DOWN shrinks the
+            // mic to 0.92, then the long-press trigger (mixer at
+            // 400ms / native slider expand at ~280ms) cancelled the
+            // pending tap and bounced scale back to 1 while the
+            // finger was still down. Keep the pressed scale for the
+            // whole hold; the UP/CANCEL path (fingerDown=false)
+            // restores it exactly once.
+            if (state.fingerDown) return
+            state.pendingTapPressedView?.get()?.let { v ->
+                v.isPressed = false
+                runCatching { v.animate().scaleX(1f).scaleY(1f).setDuration(110L).start() }
+            }
+            state.pendingTapPressedView = null
+        }
+
+        fun logTap(msg: String) {
+            runCatching { com.tcrrry.lyrics.plugin.PluginDiagnosticLog.recordSing("Sing mic tap $msg t=${System.currentTimeMillis()}") }
+        }
+
+        fun cancelPendingSingleTap(state: VocalTouchGestureState) {
             state.pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
             state.pendingSingleTapRunnable = null
+            clearPendingTapFeedback(state)
+        }
+
+        fun openMixerFromDoubleTap(state: VocalTouchGestureState, controlView: View, v: View?) {
+            // Double tap: revert the optimistic single-tap toggle first.
+            val prev = state.optimisticPrevious
+            if (prev != null && state.optimisticDesired != null &&
+                state.optimisticDesired != prev
+            ) {
+                logTap("doubleTap revert optimistic to=$prev")
+                suppressNativeLevelUntilMs = System.currentTimeMillis() + 900L
+                if (onUserToggleSeparation(prev)) { applyHostVisualState(prev, "doubleTapRevert"); notifyHostSeparationState(prev) }
+            }
+            state.optimisticDesired = null
+            state.optimisticPrevious = null
+            cancelPendingSingleTap(state)
             cancelPendingLongPressExpand(state)
             state.doubleTapHandled = true
             state.doubleTapCandidate = false
@@ -2506,27 +3544,78 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             onLongPressVocalControl(controlView)
         }
 
+        fun cancelPendingLongPressMixer(state: VocalTouchGestureState) {
+            state.pendingLongPressMixerRunnable?.let { mainHandler.removeCallbacks(it) }
+            state.pendingLongPressMixerRunnable = null
+        }
+
+        fun openMixerFromLongPress(state: VocalTouchGestureState, controlView: View) {
+            // Long press opens the mixer only: no optimistic toggle was
+            // applied on DOWN, and suppressUpTapFallback stops the UP
+            // from toggling separation on release.
+            logTap("longPress openMixer")
+            cancelPendingSingleTap(state)
+            cancelPendingLongPressExpand(state)
+            cancelPendingLongPressMixer(state)
+            state.longPressMixerHandled = true
+            state.doubleTapCandidate = false
+            state.suppressUpTapFallback = true
+            state.expandedOrDragged = true
+            state.inOnScroll = false
+            if (activeScrollState === state) activeScrollState = null
+            activeVocalDrag = false
+            setDisallowParentIntercept(controlView, false)
+            clearPendingTapFeedback(state)
+            runCatching { controlView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+            onLongPressVocalControl(controlView)
+        }
+
         fun scheduleVocalTapOrDoubleTap(state: VocalTouchGestureState, controlView: View, nowUp: Long) {
-            if (state.pendingSingleTapRunnable != null &&
-                shouldTriggerDoubleTapMixer(nowUp - state.lastTapUpTimeMs)
-            ) {
-                openMixerFromDoubleTap(state, controlView, null)
-                return
-            }
-            state.pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
+            // Single tap only toggles separation. Double tap no longer
+            // opens the mixer (it toggled on then off); long press does.
+            cancelPendingSingleTap(state)
             state.lastTapUpTimeMs = nowUp
+            // Optimistic toggle on tap UP: do not wait 250ms double-tap window
+            // + host performClick animation (~390ms) before activating.
+            // Double tap reverts this and opens the mixer instead.
+            val previous = currentSeparationActive()
+            val desired = !previous
+            suppressNativeLevelUntilMs = System.currentTimeMillis() + 900L
+            val accepted = onUserToggleSeparation(desired)
+            logTap("up optimisticToggle desired=$desired previous=$previous accepted=$accepted")
+            if (accepted) {
+                state.optimisticPrevious = previous
+                state.optimisticDesired = desired
+                applyHostVisualState(desired, "optimisticUp", controlView)
+                notifyHostSeparationState(desired)
+            }
+            // Immediate feedback while the 250 ms double-tap window runs: the tap
+            // itself is only dispatched after the window, but the user should not
+            // stare at an unresponsive mic button in the meantime.
+            state.pendingTapPressedView = WeakReference(controlView)
+            logTap("up scheduleSingleTap windowMs=140")
+            runCatching {
+                controlView.isPressed = true
+                controlView.animate().scaleX(0.92f).scaleY(0.92f).setDuration(70L)
+                    .withEndAction { runCatching { controlView.animate().scaleX(1f).scaleY(1f).setDuration(140L).start() } }
+                    .start()
+                controlView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
             val tapTask = object : Runnable {
                 override fun run() {
                     if (state.pendingSingleTapRunnable === this) {
                         state.pendingSingleTapRunnable = null
                     }
-                    if (installed && controlView.isAttachedToWindow) {
-                        runCatching { controlView.performClick() }
-                    }
+                    clearPendingTapFeedback(state)
+                    // Confirm only: toggle already applied optimistically on UP.
+                    // performClick here would double-toggle via host mode hook.
+                    logTap("singleTap confirm desired=${state.optimisticDesired}")
+                    state.optimisticDesired = null
+                    state.optimisticPrevious = null
                 }
             }
             state.pendingSingleTapRunnable = tapTask
-            mainHandler.postDelayed(tapTask, DOUBLE_TAP_CONFIRM_WINDOW_MS)
+            mainHandler.postDelayed(tapTask, 140L)
         }
 
         var onTouchHooked = false
@@ -2541,7 +3630,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                     val state = gestureState(listener)
                     val control = resolveOuterVocalControl(listener, controlCls, v)
                     val controlView = (control as? View) ?: v
-                    vocalControlRef = WeakReference(controlView)
+                    registerMicView(controlView)
 
                     when (ev.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
@@ -2552,6 +3641,23 @@ internal class SingPipelineHooks @JvmOverloads constructor(
 
                             cancelPendingLongPressExpand(state)
                             state.fingerDown = true
+                            // Pressed animation must start on DOWN, not after the
+                            // 250 ms double-tap window (vibration was immediate,
+                            // the visual lagged behind it).
+                            state.pendingTapPressedView = WeakReference(controlView)
+                            lastNativeMicDownMs = System.currentTimeMillis()
+                            logTap("down pressedAnimationStart view=${controlView.javaClass.simpleName}")
+                            runCatching {
+                                controlView.isPressed = true
+                                // Host custom view has no pressed-state drawable:
+                                // isPressed alone is invisible. Scale is visible
+                                // on the same frame as DOWN.
+                                controlView.animate().scaleX(0.92f).scaleY(0.92f).setDuration(70L).start()
+                                if (v !== controlView) {
+                                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(70L).start()
+                                }
+                                controlView.invalidate()
+                            }
                             state.allowNativeShowPress = false
                             state.downTimeMs = ev.eventTime
                             state.downX = ev.rawX
@@ -2568,6 +3674,28 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                             state.singleTapUpFired = false
                             state.suppressUpTapFallback = false
                             if (activeScrollState === state) activeScrollState = null
+                            state.longPressMixerHandled = false
+                            cancelPendingLongPressMixer(state)
+                            val mixerTask = object : Runnable {
+                                override fun run() {
+                                    if (state.pendingLongPressMixerRunnable === this) {
+                                        state.pendingLongPressMixerRunnable = null
+                                    }
+                                    if (state.fingerDown && !state.exceededTouchSlop &&
+                                        !state.scrolledOrDragged && !state.longPressMixerHandled
+                                    ) {
+                                        openMixerFromLongPress(state, controlView)
+                                    }
+                                }
+                            }
+                            if (shouldOpenMixerOnLongPress(
+                                    currentSeparationActive(), isLandscape(controlView)
+                                )) {
+                                state.pendingLongPressMixerRunnable = mixerTask
+                                mainHandler.postDelayed(mixerTask, VOCAL_LONG_PRESS_MIXER_MS)
+                            } else {
+                                logTap("longPress mixer suppressed sep=true landscape=false")
+                            }
                             state.lastDetentZone = resolveSliderDetentZone(
                                 SingStemMixer.unmapNativeSlider(
                                     currentVocalVolume(),
@@ -2593,27 +3721,27 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                                 }
                                 if (hypot((ev.rawX - state.downX).toDouble(), (ev.rawY - state.downY).toDouble()) > slop) {
                                     cancelPendingLongPressExpand(state)
+                                    cancelPendingLongPressMixer(state)
                                     state.exceededTouchSlop = true
                                     state.expandedOrDragged = true
                                     state.scrolledOrDragged = true
                                     state.doubleTapCandidate = false
                                     state.suppressUpTapFallback = true
-                                    state.pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
-                                    state.pendingSingleTapRunnable = null
+                                    cancelPendingSingleTap(state)
                                 }
                             }
                         }
                         MotionEvent.ACTION_UP -> {
+                            logTap("up")
+                            if (v !== controlView) runCatching {
+                                v.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                            }
                             state.fingerDown = false
                             cancelPendingLongPressExpand(state)
-                            if (state.doubleTapCandidate &&
-                                !state.exceededTouchSlop &&
-                                !state.scrolledOrDragged &&
-                                !state.doubleTapHandled
-                            ) {
-                                state.doubleTapCandidate = false
+                            cancelPendingLongPressMixer(state)
+                            if (state.longPressMixerHandled) {
+                                state.longPressMixerHandled = false
                                 state.suppressUpTapFallback = true
-                                openMixerFromDoubleTap(state, controlView, v)
                                 call.returnResult(true)
                                 return
                             }
@@ -2649,7 +3777,11 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                                     } catch (_: Throwable) {}
                                     lastNativeSliderRaw = 1.0f
                                     lastNativeSliderDragMs = System.currentTimeMillis()
-                                    if (processor.isEnabled) {
+                                    // Only a real drag may rewrite gains; a tap UP
+                                    // clamp flipping vocal/accomp broke presets.
+                                    if (processor.isEnabled && !processor.isExitingDrain &&
+                                        (state.exceededTouchSlop || state.scrolledOrDragged)
+                                    ) {
                                         onNativeSliderLevel(1.0f)
                                     }
                                 }
@@ -2658,7 +3790,10 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                         }
                         MotionEvent.ACTION_CANCEL -> {
                             state.fingerDown = false
+                            cancelPendingSingleTap(state)
                             cancelPendingLongPressExpand(state)
+                            cancelPendingLongPressMixer(state)
+                            state.longPressMixerHandled = false
                             state.doubleTapCandidate = false
                             state.inOnScroll = false
                             state.virtualFractionInitialized = false
@@ -2711,6 +3846,11 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                                 call.returnResult(true)
                             }
                         }
+                        // No pending tap (suppressed/long-press/drag): release the
+                        // DOWN pressed visual instead of leaving it stuck.
+                        if (state.pendingSingleTapRunnable == null && !state.fingerDown) {
+                            clearPendingTapFeedback(state)
+                        }
                     }
                 }
             }))
@@ -2721,10 +3861,8 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     val listener = call.receiver ?: return
-                    val state = gestureState(listener)
-                    if (!state.doubleTapHandled) {
-                        state.doubleTapCandidate = true
-                    }
+                    // Double tap intentionally does nothing now; the
+                    // mixer opens on long press instead.
                     call.returnResult(true)
                 }
             }))
@@ -2742,7 +3880,13 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                     // anywhere on the slider cancel Sing instead of entering drag mode, and
                     // re-trigger native onShowPress after an intentional long-press (~280ms total).
                     call.returnResult(null)
-                    if (!processor.isEnabled ||
+                    // 1.4.9.30: separation on -> long-press alone expands
+                    // the native slider (drag then adjusts), no mixer.
+                    // Separation off -> keep expansion suppressed so the
+                    // 400ms long-press mixer wins.
+                    if (!currentSeparationActive() ||
+                        isLandscape(vocalControlRef?.get()) ||
+                        !processor.isEnabled ||
                         !state.fingerDown ||
                         state.scrolledOrDragged ||
                         state.exceededTouchSlop ||
@@ -2764,7 +3908,8 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                             state.pendingShowPressEvent = null
                             try {
                                 if (!installed ||
-                                    !processor.isEnabled ||
+                                    !currentSeparationActive() ||
+                                    isLandscape(vocalControlRef?.get()) ||
                                     !state.fingerDown ||
                                     state.scrolledOrDragged ||
                                     state.exceededTouchSlop ||
@@ -2774,8 +3919,8 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                                 ) {
                                     return
                                 }
-                                state.pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
-                                state.pendingSingleTapRunnable = null
+                                logTap("longPress expandNativeSlider sep=true")
+                                cancelPendingSingleTap(state)
                                 state.expandedOrDragged = true
                                 state.suppressUpTapFallback = true
                                 val controlView = (resolveOuterVocalControl(listener, controlCls, null) as? View)
@@ -2811,14 +3956,14 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                     val listener = call.receiver ?: return
                     val state = gestureState(listener)
                     cancelPendingLongPressExpand(state)
+                    cancelPendingLongPressMixer(state)
                     state.expandedOrDragged = true
                     state.scrolledOrDragged = true
                     state.doubleTapCandidate = false
                     state.inOnScroll = true
                     state.lastScrollDy = (call.arguments.getOrNull(3) as? Number)?.toFloat() ?: 0f
                     activeScrollState = state
-                    state.pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
-                    state.pendingSingleTapRunnable = null
+                    cancelPendingSingleTap(state)
                     val control = resolveOuterVocalControl(listener, controlCls, null)
                     (control as? View)?.let { setDisallowParentIntercept(it, true) }
                     if (detectedSliderFractionField == null && candidateFloatFields.isNotEmpty()) {
@@ -3182,6 +4327,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
                         val view = call.result as? View ?: return
+                        discoverMicViews(view)
                         val tracked = discoverAndTrackBadgesFromRoot(view)
                         if (tracked != null && SingBadgeState.isSingBadgeAvoidanceActive) {
                             applyAvoidanceToEntry(
@@ -3213,6 +4359,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                                 val frag = call.receiver ?: return@runCatching null
                                 findMethod(frag.javaClass, "getView")?.invoke(frag) as? View
                             }.getOrNull()
+                            discoverMicViews(fragView)
                             discoverAndTrackBadgesFromRoot(fragView)
                             applyBadgeAvoidanceToTrackedViews(
                                 active = SingBadgeState.isSingBadgeAvoidanceActive,

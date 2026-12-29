@@ -46,13 +46,16 @@ internal object HostLyricsDocumentBridge {
             }.getOrNull()
             if (component != null) {
                 // Audited 1.7.2 component contract: its accepted direct result never needs a native pointer.
-                val offer = component.declaredMethods.single { it.name == "offerDirect" && it.parameterCount == 4 }
+                // AM++ 1.7.5+: offerDirect(fragment, id, source, document, onFallback);
+                // audited 1.7.2 contract was offerDirect(fragment, id, document, onFallback).
+                val offer = component.declaredMethods.single { it.name == "offerDirect" && it.parameterCount in 4..5 }
                 val installed = component.declaredMethods.single { it.name == "onInstalled" && it.parameterCount == 3 }
                 val hasDirect = component.getDeclaredMethod("hasDirect", Any::class.java, java.lang.Long.TYPE)
-                val getTtml = offer.parameterTypes[2].getMethod("getTtml")
+                val documentIndex = offer.parameterCount - 2
+                val getTtml = offer.parameterTypes[documentIndex].getMethod("getTtml")
                 observe(offer) { call ->
                     val id = (call.args[1] as? Number)?.toLong() ?: return@observe
-                    val document = call.args[2]
+                    val document = call.args[documentIndex]
                     if (document != null && call.result == true) accept(id, getTtml.invoke(document) as? String)
                     else if (document == null && currentId() == id &&
                         hasDirect.invoke(call.thisObject, call.args[0], id) != true) deliver(null)

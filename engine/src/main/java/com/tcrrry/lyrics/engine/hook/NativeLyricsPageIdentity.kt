@@ -7,7 +7,7 @@ import java.lang.reflect.Modifier
  * Validate against the page's live MediaBrowser before reconciling that alias.
  */
 internal class NativeLyricsPageIdentity(
-    private val liveIdentity: (Any) -> Identity?,
+    private val liveIdentity: (Any) -> List<Identity>,
     private val metadataIdentity: (Any) -> Identity?,
     private val pageItem: (Any) -> Any?,
     private val itemIdentity: (Any) -> Identity?,
@@ -21,10 +21,10 @@ internal class NativeLyricsPageIdentity(
         if (!isCurrent(snapshot)) return false
         val metadata = snapshot.nativeMetadata ?: return false
         val expected = metadataIdentity(metadata) ?: return false
-        val live = liveIdentity(page) ?: return false
+        val live = liveIdentity(page)
         // Require exact queue/persistent identities, including absent values. A
         // title match or a reused song ID is insufficient to authorize replay.
-        return expected.id > 0 && expected.id == snapshot.details.appleMusicId && live == expected
+        return expected.id > 0 && expected.id == snapshot.details.appleMusicId && expected in live
     }
 
     /** Resolve a library-enriched load argument only against the page's live queue identity. */
@@ -65,32 +65,40 @@ internal class NativeLyricsPageIdentity(
         ): NativeLyricsPageIdentity? = runCatching {
             check(fragment.name == "com.apple.android.music.player.fragment.PlayerLyricsViewFragment")
             val browser = fragment.getMethod("getMediaBrowser").apply { isAccessible = true }
-            val targetMetaType = metadataTypeHint
-                ?: lyricsClassForName("z3.w", false, fragment.classLoader)
-            val metadata = runCatching {
-                browser.returnType.getMethod("i0").takeIf { it.returnType == targetMetaType }
-            }.getOrNull() ?: browser.returnType.methods.singleOrNull {
-                !Modifier.isStatic(it.modifiers) && it.parameterCount == 0 && it.returnType == targetMetaType
-            } ?: return@runCatching null
-            metadata.isAccessible = true
-            val bundle = runCatching {
-                targetMetaType.lyricsDeclaredField("J").takeIf { it.type == Bundle::class.java }
-            }.getOrNull() ?: generateSequence(targetMetaType as Class<*>?) { it.superclass }
-                .flatMap { it.declaredFields.asSequence() }
-                .filter { !Modifier.isStatic(it.modifiers) && it.type == Bundle::class.java }
-                .singleOrNull() ?: return@runCatching null
-            bundle.isAccessible = true
+            // Legacy: browser.i0() -> z3.w (Bundle field J), converter player.P.b(metadata).
+            // 1635: browser (yyc/d1d) exposes sad metadata via P()/a0() (Bundle field K),
+            // converter r7d.a(sad) -> BaseContentItem. Resolve by structure, not name alone:
+            // metadata type must carry exactly one Bundle field.
+            fun bundleField(type: Class<*>) = type.declaredFields.singleOrNull { it.type == Bundle::class.java }
+                ?.apply { isAccessible = true }
+            val metadataMethods = browser.returnType.methods.filter {
+                it.parameterCount == 0 && bundleField(it.returnType) != null &&
+                    (it.returnType.name in setOf(NativeLyricsHostContract.className("z3.w"), "sad") ||
+                        it.returnType == metadataTypeHint)
+            }.distinctBy { it.name }.ifEmpty {
+                listOf(browser.returnType.getMethod("i0").apply { isAccessible = true })
+            }
+            val metadataType = metadataMethods.first().returnType
+            check(metadataMethods.all { it.returnType == metadataType })
+            val bundle = checkNotNull(bundleField(metadataType))
             val converter = converterHint?.takeIf {
-                Modifier.isStatic(it.modifiers) && it.parameterTypes.contentEquals(arrayOf(targetMetaType))
-            }?.apply { isAccessible = true }
-                ?: lyricsClassForName("com.apple.android.music.player.P", false, fragment.classLoader)
-                    .getDeclaredMethod("b", targetMetaType).apply { isAccessible = true }
-            check(Modifier.isStatic(converter.modifiers))
+                Modifier.isStatic(it.modifiers) && it.parameterTypes.contentEquals(arrayOf(metadataType))
+            }?.apply { isAccessible = true } ?: listOf(
+                "com.apple.android.music.player.P" to "b",
+                "r7d" to "a",
+            ).firstNotNullOfOrNull { (owner, name) ->
+                runCatching {
+                    lyricsClassForName(owner, false, fragment.classLoader)
+                        .getDeclaredMethod(name, metadataType).apply { isAccessible = true }
+                }.getOrNull()?.takeIf { Modifier.isStatic(it.modifiers) }
+            } ?: error("metadata converter unavailable")
             val base = lyricsClassForName("com.apple.android.music.model.BaseContentItem", false, fragment.classLoader)
             val getId = base.getMethod("getId")
             val persistent = base.getMethod("getPersistentId")
-            val queue = lyricsClassForName("com.apple.android.music.model.PlaybackItem", false, fragment.classLoader)
-                .getMethod("getQueueId")
+            val queue = runCatching {
+                lyricsClassForName("com.apple.android.music.model.PlaybackItem", false, fragment.classLoader)
+                    .getMethod("getQueueId")
+            }.getOrNull()
             val enrich = base.getMethod("overwriteLibraryDataFrom", base)
             val setId = base.getMethod("setId", String::class.java)
             fun read(value: Any): Identity? {
@@ -99,12 +107,20 @@ internal class NativeLyricsPageIdentity(
                 return Identity(id, extras.getLong(PREFIX + "PERSISTENT_ID"), extras.getLong(PREFIX + "ITEM_QUEUE_ID"))
             }
             NativeLyricsPageIdentity(
-                liveIdentity = { page -> browser.invoke(page)?.let { metadata.invoke(it) }?.let(::read) },
+                liveIdentity = { page ->
+                    val browserValue = runCatching { browser.invoke(page) }.getOrNull()
+                    if (browserValue == null) emptyList() else metadataMethods.mapNotNull { method ->
+                        runCatching { method.invoke(browserValue) }.getOrNull()?.let(::read)
+                    }.distinct()
+                },
                 metadataIdentity = ::read,
                 pageItem = seam::currentItemOf,
-                itemIdentity = { item -> parseCurrentItemAdamId(getId.invoke(item))?.let {
-                    Identity(it, (persistent.invoke(item) as Number).toLong(), (queue.invoke(item) as Number).toLong())
-                } },
+                itemIdentity = { item -> runCatching {
+                    parseCurrentItemAdamId(getId.invoke(item))?.let {
+                        Identity(it, (persistent.invoke(item) as Number).toLong(),
+                            (queue?.invoke(item) as? Number)?.toLong() ?: 0L)
+                    }
+                }.getOrNull() },
                 freshItem = { value, original -> converter.invoke(null, value)?.also {
                     enrich.invoke(it, original)
                     setId.invoke(it, read(value)?.id?.toString())

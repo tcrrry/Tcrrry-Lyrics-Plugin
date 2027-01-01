@@ -53,6 +53,7 @@ internal object KifraneiAppearanceBridge {
         PLAYER_CHROME,
         VOLUME_BAR,
         IOS_CONTROLS,
+        HOST_MIX,
         AUTO_TRANSITION,
     }
 
@@ -89,6 +90,21 @@ internal object KifraneiAppearanceBridge {
             iosControls = prefs.getBoolean(KEY_IOS_CONTROLS, true),
             sharing = prefs.getBoolean(KEY_SHARING, true),
             contentDownloads = prefs.getBoolean(KEY_CONTENT_DOWNLOADS, true),
+            hostMix = HostMixOptions(
+                enabled = prefs.getBoolean("host_mix_enabled", false),
+                smart = prefs.getBoolean("host_mix_smart", true),
+                blend = prefs.getInt("host_mix_blend", 0).coerceIn(-2,2),
+                manual = prefs.getBoolean("host_mix_manual", false),
+                timingBias = prefs.getInt("host_mix_bias", 0).coerceIn(-2,2),
+                strictness = prefs.getInt("host_mix_strict", 0).coerceIn(-2,2),
+                seconds = prefs.getInt("host_mix_seconds", 10),
+                lead = prefs.getInt("host_mix_lead", 15),
+                intro = prefs.getInt("host_mix_intro", 3),
+                sensitivity = prefs.getInt("host_mix_sensitivity", 65),
+                tempo = prefs.getInt("host_mix_tempo", 3),
+                vocals = prefs.getBoolean("host_mix_vocals", true),
+                cache = prefs.getBoolean("host_mix_cache", true),
+            ),
             autoTransition = prefs.getBoolean(KEY_AUTO_TRANSITION, false),
             autoTransitionDuration = prefs.getInt(KEY_AUTO_TRANSITION_DURATION, 0).let {
                 if (it <= 0) 0 else it.coerceIn(2, 20)
@@ -137,6 +153,19 @@ internal object KifraneiAppearanceBridge {
             .putBoolean(KEY_IOS_CONTROLS, updated.iosControls)
             .putBoolean(KEY_SHARING, updated.sharing)
             .putBoolean(KEY_CONTENT_DOWNLOADS, updated.contentDownloads)
+            .putBoolean("host_mix_enabled", updated.hostMix.enabled)
+            .putBoolean("host_mix_smart", updated.hostMix.smart)
+            .putInt("host_mix_blend", updated.hostMix.blend)
+            .putBoolean("host_mix_manual", updated.hostMix.manual)
+            .putInt("host_mix_bias", updated.hostMix.timingBias)
+            .putInt("host_mix_strict", updated.hostMix.strictness)
+            .putInt("host_mix_seconds", updated.hostMix.seconds)
+            .putInt("host_mix_lead", updated.hostMix.lead)
+            .putInt("host_mix_intro", updated.hostMix.intro)
+            .putInt("host_mix_sensitivity", updated.hostMix.sensitivity)
+            .putInt("host_mix_tempo", updated.hostMix.tempo)
+            .putBoolean("host_mix_vocals", updated.hostMix.vocals)
+            .putBoolean("host_mix_cache", updated.hostMix.cache)
             .putBoolean(KEY_AUTO_TRANSITION, updated.autoTransition)
             .putInt(KEY_AUTO_TRANSITION_DURATION, updated.autoTransitionDuration)
             .putBoolean(KEY_AUTO_TRANSITION_SPEED_MATCH, updated.autoTransitionSpeedMatch)
@@ -198,6 +227,8 @@ internal object KifraneiAppearanceBridge {
     }
 
     fun autoTransitionMenuSummary(context: Context): String {
+        if (HostMixTuner.installed && HostMixTuner.applied) return "AM++ 增强 · 已调整智能过渡"
+        if (HostMixTuner.installed) return "AM++ 增强 · 等待智能过渡"
         if (activeAutoTransition?.yieldsToHost() == true) return "AM++ 自动过渡已开启 · 插件已让位"
         val cfg = config(context)
         val snap = conflictSnapshot(context)
@@ -423,8 +454,13 @@ internal object KifraneiAppearanceBridge {
             addSafe("shared:applemusic-quality-disclosure") {
                 AudioQualityGlassFeature().install(AudioQualityIntegration(app, build))
             }
+            val hasStandalonePlayer = runCatching {
+                context.javaClass.classLoader?.loadClass("dev.amenhancer.player.LyricHost") != null
+            }.getOrDefault(false)
             addSafe("shared:applemusic-player-more-menu") {
-                PlayerMoreMenuIntegration(build, { activeDownloads }, PlayerMoreMenuIntegration.Mode.BOTH).install()
+                val menuMode = if (hasStandalonePlayer) PlayerMoreMenuIntegration.Mode.PLAYLIST_ONLY
+                    else PlayerMoreMenuIntegration.Mode.BOTH
+                PlayerMoreMenuIntegration(build, { activeDownloads }, menuMode).install()
             }
             if (extendedControls) {
                 addSafe("shared:applemusic-delete-confirmation") {
@@ -497,6 +533,16 @@ internal object KifraneiAppearanceBridge {
             }
         }
 
+        HostMixTuner.options = cfg.hostMix
+        reconcileSlot(
+            SlotKey.HOST_MIX,
+            shouldRun = extendedControls && cfg.hostMix.enabled && !snap.isYielded(KifraneiCapability.AUTO_TRANSITION),
+            signature = cfg.hostMix.cache,
+        ) {
+            HostMixTuner.install(java.io.File(context.dataDirectory, "automix_analysis_cache.json"))
+            emptyList()
+        }
+
         var installedAuto: AutoTransitionIntegration? = null
         reconcileSlot(
             SlotKey.AUTO_TRANSITION,
@@ -557,6 +603,7 @@ internal object KifraneiAppearanceBridge {
 
     fun clearAnalysisCache(context: Context): Boolean {
         val active = activeAutoTransition
+        HostMixTuner.clearCacheSnapshot(runtime?.dataDirectory)
         val clearedInMemory = active?.clearAnalysisCache() ?: false
         val file = analysisCacheFileRef ?: resolveFallbackCacheFile(context)
         val deleted = AudioAnalysisProvider.deletePersistedCache(file)

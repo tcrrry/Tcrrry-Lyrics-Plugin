@@ -6,6 +6,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AmllWordMotionTest {
+    @org.junit.Test fun customGlowAndRealTail() {
+        assertTrue(AmllWordMotion.shouldEmphasize("字", 200, 200))
+        assertFalse(AmllWordMotion.shouldEmphasize("字", 999))
+        assertFalse(AmllWordMotion.shouldEmphasizeChunk("文字", 399, true, 200))
+        assertTrue(AmllWordMotion.shouldEmphasizeChunk("文字", 400, true, 200))
+        assertEquals(1, AmllWordMotion.terminalToken(listOf(LyricToken(0,300,"字"),
+            LyricToken(300,600,"字"), LyricToken(600,740,"！"), LyricToken(740,740,"尾"))))
+    }
+
     @Test
     fun matchesCssAndBezierEasingReferenceValues() {
         assertEquals(.05197072f, AmllWordMotion.lineEaseOut(.03125f), 1e-6f)

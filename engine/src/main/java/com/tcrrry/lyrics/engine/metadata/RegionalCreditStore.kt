@@ -99,7 +99,7 @@ internal class RegionalCreditStore(
     // LruCache.get is synchronized. Lyrics workers never touch SQLite or the display translations.
     fun lyricPairs(id: Long): List<Pair<String, String>> {
         if (closed || id <= 0) return emptyList()
-        return listOf("0-1-true:", "1-1-true:", "6-1-false:").mapNotNull { get(it + id)?.value }
+        return listOf("0-1-true:", "1-0-true:", "1-1-true:", "6-1-false:").mapNotNull { get(it + id)?.value }
             .flatMap { listOf(it.originalTitle to it.originalArtist, it.title to it.artist) }
             .filter { it.first.isNotBlank() && it.second.isNotBlank() }.distinct()
     }

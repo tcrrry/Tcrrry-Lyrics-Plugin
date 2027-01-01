@@ -3,12 +3,20 @@ package com.tcrrry.lyrics.engine.hook
 import java.security.MessageDigest
 
 /** Stamp rendered TTML with its actual settings, not a permanently disabling flag. */
-internal class AutoLyricsCachePolicy(qualityFirst: Boolean, smoothShortUnits: Boolean, options: String) {
+internal class AutoLyricsCachePolicy(qualityFirst: Boolean, smoothShortUnits: Boolean, options: String,
+    private val legacy: (() -> Sequence<AutoLyricsCachePolicy>)? = null,
+) {
     private val hash = MessageDigest.getInstance("SHA-256")
         .digest("$qualityFirst|$smoothShortUnits|$options".toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
+        .joinToString("") { ((it.toInt() and 255) + 256).toString(16).substring(1) }
     private val marker = "<!--tcrrry-cache-policy-v1:$hash-->"
     fun matches(ttml: String): Boolean = marker in ttml.take(HEADER_SCAN_CHARS)
+    fun accepts(ttml: String): Boolean {
+        val header = ttml.take(HEADER_SCAN_CHARS)
+        if (marker in header) return true
+        if (!markerPattern.containsMatchIn(header)) return false
+        return legacy?.invoke()?.any { it.matches(header) } == true
+    }
     fun stamp(ttml: String): String = insertHeaderComment(strip(ttml), marker)
 
     companion object {
@@ -23,6 +31,13 @@ internal class AutoLyricsCachePolicy(qualityFirst: Boolean, smoothShortUnits: Bo
         }
 
         fun strip(ttml: String): String = markerPattern.replace(ttml, "")
+
+        // Source, settings stamp and background completion are bookkeeping.
+        // Keep timing, ruby, translations and all presentation flags byte-exact.
+        fun parseIdentity(ttml: String): String {
+            if ("<!--tcrrry-" !in ttml) return ttml
+            return enrichmentPattern.replace(sourcePattern.replace(strip(ttml), ""), "")
+        }
 
         fun stampSource(ttml: String, source: String): String {
             val clean = sourcePattern.replace(ttml, "")

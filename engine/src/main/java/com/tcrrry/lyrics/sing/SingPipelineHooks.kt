@@ -2089,6 +2089,14 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     if (syncingHostState) return
+                    val standaloneDesired = StandaloneSingBridge.standaloneDesiredEnabledIfSuppressing()
+                    if (standaloneDesired != null) {
+                        val desiredMode = if (standaloneDesired) 1 else 0
+                        if (call.arguments.isNotEmpty() && (call.arguments[0] as? Number)?.toInt() != desiredMode) {
+                            call.arguments[0] = desiredMode
+                        }
+                        return
+                    }
                     val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
                     val wantEnable = mode == 1
                     val accepted = onUserToggleSeparation(wantEnable)
@@ -2108,11 +2116,18 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
+                        val standaloneDesired = StandaloneSingBridge.standaloneDesiredEnabledIfSuppressing()
+                        if (standaloneDesired != null) {
+                            val desiredMode = if (standaloneDesired) 1 else 0
+                            if (call.arguments.isNotEmpty() && (call.arguments[0] as? Number)?.toInt() != desiredMode) {
+                                call.arguments[0] = desiredMode
+                            }
+                        }
                         val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: 0
                         val hasProcessor = vocalsCls != null &&
                             ensureVocalsProcessorOnHost(player, vocalsCls) { obtainOrCreateVocalsProcessor() }
                         if (!hasProcessor) {
-                            if (!syncingHostState) {
+                            if (!syncingHostState && standaloneDesired == null) {
                                 onUserToggleSeparation(mode == 1)
                             }
                             call.returnResult(null)
@@ -2202,7 +2217,7 @@ internal class SingPipelineHooks @JvmOverloads constructor(
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     call.receiver?.let { controllerRef = WeakReference(it) }
-                    if (syncingHostState) return
+                    if (syncingHostState || StandaloneSingBridge.isHandlingHostCommand()) return
                     // Only apply native slider level when Sing is actively running.
                     if (!processor.isEnabled) return
                     val raw = (call.arguments.firstOrNull() as? Number)?.toFloat() ?: 0f
@@ -2243,6 +2258,17 @@ internal class SingPipelineHooks @JvmOverloads constructor(
                     val controller = call.receiver ?: return
                     controllerRef = WeakReference(controller)
                     if (syncingHostState) return
+                    val standaloneDesired = StandaloneSingBridge.standaloneDesiredEnabledIfSuppressing()
+                    if (standaloneDesired != null) {
+                        val desiredMode = if (standaloneDesired) 1 else 0
+                        if (call.arguments.isNotEmpty() && (call.arguments[0] as? Number)?.toInt() != desiredMode) {
+                            call.arguments[0] = desiredMode
+                        }
+                        if (standaloneDesired) {
+                            suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
+                        }
+                        return
+                    }
                     val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
                     val wantEnable = mode == 1
                     val wasActive = processor.isEnabled

@@ -166,6 +166,23 @@ internal object AdvancedRadioCoordinator {
         }
     }
 
+    fun openQuickSheet(activity: Activity, anchor: android.view.View? = null): Boolean {
+        val ctx = runtime
+        if (!hostSupported || ctx == null) {
+            Toast.makeText(activity, "高级电台仅适配 Apple Music 7.1.0（1635）", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val radio = synchronized(this) {
+            if (!isEnabled(activity)) persistEnabled(activity, true)
+            ensureRunningLocked(ctx)
+        } ?: run {
+            Toast.makeText(activity, "高级电台未就绪，请稍后重试", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        if (activity.isFinishing || activity.isDestroyed) return false
+        return radio.openCurrentQuickSheet(activity, anchor)
+    }
+
     fun openPanel(activity: Activity): Boolean {
         val ctx = runtime
         if (!hostSupported || ctx == null) {

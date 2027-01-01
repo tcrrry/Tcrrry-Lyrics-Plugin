@@ -19,50 +19,46 @@ internal class EarlyRowBinding(
     private val handles = arrayListOf<AutoCloseable>()
     private val modelFields = mutableMapOf<Class<*>, Field?>()
     private val bound = WeakHashMap<Any, View>()
-    @Volatile private var surfaces: Any? = null
+
     @Volatile private var closed = false
 
     fun install() {
         if (context.hostVersionCode != 1635L) return
         val loader = context.hostClassLoader
-        val pkg = "io.github.proify.lyricon.amprovider.xposed."
-        fun host(name: String) = Class.forName(pkg + name, false, PluginContext::class.java.classLoader)
-        val owner = host("AppleCollectionSurfaceHooks")
-        val library = owner.getDeclaredField("librarySurfaceHooks").apply { isAccessible = true }
-        val binding = owner.getDeclaredField("dataBindingHooks").apply { isAccessible = true }
-        val mediaId = library.type.getDeclaredMethod("entityMediaId", Any::class.java)
-        val itemView = binding.type.getDeclaredMethod("itemViewFromHolder", Any::class.java)
         val model = loader.loadClass("af7")
         val song = loader.loadClass("com.apple.android.music.mediaapi.models.MediaEntity")
-        val playlist = loader.loadClass("ln3")
-        val album = loader.loadClass("hi3")
+        val getId = song.getMethod("getId")
+        val getAttributes = runCatching { song.getMethod("getAttributes") }.getOrNull()
+        val albumModel = runCatching { loader.loadClass("hi3") }.getOrNull()
         val finalBind = loader.loadClass("sf7").getDeclaredMethod("t", model, model, List::class.java, Int::class.javaPrimitiveType)
-        val register = owner.declaredMethods.single { it.name == "registerSongEntities" }
-        handles += context.hooks.observe(register, object : PluginObserver {
-            override fun after(call: PluginObservation) {
-                if (!closed && call.throwable == null) surfaces = call.receiver
-            }
-        })
+        val itemViewField = generateSequence<Class<*>>(finalBind.declaringClass) { it.superclass }
+            .flatMap { it.declaredFields.asSequence() }
+            .firstOrNull { it.name == "itemView" && View::class.java.isAssignableFrom(it.type) }
+            ?.apply { isAccessible = true }
+            ?: generateSequence<Class<*>>(finalBind.declaringClass) { it.superclass }
+                .flatMap { it.declaredFields.asSequence() }
+                .firstOrNull { !java.lang.reflect.Modifier.isStatic(it.modifiers) && it.type == View::class.java }
+                ?.apply { isAccessible = true }
+            ?: return
+
         handles += context.hooks.observe(finalBind, object : PluginObserver {
             override fun before(call: PluginObservation) {
                 if (closed || !enabled() || Looper.myLooper() != Looper.getMainLooper()) return
-                val surface = surfaces ?: return
                 val holder = call.receiver ?: return
                 val row = call.arguments.firstOrNull() ?: return
-                if (!playlist.isInstance(row) && !album.isInstance(row)) return
                 runCatching {
-                    val root = itemView.invoke(binding.get(surface), holder) as? View ?: return
+                    val root = itemViewField.get(holder) as? View ?: return
                     val field = modelFields.getOrPut(row.javaClass) {
                         generateSequence<Class<*>>(row.javaClass) { it.superclass }
                             .flatMap { it.declaredFields.asSequence() }
                             .firstOrNull { song.isAssignableFrom(it.type) }?.apply { isAccessible = true }
                     }
                     val entity = field?.get(row)
-                    val id = entity?.let { mediaId.invoke(library.get(surface), it) as? String }
-                    if (id != null && album.isInstance(row)) {
+                    val id = (entity?.let { getId.invoke(it) as? String })?.takeIf { it.isNotBlank() }
+                    if (id != null && albumModel?.isInstance(row) == true && getAttributes != null) {
                         runCatching {
-                            val attrs = entity.javaClass.getMethod("getAttributes").invoke(entity)
-                            val artist = attrs.javaClass.getMethod("getArtistName").invoke(attrs) as? String
+                            val attrs = getAttributes.invoke(entity)
+                            val artist = attrs?.javaClass?.getMethod("getArtistName")?.invoke(attrs) as? String
                             if (!artist.isNullOrBlank()) albumArtist(id, artist)
                         }
                     }
@@ -80,7 +76,7 @@ internal class EarlyRowBinding(
     override fun close() {
         closed = true
         handles.forEach { runCatching { it.close() } }
-        surfaces = null
+
         bound.clear()
         modelFields.clear()
     }

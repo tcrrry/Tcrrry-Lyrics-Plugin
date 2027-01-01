@@ -1,5 +1,6 @@
 package com.tcrrry.lyrics.listentogether
 
+import com.tcrrry.lyrics.sources.LyricsTraffic
 import com.tcrrry.playlisttools.LibraryPlaylistReader
 import com.tcrrry.playlisttools.PlaylistModels
 import org.json.JSONObject
@@ -272,6 +273,7 @@ internal object ListenTogetherTrackResolver {
     }
 
     private fun httpGet(rawUrl: String): String? = runCatching {
+        LyricsTraffic.begin(LyricsTraffic.Source.OTHER)
         val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
@@ -281,7 +283,7 @@ internal object ListenTogetherTrackResolver {
         }
         try {
             if (conn.responseCode in 200..299) {
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                LyricsTraffic.count(conn.inputStream, LyricsTraffic.Source.OTHER).bufferedReader(Charsets.UTF_8).use { it.readText() }
             } else null
         } finally {
             conn.disconnect()

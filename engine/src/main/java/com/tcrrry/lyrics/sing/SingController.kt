@@ -84,6 +84,18 @@ internal class SingController(
     private val audioProcessor = SingAudioProcessor()
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    init {
+        audioProcessor.onStalled = {
+            mainHandler.post {
+                if (!closed && separationActive) {
+                    separationActive = false
+                    SingBadgeState.onSingModeChanged(false)
+                    lastError = "分离推理超时，已回退原声"
+                    publishState()
+                }
+            }
+        }
+    }
     private val initExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Tcrrry_SingInit").apply { isDaemon = true }
     }
@@ -114,6 +126,7 @@ internal class SingController(
     @Volatile private var moduleEnabled = false
     @Volatile private var config: SingConfig = loadInitialConfig()
     @Volatile private var separationActive = false
+    @Volatile private var pendingStart = false
     @Volatile private var engineLoading = false
     @Volatile private var downloadProgress: SingDownloadProgress? = null
     @Volatile private var isDownloading = false
@@ -190,6 +203,7 @@ internal class SingController(
 
     @Synchronized
     fun stop() {
+        pendingStart = false
         flushPendingConfigPersist(sync = true)
         if (!moduleEnabled && pipelineHooks == null && !separationActive) return
         moduleEnabled = false
@@ -349,6 +363,7 @@ internal class SingController(
         config = next
         persistDebounced(next)
         pipelineHooks?.syncNativeSliderLevel(next.vocalVolume, next.accompanimentVolume, next.twoWaySlider)
+        StandaloneSingBridge.notifyStateChanged()
         publishState()
     }
 
@@ -359,6 +374,7 @@ internal class SingController(
         config = next
         persistDebounced(next)
         pipelineHooks?.syncNativeSliderLevel(next.vocalVolume, next.accompanimentVolume, next.twoWaySlider)
+        StandaloneSingBridge.notifyStateChanged()
         publishState()
     }
 
@@ -371,13 +387,40 @@ internal class SingController(
         config = next
         persistDebounced(next)
         pipelineHooks?.syncNativeSliderLevel(next.vocalVolume, next.accompanimentVolume, next.twoWaySlider)
+        StandaloneSingBridge.notifyStateChanged()
         publishState()
+    }
+
+    fun isModuleEnabledNow(): Boolean = moduleEnabled && !closed && !autoDisabledByConflict
+
+    fun isAllowZeroFloorNow(): Boolean = config.allowZeroFloor
+
+    fun standaloneSliderFraction(minLevel: Float): Float {
+        val normalized = SingStemMixer.unmapNativeSlider(
+            config.vocalVolume,
+            config.accompanimentVolume,
+            config.twoWaySlider,
+        )
+        return StandaloneSingBridge.mapNormalizedToStandaloneLevel(normalized, config.allowZeroFloor)
+            .coerceIn(minLevel, 1f)
+    }
+
+    fun applyStandaloneToggle(enable: Boolean): Boolean =
+        handleSeparationToggle(enable, fromHost = true)
+
+    fun applyStandaloneSliderLevel(normalized01: Float) {
+        handleNativeSliderChange(normalized01)
+    }
+
+    fun flushStandalonePersist() {
+        flushPendingConfigPersist(sync = false)
     }
 
     fun toggleSeparationFromUi(enable: Boolean): String {
         val ok = handleSeparationToggle(enable, fromHost = false)
         if (ok) {
             pipelineHooks?.notifyHostSeparationState(enable)
+            StandaloneSingBridge.notifyStateChanged()
         }
         return if (ok) lastMessage else lastError.ifBlank { "无法切换人声分离状态" }
     }
@@ -394,10 +437,11 @@ internal class SingController(
             return false
         }
         if (!enable) {
+            pendingStart = false
             if (!separationActive && !audioProcessor.isEnabled) {
                 return true
             }
-            deactivateSeparationInternal(reason = "已关闭人声分离，恢复原生播放链路", immediateBadgeRestore = false)
+            deactivateSeparationInternal(reason = "已关闭人声分离，恢复原生播放链路", drain = true)
             return true
         }
         if (separationActive && audioProcessor.isEnabled) {
@@ -413,25 +457,20 @@ internal class SingController(
         }
         val (model, version) = resolved
         if (!audioProcessor.isEngineReady) {
-            val integrity = modelManager.checkIntegrity(version)
-            if (integrity != SingModelIntegrity.READY) {
-                lastError = when (integrity) {
-                    SingModelIntegrity.MISSING -> "模型 ${model.name} 尚未下载，请先在模型管理中下载"
-                    SingModelIntegrity.SIZE_MISMATCH -> "模型 ${version.fileName} 文件不完整，请重新下载"
-                    SingModelIntegrity.CORRUPTED -> "模型 ${version.fileName} SHA-256 校验失败，请重新下载"
-                    SingModelIntegrity.READY -> ""
-                }
+            if (!engineLoading) scheduleBackendInit()
+            if (!engineLoading && !audioProcessor.isEngineReady) {
                 showToast(lastError)
-                publishState()
                 return false
             }
-            scheduleBackendInit()
-            lastError = "正在加载模型 ${model.name}，请稍候数秒后重试"
-            showToast(lastError)
-            publishState()
-            return false
+            // More taps must not invalidate the in-flight backend generation.
+            if (!audioProcessor.isEngineReady) {
+                pendingStart = true
+                lastMessage = "模型加载完毕后将开启人声分离"
+                publishState()
+                return true
+            }
         }
-
+        pendingStart = false
         lastError = ""
         lastMessage = "实时人声分离已开启 (${audioProcessor.activeProviderShort})"
         audioProcessor.vocalVolume = config.vocalVolume
@@ -450,10 +489,12 @@ internal class SingController(
     @Synchronized
     private fun deactivateSeparationInternal(
         reason: String,
-        immediateBadgeRestore: Boolean = false
+        immediateBadgeRestore: Boolean = false,
+        drain: Boolean = false
     ) {
+        val wasActive = separationActive || audioProcessor.isEnabled
         separationActive = false
-        audioProcessor.isEnabled = false
+        if (drain) audioProcessor.stopAfterDrain() else audioProcessor.isEnabled = false
         if (immediateBadgeRestore) {
             SingBadgeState.resetImmediate()
         } else {
@@ -461,6 +502,9 @@ internal class SingController(
         }
         SingClockSync.reset()
         lastMessage = reason
+        if (wasActive) {
+            runtime.log("Tcrrry Sing 实时人声分离已关闭 ($reason)", null)
+        }
         publishState()
     }
 
@@ -667,6 +711,7 @@ internal class SingController(
     }
 
     private fun scheduleBackendInit() {
+        pendingStart = false
         val gen = initGeneration.incrementAndGet()
         val snapConfig = config
         val resolved = resolveConfiguredVersion(snapConfig)
@@ -717,8 +762,17 @@ internal class SingController(
                 lastError = ""
                 lastMessage = "引擎就绪：${backend.shortProviderName}"
                 runtime.log("Sing 推理引擎就绪: ${backend.providerName}", null)
+                mainHandler.post {
+                    if (gen == initGeneration.get() && pendingStart && isModuleEnabledNow()) {
+                        pendingStart = false
+                        toggleSeparationFromUi(true)
+                    }
+                }
                 publishState()
             } catch (t: Throwable) {
+                if (gen != initGeneration.get()) return@execute
+                pendingStart = false
+                mainHandler.post { StandaloneSingBridge.notifyStateChanged() }
                 engineLoading = false
                 lastError = "推理引擎初始化失败：${t.message ?: t.javaClass.simpleName}（不影响正常播放）"
                 runtime.log("Sing 推理后端初始化失败", t)
@@ -802,7 +856,7 @@ internal class SingController(
         }
     }
 
-    fun isSeparationActiveNow(): Boolean = separationActive || audioProcessor.isEnabled
+    fun isSeparationActiveNow(): Boolean = separationActive || pendingStart // processor may still drain after OFF
 
     @Synchronized
     override fun close() {

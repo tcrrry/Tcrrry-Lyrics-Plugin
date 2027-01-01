@@ -69,12 +69,7 @@ internal fun createAutoLyricsRuntime(
         sourceOrder = { com.tcrrry.lyrics.engine.lyrics.LyricsPreference.customSourceOrder(application).orEmpty() },
     )
     val diskCache = FileAutoLyricsCache(root)
-    fun cachePolicy(
-        id: Long,
-        legacyLanguage: String? = null,
-        includeEstimatedTimelineTag: Boolean = true,
-        includeHanComparisonTag: Boolean = true,
-    ): AutoLyricsCachePolicy {
+    fun cachePolicy(id: Long): AutoLyricsCachePolicy {
         val selected = CurrentLyricsSourceStatus.selectedSource(application, id)
         val sourcePrefs = application.pluginPreferences("ampp-current-lyrics-source", Context.MODE_PRIVATE)
         val options = org.json.JSONArray().put(selected)
@@ -85,10 +80,12 @@ internal fun createAutoLyricsRuntime(
         }
         val translationValues = application.pluginPreferences("supplement_translation", Context.MODE_PRIVATE).all
             .filterKeys { it != "last_language" }.toSortedMap()
-        options.put(org.json.JSONObject().apply {
-            val keys = (translationValues.keys + listOfNotNull(legacyLanguage?.let { "last_language" })).sorted()
-            keys.forEach { key -> put(key, if (key == "last_language") legacyLanguage else translationValues[key]) }
-        })
+        val translationIndex = options.length()
+        fun settings(lang: String?) = org.json.JSONObject().apply {
+            val keys = (translationValues.keys + listOfNotNull(lang?.let { "last_language" })).sorted()
+            keys.forEach { key -> put(key, if (key == "last_language") lang else translationValues[key]) }
+        }
+        options.put(settings(null))
         val pronunciationPrefs = application.pluginPreferences("japanese_pronunciation", Context.MODE_PRIVATE)
         val effectivePrimary = pronunciationPrefs.getBoolean("primary", false) &&
             NativeLyricsEmphasisVisibility.visible(application)
@@ -115,21 +112,36 @@ internal fun createAutoLyricsRuntime(
         options.put("qq-completeness-1")
         options.put("ampp-final-delivery-1")
         options.put("aux-origin-ampp-v1")
-        if (includeHanComparisonTag) options.put("han-auxiliary-comparison-3")
-        if (includeEstimatedTimelineTag) options.put("estimated-desktop-timeline-1")
-        return AutoLyricsCachePolicy(
-            com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(application),
-            com.tcrrry.lyrics.engine.lyrics.LyricsPreference.smoothShortUnits(application), options.toString())
+        val quality = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.qualityFirst(application)
+        val smooth = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.smoothShortUnits(application)
+        val han = "han-auxiliary-comparison-3"
+        val estimated = "estimated-desktop-timeline-1"
+        val current = options.put(han).put(estimated).toString()
+        // Only on mismatch. Legacy combinations use the same settings snapshot,
+        // never reread preferences, translation files or per-source offsets.
+        return AutoLyricsCachePolicy(quality, smooth, current) {
+            sequence {
+                for (lang in listOf(null, "ja", "ko", "ru", "ar", "zh", "en")) {
+                    val variant = org.json.JSONArray(current).put(translationIndex, settings(lang))
+                    if (lang != null) yield(AutoLyricsCachePolicy(quality, smooth, variant.toString()))
+                    repeat(2) {
+                        variant.remove(variant.length() - 1)
+                        yield(AutoLyricsCachePolicy(quality, smooth, variant.toString()))
+                    }
+                }
+            }
+        }
     }
     val cache = object : AutoLyricsCache by diskCache {
         private val requests = ThreadLocal<Triple<Long, Long, AutoLyricsCachePolicy>>()
         override fun write(appleMusicId: Long, ttml: String): Boolean {
             val request = requests.get()?.takeIf { it.first == appleMusicId } ?: return false
             val stamped = request.third.stamp(ttml)
-            if (!cachePolicy(appleMusicId).matches(stamped)) return false
+            if (request.second != LyricsCacheStorage.epoch || !cachePolicy(appleMusicId).matches(stamped)) return false
             return LyricsCacheStorage.store(application, request.second) {
                 val previous = diskCache.peek(appleMusicId)
-                if (previous != null && matchesCachePolicy(appleMusicId, previous, request.third) &&
+                if (previous == stamped) return@store true
+                if (previous != null && request.third.accepts(previous) &&
                     AutoLyricsCachePolicy.keepTranslatedDocument(previous, stamped)) true
                 else diskCache.write(appleMusicId, stamped)
             }
@@ -137,36 +149,19 @@ internal fun createAutoLyricsRuntime(
         override fun hasEntry(appleMusicId: Long): Boolean =
             LyricsCacheStorage.limitMb(application) > 0 && diskCache.hasEntry(appleMusicId)
 
-        private fun matchesCachePolicy(id: Long, document: String, policy: AutoLyricsCachePolicy): Boolean {
-            if (policy.matches(document)) return true
-            // Accept cached documents stamped just before internal algorithm tags were
-            // appended (e.g. estimated-desktop-timeline-1 / han-auxiliary-comparison-3) so
-            // updates preserve user translations/pronunciations; read() re-stamps cleanly.
-            val legacyTagCombos = listOf(
-                false to true,
-                false to false,
-            )
-            if (legacyTagCombos.any { (est, han) ->
-                    cachePolicy(id, includeEstimatedTimelineTag = est, includeHanComparisonTag = han).matches(document)
-                }) return true
-            // Legacy builds hashed the last detected language. Only tolerate changes
-            // to that field, keeping source and all rendering preferences checked.
-            return listOf("ja", "ko", "ru", "ar", "zh", "en").any { lang ->
-                cachePolicy(id, lang).matches(document) ||
-                    legacyTagCombos.any { (est, han) ->
-                        cachePolicy(id, lang, includeEstimatedTimelineTag = est, includeHanComparisonTag = han).matches(document)
-                    }
-            }
-        }
+        override fun read(appleMusicId: Long) = readForRequest(appleMusicId, false)
 
-        override fun read(appleMusicId: Long): String? {
+        override fun finishRequest() { requests.remove() }
+
+        override fun readForRequest(appleMusicId: Long, refreshing: Boolean): String? {
             val request = Triple(appleMusicId, LyricsCacheStorage.epoch, cachePolicy(appleMusicId))
             requests.set(request)
             if (LyricsCacheStorage.limitMb(application) == 0) return null
-            return diskCache.read(appleMusicId)?.let { cached ->
+            if (refreshing && CurrentLyricsSourceStatus.selectedSource(application, appleMusicId) != null) return null
+            return (if (refreshing) diskCache.peek(appleMusicId) else diskCache.read(appleMusicId))?.let { cached ->
                 val source = AutoLyricsCachePolicy.readSource(cached)
                 // A failed or pending optional subtitle must not hide already matched lyrics.
-                if (!matchesCachePolicy(appleMusicId, cached, request.third)) {
+                if (!request.third.accepts(cached)) {
                     ModernXposedRuntime.log("automatic lyrics cache policy mismatch id=$appleMusicId source=${source ?: "unknown"}")
                     return null
                 }
@@ -187,6 +182,8 @@ internal fun createAutoLyricsRuntime(
                         return null
                     }
                 }
+                // A forced refresh only needs a comparison baseline, not another enrichment job.
+                if (refreshing) return cached
                 TtmlSubtitleTrack.cleanRedundantPronunciation(TtmlSubtitleTrack.cleanChineseSubtitles(cached)).let { cleaned ->
                     val restored = diskCache.enrichFromHistory(appleMusicId, cleaned)
                     val normalized = if (request.third.matches(restored)) restored else request.third.stamp(restored)
@@ -233,6 +230,7 @@ internal fun createAutoLyricsRuntime(
         publisher = null,
         suppressedIds = suppressedIds,
         trackChanged = desktopLyrics::onTrackChanged,
+        preload = { id -> if (LyricsCacheStorage.limitMb(application) > 0) diskCache.preload(id) },
         invalidateSearch = { id ->
             desktopLyrics.invalidate(id)
             resolver.invalidate(id)
@@ -258,6 +256,8 @@ data class AutoLyricsCandidate(
 interface AutoLyricsCache {
     fun hasEntry(appleMusicId: Long): Boolean = false
     fun read(appleMusicId: Long): String?
+    fun readForRequest(appleMusicId: Long, refreshing: Boolean): String? = read(appleMusicId)
+    fun finishRequest() {}
     fun write(appleMusicId: Long, ttml: String): Boolean
     fun delete(appleMusicId: Long): Boolean = false
     fun cachedIds(): List<Long> = emptyList()
@@ -291,6 +291,7 @@ data class AutoLyricsRuntime(
     val invalidateSearch: (Long) -> Unit = {},
     val invalidateAuxiliaries: (Long) -> Unit = {},
     val trackChanged: (Long?) -> Unit = {},
+    val preload: (Long) -> Unit = {},
 )
 
 /**
@@ -308,6 +309,27 @@ class FileAutoLyricsCache(
 
     override fun hasEntry(appleMusicId: Long): Boolean = lyricFile(appleMusicId)?.isFile == true
 
+    private data class Warm(val id: Long, val stamp: Long, val length: Long, val epoch: Long, val body: String)
+    @Volatile private var warm: Warm? = null
+
+    // No index mutation, network enrichment or native parsing on the speculation path.
+    fun preload(id: Long) {
+        val file = lyricFile(id) ?: return
+        val epoch = LyricsCacheStorage.epoch
+        val stamp = file.lastModified()
+        val length = file.length()
+        if (length !in 1L..MAX_TTML_BYTES) return
+        val body = runCatching { FileInputStream(file).use {
+            CustomLyricsFilePolicy.readBounded(it).toString(Charsets.UTF_8)
+        } }.getOrNull() ?: return
+        synchronized(this) {
+            if (stamp == file.lastModified() && length == file.length() && epoch == LyricsCacheStorage.epoch) {
+                warm = Warm(id, stamp, length, epoch, body)
+                com.tcrrry.lyrics.sources.LyricsTraffic.warmed.incrementAndGet()
+            }
+        }
+    }
+
     @Synchronized fun peek(appleMusicId: Long): String? {
         val file = lyricFile(appleMusicId) ?: return null
         if (!file.isFile || file.length() !in 1L..MAX_TTML_BYTES) return null
@@ -318,7 +340,13 @@ class FileAutoLyricsCache(
 
     @Synchronized override fun read(appleMusicId: Long): String? {
         val file = lyricFile(appleMusicId) ?: return null
-        val result = peek(appleMusicId) ?: return null
+        val prepared = warm?.takeIf { it.id == appleMusicId && it.epoch == LyricsCacheStorage.epoch &&
+            it.stamp == file.lastModified() && it.length == file.length() }
+        val result = prepared?.body ?: peek(appleMusicId) ?: return null
+        if (prepared != null) {
+            warm = null
+            com.tcrrry.lyrics.sources.LyricsTraffic.used.incrementAndGet()
+        }
         return runCatching {
             file.setLastModified(System.currentTimeMillis())
             val ids = readIds().toMutableList()
@@ -331,6 +359,7 @@ class FileAutoLyricsCache(
     }
 
     @Synchronized override fun delete(appleMusicId: Long): Boolean {
+        if (warm?.id == appleMusicId) warm = null
         if (appleMusicId <= 0L) return false
         val file = lyricFile(appleMusicId) ?: return false
         return runCatching {
@@ -344,6 +373,7 @@ class FileAutoLyricsCache(
     override fun cachedIds(): List<Long> = readIds()
 
     @Synchronized override fun write(appleMusicId: Long, ttml: String): Boolean {
+        if (warm?.id == appleMusicId) warm = null
         if (
             appleMusicId <= 0L ||
             !TtmlInputPolicy.isAcceptable(ttml)
@@ -460,7 +490,7 @@ class FileAutoLyricsCache(
  * bounded native-pointer cache and queues this session when it is cold.
  */
 class AutoLyricsReplacementSession(
-    private val fetchCandidate: (Long) -> AutoLyricsCandidate?,
+    fetchCandidate: (Long) -> AutoLyricsCandidate? = { null },
     private val cache: AutoLyricsCache,
     private val parseTtml: (String) -> Any?,
     private val isAlive: (Any?) -> Boolean,
@@ -481,6 +511,7 @@ class AutoLyricsReplacementSession(
     private val presentationKey: () -> String = { "" },
     private val onLookupFinished: ((Long, Boolean) -> Unit)? = null,
     private val upgradeLineCache: Boolean = true,
+    private val fetchWithExisting: (Long, String?) -> AutoLyricsCandidate? = { id, _ -> fetchCandidate(id) },
     private val shouldCacheSource: (String) -> Boolean = { it.startsWith(CustomLyricsSources.DESKTOP_LYRICS) },
 ) {
     private val pointers = object : LinkedHashMap<Long, Any>(CACHE_CAPACITY, 0.75f, true) {
@@ -501,35 +532,57 @@ class AutoLyricsReplacementSession(
     private var checkingCacheGeneration: Long? = null
     private var refreshGeneration: Long? = null
     private var refreshTag: Long? = null
+    private var startedGeneration: Long? = null
+    private var deferredRefresh: Long? = null
+    private var followUpGeneration: Long? = null
+    private data class Recent(val id: Long, val document: String, val epoch: Long,
+        val pointer: java.lang.ref.WeakReference<Any>)
+    private val recent = LinkedHashMap<Long, Recent>()
+    private var recentPresentation: String? = null
+    private var recentEpoch = -1L
+
+    private fun merged() {
+        com.tcrrry.lyrics.sources.LyricsTraffic.lyricMerges.incrementAndGet()
+    }
+
+    private fun remember(id: Long, document: String?, pointer: Any?) {
+        if (pointer == null || document == null || document.length > 256_000 ||
+            recentEpoch != LyricsCacheStorage.epoch) return
+        recent.remove(id)
+        recent[id] = Recent(id, document, recentEpoch, java.lang.ref.WeakReference(pointer))
+        if (recent.size > 2) recent.remove(recent.keys.first())
+    }
 
     /** Invalidates in-flight results and native pointers only when playback changes. */
     fun onSongChanged(appleMusicId: Long?) {
-        val changed = synchronized(lock) {
-            val sameSong = activeSongKnown == (appleMusicId != null) &&
-                activeAppleMusicId == appleMusicId
-            if (!sameSong) {
-                generation += 1L
-                activeSongKnown = appleMusicId != null
-                activeAppleMusicId = appleMusicId
-                pending.clear()
-                checkingCacheGeneration = null
-                jobs.values.forEach { it.cancel(true) }
-                jobs.clear()
-                failedUntil.clear()
-                activeTakeovers.clear()
-                refreshBackup = null
-                refreshDocument = null
-                documents.clear()
-                refreshGeneration = null
-                refreshTag = null
+        synchronized(lock) {
+            if (activeSongKnown == (appleMusicId != null) && activeAppleMusicId == appleMusicId) return
+            activeAppleMusicId?.let { id ->
+                remember(id, documents[id] ?: refreshDocument, pointers[id] ?: refreshBackup?.second)
             }
-            !sameSong
+            resetLocked(appleMusicId)
         }
-        if (changed) {
-            synchronized(pointers) {
-                pointers.clear()
-            }
-        }
+    }
+
+    private fun resetLocked(id: Long?) {
+        generation++
+        activeSongKnown = id != null
+        activeAppleMusicId = id
+        pending.clear()
+        checkingCacheGeneration = null
+        startedGeneration = null
+        deferredRefresh = null
+        followUpGeneration = null
+        jobs.values.forEach { it.cancel(true) }
+        jobs.clear()
+        failedUntil.clear()
+        activeTakeovers.clear()
+        refreshBackup = null
+        refreshDocument = null
+        documents.clear()
+        refreshGeneration = null
+        refreshTag = null
+        synchronized(pointers) { pointers.clear() }
     }
 
     fun replacementFor(appleMusicId: Long): Any? {
@@ -545,21 +598,41 @@ class AutoLyricsReplacementSession(
         }
     }
 
+    // Explicit switches and tagged source cycles always supersede pending work.
     fun refreshCurrent(appleMusicId: Long, completionTag: Long? = null) {
-        if (!isCurrentSong(appleMusicId)) return
-        val old = readyReplacementFor(appleMusicId) ?: refreshBackup?.takeIf { it.first == appleMusicId }?.second
-        val oldDocument = synchronized(lock) { documents[appleMusicId] ?: refreshDocument }
-        // Keep the previous disk result until a new document replaces it. Changed source
-        // preferences still invalidate old entries through the cache policy stamp.
-        onSongChanged(null)
-        onSongChanged(appleMusicId)
+        refresh(appleMusicId, completionTag, automatic = false)
+    }
+
+    fun refreshAutomatically(id: Long) {
+        refresh(id, null, automatic = true)
+    }
+
+    private fun refresh(id: Long, tag: Long?, automatic: Boolean, after: Long? = null) {
         synchronized(lock) {
-            refreshBackup = old?.let { appleMusicId to it }
+            if (id <= 0 || !isCurrentSongLocked(id) || !isAllowed(id) ||
+                (after != null && generation != after)) return
+            if (automatic && pending[id] == generation) {
+                merged()
+                // Queued refreshes already see the latest inputs. During a running
+                // search, fold auxiliary arrivals into at most one trailing pass.
+                if (startedGeneration != generation && refreshGeneration != generation) {
+                    refreshGeneration = generation
+                    checkingCacheGeneration = null
+                } else if (startedGeneration == generation && refreshTag == null && followUpGeneration != generation) {
+                    deferredRefresh = generation
+                }
+                return
+            }
+            val old = readyReplacementFor(id)
+            val oldDocument = documents[id] ?: refreshDocument
+            resetLocked(id)
+            refreshBackup = old?.let { id to it }
             refreshDocument = oldDocument
             refreshGeneration = generation
-            refreshTag = completionTag
+            refreshTag = tag
+            if (after != null) followUpGeneration = generation
+            request(id)
         }
-        ensureRequested(appleMusicId)
     }
 
     internal fun awaitingCachedReplacement(appleMusicId: Long): Boolean {
@@ -631,7 +704,7 @@ class AutoLyricsReplacementSession(
                 return
             }
             val requestGeneration = generation
-            if (pending[appleMusicId] == requestGeneration) return
+            if (pending[appleMusicId] == requestGeneration) { merged(); return }
             synchronized(pointers) {
                 if (appleMusicId in pointers) return
             }
@@ -676,8 +749,15 @@ class AutoLyricsReplacementSession(
             }
             // Read also snapshots the write policy. An explicit refresh bypasses the value,
             // while leaving a valid earlier file available if the replacement fails.
-            val bypassCache = synchronized(lock) { refreshGeneration == requestGeneration }
-            val cached = runCatching { cache.read(appleMusicId) }.getOrNull().takeUnless { bypassCache }
+            val bypassCache = synchronized(lock) {
+                if (!isCurrentRequestLocked(appleMusicId, requestGeneration)) return
+                startedGeneration = requestGeneration
+                refreshGeneration == requestGeneration
+            }
+            val baseline = runCatching { cache.readForRequest(appleMusicId, bypassCache) }.getOrNull()
+            val cached = baseline.takeUnless { bypassCache }
+            if (!bypassCache) com.tcrrry.lyrics.sources.LyricsTraffic.reads.incrementAndGet()
+            if (cached != null) com.tcrrry.lyrics.sources.LyricsTraffic.hits.incrementAndGet()
             logger("automatic lyrics cache id=$appleMusicId hit=${cached != null}")
             if (cached != null && isCurrentRequest(appleMusicId, requestGeneration)) {
                 val restoredSource = AutoLyricsCachePolicy.readSource(cached) ?: CustomLyricsSources.AUTO_CACHE
@@ -685,6 +765,11 @@ class AutoLyricsReplacementSession(
                 logger(
                     "automatic lyrics cache parse begin id=$appleMusicId source=$restoredSource bytes=${cached.length}",
                 )
+                // Deliver cached TTML to LyricKt immediately without waiting for slow Apple JNI parse.
+                if (TtmlInputPolicy.isAcceptable(candidate.ttml)) {
+                    onCandidatePrepared?.invoke(appleMusicId, candidate)
+                    candidateNotified = true
+                }
                 preparedPointer = preparePointer(
                     candidate.ttml,
                     appleMusicId,
@@ -695,8 +780,10 @@ class AutoLyricsReplacementSession(
                 published = preparedPointer != null
                 if (published) {
                     preparedCandidate = candidate
-                    onCandidatePrepared?.invoke(appleMusicId, candidate)
-                    candidateNotified = true
+                    if (!candidateNotified) {
+                        onCandidatePrepared?.invoke(appleMusicId, candidate)
+                        candidateNotified = true
+                    }
                 }
             }
             synchronized(lock) {
@@ -716,7 +803,7 @@ class AutoLyricsReplacementSession(
             }
             if ((!published || upgradeCache) && isCurrentRequest(appleMusicId, requestGeneration)) {
                 logger("automatic lyrics fetching id=$appleMusicId")
-                val candidate = runCatching { fetchCandidate(appleMusicId) }.getOrNull()
+                val candidate = runCatching { fetchWithExisting(appleMusicId, baseline) }.getOrNull()
                 if (candidate == null) logger("automatic lyrics no candidate id=$appleMusicId")
                 if (candidate != null && isCurrentRequest(appleMusicId, requestGeneration) &&
                     (!upgradeCache || TtmlTimingPolicy.metadataOf(candidate.ttml).timingMode == TtmlTimingMode.WORD)) {
@@ -744,7 +831,7 @@ class AutoLyricsReplacementSession(
             if (!published || preparedCandidate == null ||
                 !isCurrentRequest(appleMusicId, requestGeneration)
             ) {
-                removePointerIf(appleMusicId, preparedPointer)
+                removePointerIf(appleMusicId, preparedPointer, requestGeneration)
                 if (!published || preparedCandidate == null) {
                     markFailedIfCurrent(appleMusicId, requestGeneration)
                 }
@@ -772,19 +859,20 @@ class AutoLyricsReplacementSession(
                             }
                         }
                     } else {
-                        removePointerIf(appleMusicId, preparedPointer)
+                        removePointerIf(appleMusicId, preparedPointer, requestGeneration)
                     }
                 }
                 AutoLyricsPublishResult.ALREADY_CONFIGURED -> {
                     runCatching { cache.delete(appleMusicId) }
-                    removePointerIf(appleMusicId, preparedPointer)
+                    removePointerIf(appleMusicId, preparedPointer, requestGeneration)
                 }
                 AutoLyricsPublishResult.FAILED -> {
-                    removePointerIf(appleMusicId, preparedPointer)
+                    removePointerIf(appleMusicId, preparedPointer, requestGeneration)
                     markFailedIfCurrent(appleMusicId, requestGeneration)
                 }
             }
         } finally {
+            cache.finishRequest()
             val completion = synchronized(lock) {
                 if (refreshGeneration == requestGeneration && isCurrentRequestLocked(appleMusicId, requestGeneration)) {
                     val tag = refreshTag
@@ -798,13 +886,15 @@ class AutoLyricsReplacementSession(
                 onRefreshFinished?.invoke(appleMusicId, published)
                 onTaggedRefreshFinished?.invoke(appleMusicId, published, completion.second)
             }
-            synchronized(lock) {
+            val follow = synchronized(lock) {
                 if (checkingCacheGeneration == requestGeneration) checkingCacheGeneration = null
                 if (pending[appleMusicId] == requestGeneration) {
                     pending.remove(appleMusicId)
                     jobs.remove(appleMusicId)
                 }
+                deferredRefresh == requestGeneration && isCurrentRequestLocked(appleMusicId, requestGeneration)
             }
+            if (follow) refresh(appleMusicId, null, automatic = true, after = requestGeneration)
             if (isCurrentRequest(appleMusicId, requestGeneration))
                 onLookupFinished?.invoke(appleMusicId, readyReplacementFor(appleMusicId) != null)
         }
@@ -821,26 +911,42 @@ class AutoLyricsReplacementSession(
             return null
         }
         val key = presentationKey()
-        val document = AutoLyricsCachePolicy.strip(ttml).let { if (key.isEmpty()) it else "$it\u0000$key" }
+        val document = AutoLyricsCachePolicy.parseIdentity(ttml) + "\u0000$source\u0000$key"
+        val currentEpoch = LyricsCacheStorage.epoch
+        val changedPresentation: Boolean
         synchronized(lock) {
             if (isCurrentRequestLocked(appleMusicId, requestGeneration)) {
+                changedPresentation = key != recentPresentation || currentEpoch != recentEpoch
+                if (changedPresentation) {
+                    recent.clear()
+                    recentPresentation = key
+                    recentEpoch = currentEpoch
+                }
                 val previous = synchronized(pointers) { pointers[appleMusicId] }
                     ?: refreshBackup?.takeIf { it.first == appleMusicId }?.second
-                if (previous != null && (documents[appleMusicId] ?: refreshDocument) == document &&
-                    runCatching { isAlive(previous) && isPrepared(previous, appleMusicId) }.getOrDefault(false)) {
-                    synchronized(pointers) { pointers[appleMusicId] = previous }
+                val oldDocument = documents[appleMusicId] ?: refreshDocument
+                val retained = if (changedPresentation) null else if (oldDocument == document) previous else recent[appleMusicId]?.takeIf {
+                    it.id == appleMusicId && it.epoch == LyricsCacheStorage.epoch && it.document == document
+                }?.pointer?.get()
+                if (retained != null &&
+                    runCatching { isAlive(retained) && isPrepared(retained, appleMusicId) }.getOrDefault(false)) {
+                    if (retained !== previous) remember(appleMusicId, oldDocument, previous)
+                    synchronized(pointers) { pointers[appleMusicId] = retained }
                     documents[appleMusicId] = document
+                    com.tcrrry.lyrics.sources.LyricsTraffic.reused.incrementAndGet()
                     logger("automatic lyrics unchanged document retained id=$appleMusicId")
-                    return previous
+                    return retained
                 }
-            }
+            } else return null
         }
+        val parseStart = System.nanoTime()
         logger("automatic lyrics native parse begin source=$source id=$appleMusicId")
         val pointer = runCatching { parseTtml(ttml) }.getOrNull() ?: run {
             logger("automatic lyrics native parse failed source=$source id=$appleMusicId")
             return null
         }
-        logger("automatic lyrics native parse end source=$source id=$appleMusicId")
+        com.tcrrry.lyrics.sources.LyricsTraffic.parsed((System.nanoTime() - parseStart) / 1_000_000)
+        logger("automatic lyrics native parse end source=$source id=$appleMusicId elapsedMs=${(System.nanoTime() - parseStart) / 1_000_000}")
         if (!isPrepared(pointer, appleMusicId) && !runCatching {
                 bindAdamId(pointer, appleMusicId)
             }.getOrDefault(false)
@@ -853,9 +959,11 @@ class AutoLyricsReplacementSession(
             return null
         }
         val accepted = synchronized(lock) {
-            if (!isCurrentRequestLocked(appleMusicId, requestGeneration)) {
+            if (!isCurrentRequestLocked(appleMusicId, requestGeneration) || presentationKey() != key) {
                 false
             } else {
+                if (!changedPresentation) remember(appleMusicId, documents[appleMusicId] ?: refreshDocument,
+                    pointers[appleMusicId] ?: refreshBackup?.second)
                 synchronized(pointers) { pointers[appleMusicId] = pointer }
                 documents[appleMusicId] = document
                 true
@@ -897,10 +1005,16 @@ class AutoLyricsReplacementSession(
             isCurrentSongLocked(appleMusicId) &&
             isAllowed(appleMusicId)
 
-    private fun removePointerIf(appleMusicId: Long, pointer: Any?) {
+    private fun removePointerIf(appleMusicId: Long, pointer: Any?, ticket: Long) {
         if (pointer == null) return
-        synchronized(pointers) {
-            if (pointers[appleMusicId] === pointer) pointers.remove(appleMusicId)
+        synchronized(lock) {
+            if (ticket != generation) return
+            synchronized(pointers) {
+                if (pointers[appleMusicId] === pointer) {
+                    pointers.remove(appleMusicId)
+                    documents.remove(appleMusicId)
+                }
+            }
         }
     }
 

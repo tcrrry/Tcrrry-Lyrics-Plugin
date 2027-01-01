@@ -256,6 +256,7 @@ class QuickTest {
     }
 
     @Test fun hostLiquidControlsAbiSignaturesAndModuleNamesMatchAmppSpec() {
+        assertEquals(28, RadioHostLiquidControls.tabs176.size)
         assertEquals(28, RadioHostLiquidControls.tabs172.size)
         assertEquals(27, RadioHostLiquidControls.tabs171.size)
         assertEquals(24, RadioHostLiquidControls.tabs1024.size)
@@ -265,8 +266,8 @@ class QuickTest {
         assertEquals(8, RadioHostLiquidControls.tab1017.size)
         assertEquals(7, RadioHostLiquidControls.tabLegacy.size)
 
-        // Ensure all 5 tabs ABIs & 3 tab ABIs are registered in priority order
-        assertEquals(5, RadioHostLiquidControls.tabsSignatures.size)
+        // Ensure all 6 tabs ABIs & 3 tab ABIs are registered in priority order
+        assertEquals(6, RadioHostLiquidControls.tabsSignatures.size)
         assertEquals("LiquidBottomTabs-gSoOK5k", RadioHostLiquidControls.tabsSignatures.first().first)
         assertEquals(3, RadioHostLiquidControls.tabSignatures.size)
         assertEquals(listOf("dev.amenhancer.module", "dev.amenhancer.module.debug"), RadioGlassResources.moduleNames("com.apple.android.music"))

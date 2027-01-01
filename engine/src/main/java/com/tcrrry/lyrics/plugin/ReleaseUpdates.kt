@@ -1,5 +1,6 @@
 package com.tcrrry.lyrics.plugin
 
+import com.tcrrry.lyrics.sources.LyricsTraffic
 import android.app.Activity
 import android.app.Application
 import android.content.Context
@@ -158,6 +159,7 @@ internal object ReleaseUpdates {
     }
 
     private fun latest(): String {
+        LyricsTraffic.begin(LyricsTraffic.Source.OTHER)
         val connection = URL("https://api.github.com/repos/${channel.repository}/releases/latest").openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = 5000; connection.readTimeout = 8000
@@ -165,7 +167,7 @@ internal object ReleaseUpdates {
             connection.setRequestProperty("Accept", "application/vnd.github+json")
             connection.setRequestProperty("User-Agent", "Tcrrry-Lyrics/${channel.version}")
             check(connection.responseCode == 200)
-            val content = connection.inputStream.bufferedReader().use { it.readText().also { text -> check(text.length <= 256 * 1024) } }
+            val content = LyricsTraffic.count(connection.inputStream, LyricsTraffic.Source.OTHER).bufferedReader().use { it.readText().also { text -> check(text.length <= 256 * 1024) } }
             val release = JSONObject(content)
             check(!release.optBoolean("draft") && !release.optBoolean("prerelease"))
             return release.getString("tag_name").also { check(channel.versionOf(it) != null) }

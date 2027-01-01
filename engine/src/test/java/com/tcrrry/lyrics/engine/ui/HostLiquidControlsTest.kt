@@ -21,4 +21,13 @@ class HostLiquidControlsTest {
             HostLiquidControls.select(arrayOf(method), listOf(method.name to HostLiquidControls.tab1017))
         }
     }
+
+    @Test fun tabs176MatchesAmpp176MaterialSamplerAndDarkFractionAbi() {
+        assertEquals(28, HostLiquidControls.tabs176.size)
+        assertEquals(28, HostLiquidControls.tabs172.size)
+        assertEquals("com.kyant.backdrop.MaterialSampler", HostLiquidControls.tabs176[19])
+        assertEquals("kotlin.jvm.functions.Function0", HostLiquidControls.tabs176[20])
+        assertEquals("kotlin.jvm.functions.Function3", HostLiquidControls.tabs172[19])
+        assertEquals("boolean", HostLiquidControls.tabs172[20])
+    }
 }

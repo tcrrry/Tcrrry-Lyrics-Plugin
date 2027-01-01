@@ -20,6 +20,7 @@ import kotlin.math.abs
 /** Native measurement and accessibility remain available when host glass cannot load. */
 internal class SettingsSegmentedControl(context: Context, val heading: String,
     val choices: List<String>, selected: Int, private val choose: (Int) -> Unit) : FrameLayout(context) {
+    var nativeOnly = false
     var inlineGlass = false
     private var liquid: SettingsGlassHostView? = null
     private val nativeLabels = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
@@ -63,7 +64,7 @@ internal class SettingsSegmentedControl(context: Context, val heading: String,
 
     fun attachInlineGlass(backdrop: com.kyant.backdrop.Backdrop, colors: SettingsColors,
         hostContext: Context = settingsGlassContext(context, dark = colors.dark)) {
-        if (!inlineGlass || liquid != null) return
+        if (nativeOnly || !inlineGlass || liquid != null) return
         clipChildren = false
         clipToPadding = false
         // Allow the expanded liquid glass lens during drag to render past pill bounds without

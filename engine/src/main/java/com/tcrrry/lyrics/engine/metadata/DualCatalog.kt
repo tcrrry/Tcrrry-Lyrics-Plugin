@@ -9,6 +9,30 @@ import dev.amenhancer.plugin.api.PluginObserver
 import java.util.WeakHashMap
 
 internal object RegionalNames {
+    // Zero is a real Core 27 selection (ORIGINAL_HYPER).
+    fun alternate(primary: Int) = if (primary == 1) 0 else 1
+
+    fun reversePair(mainland: DualCatalog.Credit?, origin: DualCatalog.Credit?): DualCatalog.Credit? {
+        if (mainland == null || origin == null) return null
+        val title = origin.title.takeIf { mainland.title.isNotBlank() }.orEmpty()
+        val artist = origin.artist.takeIf { mainland.artist.isNotBlank() }.orEmpty()
+        if (title.isBlank() && artist.isBlank()) return null
+        return DualCatalog.Credit(mainland.title, mainland.artist, title, artist)
+    }
+
+    fun verifiedOrigin(mainland: DualCatalog.Credit?, cached: DualCatalog.Credit?): DualCatalog.Credit? {
+        if (mainland == null || cached == null || mainland.title.isBlank() || mainland.artist.isBlank() ||
+            mainland.title != cached.title || mainland.artist != cached.artist ||
+            cached.originalTitle.isBlank() || cached.originalArtist.isBlank()) return null
+        return DualCatalog.Credit(cached.originalTitle, cached.originalArtist)
+    }
+    fun accountPair(account: DualCatalog.Credit?, original: DualCatalog.Credit?): DualCatalog.Credit? {
+        if (account == null || original == null || account.title.isBlank() || account.artist.isBlank() ||
+            original.title.isBlank() || original.artist.isBlank()) return null
+        if (different(original.title, account.title) == null &&
+            different(original.artist, account.artist) == null) return null
+        return account.copy(originalTitle = original.title, originalArtist = original.artist)
+    }
     fun suffix(name: String, parentheses: Boolean) = when {
         name.isBlank() -> ""
         parentheses -> " ($name)"
@@ -52,6 +76,9 @@ internal class DualCatalog(
     private val original get() = primary == 0 || primary == 1
     private var primary = 0
     private var epoch = 0
+    private val recovered = android.util.LruCache<String, Credit>(256)
+    // Only verified, same-ID account pairs. Recheck both mainland fields after a mode change.
+    private val recentPairs = android.util.LruCache<String, Credit>(256)
     private val confirmed = android.util.LruCache<String, Credit>(3000)
     private fun withOriginal(id: String, pair: Credit): Credit {
         if (primary != 0 && primary != 6) return pair
@@ -61,7 +88,12 @@ internal class DualCatalog(
     }
     private fun rememberOriginal(id: String, source: Credit) {
         if (stopped || !active() || id.toLongOrNull() == null) return
-        if (confirmed.put(id, source) == source || (primary != 0 && primary != 6)) return
+        if ((primary != 0 && primary != 6) || confirmed.put(id, source) == source) return
+        // An original alias can arrive after a same-region miss.
+        if (misses.remove(id) != null && results.get(id) == null) {
+            ahead.add(id)
+            enqueue(id)
+        }
         val old = results.get(id) ?: store?.get(key(id))?.value ?: return
         val combined = withOriginal(id, old)
         if (combined == old) return
@@ -77,11 +109,16 @@ internal class DualCatalog(
     private fun resetProfile() {
         epoch++
         results.evictAll()
+        recovered.evictAll()
+        fallback.evictAll()
         misses.evictAll()
         pending.clear()
         ahead.clear()
         running.clear()
-        secondary = 1 // CN supplies the alternate, or the seed for original-region lookup.
+        secondary = RegionalNames.alternate(primary)
+        triedHost.evictAll()
+        hints.evictAll()
+        translations?.cancel()
         if (resolver != null) {
             com.tcrrry.lyrics.plugin.PluginDiagnosticLog.record("双地区名称 primary=$primary secondary=$secondary original=$original")
             currentPage?.let(::warm)
@@ -115,10 +152,10 @@ internal class DualCatalog(
         if (page.ids.size <= 32 || ids.size > 1) warm(page)
     }
     private fun warm(page: Page) {
-        if (!active() || secondary == 0 || resolver == null || stopped) return
+        if (!active() || secondary < 0 || resolver == null || stopped) return
         val now = android.os.SystemClock.uptimeMillis()
-        val distance = if (original && primary != 0) 18 else 32
-        for (i in (page.anchor - 6).coerceAtLeast(0) until minOf(page.ids.size, page.anchor + distance)) {
+        val distance = 10
+        for (i in (page.anchor - 2).coerceAtLeast(0) until minOf(page.ids.size, page.anchor + distance)) {
             val id = page.ids[i]
             val available = cached(id)
             if (available != null) {
@@ -136,17 +173,55 @@ internal class DualCatalog(
     }
     private fun key(id: String) = "$primary-$secondary-$original:$id"
     private val triedHost = android.util.LruCache<String, Boolean>(3000)
-    private val hostCached by lazy { resolverType.declaredMethods.single {
-        it.name == "cachedLocalizedMetadata" && it.parameterCount == 3
-    } }
+    private val hostCached by lazy {
+        resolverType.declaredMethods.firstOrNull {
+            it.name == "cachedLocalizedMetadata" && it.parameterCount == 3
+        } ?: resolverType.declaredMethods.firstOrNull {
+            it.name.substringBefore('$') == "cachedLocalizedMetadata" && it.parameterCount in 3..4
+        }
+    }
+    private fun hostCachedModeArg(method: java.lang.reflect.Method): Any? {
+        val firstParam = method.parameterTypes.firstOrNull() ?: return secondary
+        if (firstParam == Int::class.javaPrimitiveType || firstParam == Integer::class.java) return secondary
+        val constants = firstParam.enumConstants ?: return null
+        val selectionMethod = runCatching { firstParam.getMethod("getContentUiLanguageSelection") }.getOrNull()
+        return constants.firstOrNull { entry ->
+            selectionMethod != null && (selectionMethod.invoke(entry) as? Int) == secondary
+        }
+    }
+    @Volatile private var hostStore: Any? = null
+    private val hostStoreType by lazy { type("AppleMetadataOverrideStore") }
+    private val accountRead by lazy { hostStoreType.getMethod("accountMetadata", String::class.java) }
+    private val aliasRead by lazy { hostStoreType.getMethod("resolvedSongAlias", String::class.java, Boolean::class.javaPrimitiveType) }
+    private val accountLocale by lazy { resolverType.getDeclaredMethod("accountLocale", Boolean::class.javaPrimitiveType).apply { isAccessible = true } }
+    private val engine by lazy { type("AppleMetadataResolutionEngine") }
+    private val localeMatch by lazy { engine.declaredMethods.first { it.name.startsWith("accountLocaleMatches") && it.parameterCount == 3 } }
+    private fun sameRegion(native: Any): Boolean = runCatching {
+        val locale = accountLocale.invoke(native, true)
+        localeMatch.invoke(engine.getField("INSTANCE").get(null), "zh-Hans-CN", "cn", locale) == true
+    }.onFailure(::report).getOrDefault(false)
+
+    // Core 27 can skip CN before regionalAliasForDisplay. Read both sides by
+    // the exact same ID. Do not seed the persistent catalog with an account snapshot.
+    private fun localPair(id: String): Credit? = runCatching {
+        val host = hostStore ?: return null
+        val account = readCredit(accountRead.invoke(host, id)) ?: return null
+        val alias = readCredit(aliasRead.invoke(host, id, primary == 0)) ?: confirmed.get(id)
+        RegionalNames.accountPair(account, alias)
+    }.onFailure(::report).getOrNull()
+
     private fun fromHost(id: String): Credit? {
         val native = resolver ?: return null
-        if (secondary == 0 || (original && primary != 0) || triedHost.get(key(id)) != null) return null
+        val method = hostCached ?: return null
+        if (secondary < 0 || primary == 1 || triedHost.get(key(id)) != null) return null
         triedHost.put(key(id), true)
         val alias = runCatching {
+            val modeArg = hostCachedModeArg(method) ?: return null
             val item = nativeLookups.get(id)
             val kind = item?.javaClass?.getMethod("getEntityType")?.invoke(item) ?: song
-            readCredit(hostCached.invoke(native, secondary, kind, id))
+            // 1.7.6 adds an optional derived artist. Let the resolver use its own verified metadata.
+            readCredit(if (method.parameterCount == 4) method.invoke(native, modeArg, kind, id, null)
+                else method.invoke(native, modeArg, kind, id))
         }.getOrNull() ?: return null
         val pair = withOriginal(id, alias)
         if (pair.title.isBlank() && pair.artist.isBlank()) return null
@@ -170,9 +245,12 @@ internal class DualCatalog(
     fun clearCache() {
         translations?.cancel()
         store?.clear()
+        recentPairs.evictAll()
         triedHost.evictAll()
         epoch++
         results.evictAll()
+        fallback.evictAll()
+        recovered.evictAll()
         misses.evictAll()
         running.clear()
         pending.clear()
@@ -182,7 +260,7 @@ internal class DualCatalog(
     private val results = android.util.LruCache<String, Credit>(3000)
     private val misses = android.util.LruCache<String, Long>(512)
     @Volatile private var resolver: Any? = null
-    @Volatile private var secondary = 0
+    @Volatile private var secondary = -1
     @Volatile private var stopped = false
     private val prefix = "io.github.proify.lyricon.amprovider.xposed."
     private fun type(name: String) = Class.forName(prefix + name, false, PluginContext::class.java.classLoader)
@@ -193,13 +271,31 @@ internal class DualCatalog(
     private val priority by lazy { type("AppleInternalCatalogResolver\$RequestPriority").enumConstants!!.first { (it as Enum<*>).name == "VISIBLE" } }
     private val resolve by lazy { resolverType.getDeclaredMethod("resolveManyForContentUiLanguage",
         Collection::class.java, Int::class.javaPrimitiveType, priority.javaClass, Function2::class.java) }
-    private val metadata by lazy { type("MediaMetadataCache\$Metadata").declaredConstructors.single { it.parameterCount == 10 } }
-    private val originalMethod by lazy { resolverType.declaredMethods.single {
-        it.name == "resolveOriginalMetadata" && it.parameterCount == 3
-    } }
+    private val originalBatch by lazy {
+        resolverType.declaredMethods.firstOrNull {
+            it.name.startsWith("resolveCachedOriginalLocalizedMetadataBatch") && it.parameterCount == 3
+        }
+    }
+    private val originalUsable by lazy {
+        resolverType.declaredMethods.firstOrNull {
+            it.name.startsWith("isOriginalSongAliasUsable") && it.parameterCount == 4
+        }
+    }
+    private val hostEntity by lazy { hostStoreType.getMethod("entityType", String::class.java) }
+    private fun kind(id: String): Any = runCatching {
+        val item = nativeLookups.get(id)
+        item?.javaClass?.getMethod("getEntityType")?.invoke(item) ?: hostStore?.let { hostEntity.invoke(it, id) }
+    }.getOrNull() ?: song
+
+    private fun mainland(id: String, same: Boolean): Credit? = runCatching {
+        val host = hostStore ?: return null
+        readCredit(aliasRead.invoke(host, id, false))
+            ?: if (same) readCredit(accountRead.invoke(host, id)) else null
+    }.onFailure(::report).getOrNull()
+
     private fun readCredit(alias: Any?) = alias?.let {
-        Credit(it.javaClass.getMethod("getTitle").invoke(it) as String,
-            it.javaClass.getMethod("getArtist").invoke(it) as String)
+        Credit(it.javaClass.getMethod("getTitle").invoke(it) as? String ?: "",
+            it.javaClass.getMethod("getArtist").invoke(it) as? String ?: "")
     }
     fun profile() = if (resolver == null) "等待读取 AM++ 地区" else when (primary) {
         1 -> "中国大陆主名称 · 原地区副名称"
@@ -232,44 +328,6 @@ internal class DualCatalog(
         resetProfile()
     }
     private var scheduled = false
-    private val originIds = linkedSetOf<String>()
-    private val prepareOriginals = Runnable {
-        val ids = originIds.toList()
-        originIds.clear()
-        if (!stopped && active() && original && primary == 0 && secondary == 1) {
-            val now = android.os.SystemClock.uptimeMillis()
-            for (id in ids) {
-                if (ahead.size >= 32) break
-                if (cached(id) == null && (running[id] ?: 0L) <= now && (misses.get(id) ?: 0L) <= now) {
-                    ahead.add(id)
-                    enqueue(id)
-                }
-            }
-        }
-    }
-    private fun onOriginalLookup(call: PluginObservation) {
-        capture(call.receiver)
-        if (!active() || !original || primary != 0) return
-        val metadata = call.arguments.firstOrNull() ?: return
-        val id = metadata.javaClass.getMethod("getId").invoke(metadata) as? String ?: return
-        if (id.toLongOrNull() == null) return
-        fun schedule() {
-            if (stopped || originIds.size >= 32) return
-            if (originIds.add(id)) {
-                if (originIds.size <= 12 && results.get(id) == null) {
-                    val title = runCatching { metadata.javaClass.getMethod("getTitle").invoke(metadata) as? String }.getOrNull()
-                    val artist = runCatching { metadata.javaClass.getMethod("getArtist").invoke(metadata) as? String }.getOrNull()
-                    if (!title.isNullOrBlank() && !artist.isNullOrBlank()) {
-                        val hint = Credit(title, artist)
-                        hints.put(id, hint)
-                        translations?.prepare(id, hint)
-                    }
-                }
-                if (originIds.size == 1) main.post(prepareOriginals)
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) schedule() else main.post { schedule() }
-    }
     private val repaint = Runnable {
         scheduled = false
         if (!stopped && active()) refresh()
@@ -296,6 +354,78 @@ internal class DualCatalog(
         if (active() && root.isAttachedToWindow) requestRefresh()
     }
     fun install() {
+        // Core 27 reuses a different resolver for each mode. Observe the active
+        // coordinator, including when a previously used mode is restored.
+        runCatching {
+            val runtime = Class.forName("dev.amenhancer.module.hook.HleMetadataRuntime", false, context.javaClass.classLoader)
+            val resolution = runtime.getDeclaredField("resolution").apply { isAccessible = true }
+            val owner = type("AppleInAppMetadataResolutionCoordinator")
+            val field = owner.getDeclaredField("catalogResolver").apply { isAccessible = true }
+            val data = owner.getDeclaredField("metadataStore").apply { isAccessible = true }
+            observe(runtime, "setMode", 1) { call ->
+                if (Looper.myLooper() != Looper.getMainLooper()) return@observe
+                val coordinator = resolution.get(call.receiver)
+                if (coordinator == null) {
+                    resolver = null
+                    hostStore = null
+                    confirmed.evictAll()
+                    resetProfile()
+                    secondary = -1
+                    requestRefresh()
+                } else {
+                    hostStore = data.get(coordinator)
+                    capture(field.get(coordinator))
+                }
+            }
+        }.onFailure(::report)
+        // Core 27 hides equivalent account aliases. Observe the validated CN result
+        // before the host drops it; never modify its return value or account profile.
+        runCatching {
+            val request = type("AppleInternalCatalogResolver\$LocalizedRequest")
+            val selection = request.getMethod("getSelection")
+            val mediaId = request.getMethod("getMediaId")
+            observe(type("CatalogOriginalResolutionKt"), "regionalAliasForDisplay", 3) { call ->
+                if (call.result?.javaClass?.simpleName != "Unchanged") return@observe
+                val args = call.arguments
+                val region = selection.invoke(args[0]) as? Int ?: return@observe
+                if (region != secondary) return@observe
+                val id = mediaId.invoke(args[0]) as? String ?: return@observe
+                val cn = readCredit(args[1]) ?: return@observe
+                main.post {
+                    if (!stopped && secondary == region && active() && running.containsKey(id)) {
+                        recovered.put(id, cn)
+                    }
+                }
+            }
+        }.onFailure(::report)
+        runCatching {
+            val owner = type("AppleMetadataOverrideStore")
+            observe(owner, "cacheAlias", 3) { call ->
+                hostStore = call.receiver
+                val args = call.arguments
+                val id = args[0] as? String ?: return@observe
+                val source = readCredit(call.result) ?: return@observe
+                main.post {
+                    if ((primary == 0 && args[2] == true) || (primary == 6 && args[2] == false))
+                        rememberOriginal(id, source)
+                }
+            }
+            observe(owner, "commitAlias", 3) { call ->
+                hostStore = call.receiver
+                if (call.result != true) return@observe
+                val args = call.arguments
+                val id = args[0] as? String ?: return@observe
+                val source = readCredit(args[1]) ?: return@observe
+                main.post {
+                    if (!stopped && primary == 1 && args[2] == false && misses.remove(id) != null && active()) {
+                        ahead.add(id)
+                        enqueue(id)
+                    }
+                    if ((primary == 0 && args[2] == true) || (primary == 6 && args[2] == false))
+                        rememberOriginal(id, source)
+                }
+            }
+        }.onFailure(::report)
         runCatching {
             val early = EarlyRowBinding(context, active, ::bind, { root ->
                 if (root.isAttachedToWindow) renderRow(root)
@@ -338,15 +468,53 @@ internal class DualCatalog(
         runCatching {
             val owner = type("AppleInAppMetadataResolutionCoordinator")
             val field = owner.getDeclaredField("catalogResolver").apply { isAccessible = true }
-            observe(owner, "effectiveAlias", 1) { if (resolver == null) capture(field.get(it.receiver)) }
+            val data = owner.getDeclaredField("metadataStore").apply { isAccessible = true }
+            owner.declaredMethods.firstOrNull { it.name == "effectiveAlias" && it.parameterCount == 1 }?.let { m ->
+                handles += context.hooks.observe(m, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (!stopped && call.throwable == null && resolver == null) runCatching { capture(field.get(call.receiver)) }
+                    }
+                })
+            }
+            owner.declaredMethods.filter { it.name in setOf("ensureOverrides", "ensureCurrentSong") }.forEach { m ->
+                handles += context.hooks.observe(m, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (!stopped && call.throwable == null) runCatching {
+                            hostStore = data.get(call.receiver)
+                            capture(field.get(call.receiver))
+                        }
+                    }
+                })
+            }
         }.onFailure(::report)
         runCatching {
-            resolverType.declaredMethods.filter { it.name == "resolveOriginalMetadata" }.forEach { method ->
-                observe(resolverType, method.name, method.parameterCount, ::onOriginalLookup)
+            observe(resolverType, "applyContentUiLanguage", 1) { call ->
+                val instance = call.receiver ?: return@observe
+                main.post {
+                    if (!stopped && resolver === instance) {
+                        val next = selection.getInt(instance)
+                        if (next != primary) {
+                            primary = next
+                            confirmed.evictAll()
+                            resetProfile()
+                        }
+                    }
+                }
             }
-            observe(resolverType, "cachedLocalizedMetadata", 3) { capture(it.receiver) }
+        }.onFailure(::report)
+        runCatching {
+            resolverType.declaredMethods.filter { it.name.substringBefore('$') == "cachedLocalizedMetadata" && it.parameterCount in 3..4 }.forEach { method ->
+                handles += context.hooks.observe(method, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (!stopped && call.throwable == null && resolver == null) runCatching { capture(call.receiver) }
+                    }
+                })
+            }
+        }
+        runCatching {
             observe(resolverType, "resolveManyForContentUiLanguage", 4) { call ->
-                capture(call.receiver)
+                if (resolver == null) capture(call.receiver)
+                if (resolver != null && resolver !== call.receiver) return@observe
                 val args = call.arguments
                 if (args[1] != secondary && active()) {
                     // Keep the host's exact entity type and alternate catalog IDs for library items.
@@ -357,6 +525,48 @@ internal class DualCatalog(
                 }
             }
         }.onFailure(::report)
+        // AM++ 1.7.6 Epoxy & Collection hooks: warm visible pages automatically.
+        runCatching {
+            val epoxy = type("AppleEpoxyMetadataHooks")
+            val record = epoxy.declaredMethods.firstOrNull { it.name == "record" && it.parameterCount == 2 }
+            if (record != null) {
+                handles += context.hooks.observe(record, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (!stopped && call.throwable == null && active()) {
+                            val id = call.arguments.firstOrNull() as? String ?: return
+                            if (id.toLongOrNull() != null) {
+                                val alias = call.arguments.getOrNull(1)?.let { runCatching { readCredit(it) }.getOrNull() }
+                                if (alias != null && primary == 0) {
+                                    if (Looper.myLooper() == Looper.getMainLooper()) rememberOriginal(id, alias)
+                                    else main.post { rememberOriginal(id, alias) }
+                                }
+                                val owner = call.receiver ?: return
+                                if (Looper.myLooper() == Looper.getMainLooper()) preparePage(owner, listOf(id))
+                                else main.post { preparePage(owner, listOf(id)) }
+                            }
+                        }
+                    }
+                })
+            }
+        }
+        runCatching {
+            val coll = type("AppleCollectionMetadataHooks")
+            val record = coll.declaredMethods.firstOrNull { it.name == "record" && it.parameterCount == 2 }
+            if (record != null) {
+                handles += context.hooks.observe(record, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (!stopped && call.throwable == null && active()) {
+                            val id = call.arguments.firstOrNull() as? String ?: return
+                            if (id.toLongOrNull() != null) {
+                                val owner = call.receiver ?: return
+                                if (Looper.myLooper() == Looper.getMainLooper()) preparePage(owner, listOf(id))
+                                else main.post { preparePage(owner, listOf(id)) }
+                            }
+                        }
+                    }
+                })
+            }
+        }
         runCatching {
             val owner = type("AppleCollectionSurfaceHooks")
             observe(owner, "registerPlaylistRowBinding", 7) { call ->
@@ -375,7 +585,7 @@ internal class DualCatalog(
                     else main.post { preparePage(controller, ids) }
                 }
             }
-        }.onFailure(::report)
+        }
         runCatching {
             val owner = type("AppleDataBindingMetadataHooks")
             val root = owner.getDeclaredMethod("root", Any::class.java)
@@ -385,7 +595,7 @@ internal class DualCatalog(
                 if (active() && Looper.myLooper() == Looper.getMainLooper() && item.isAttachedToWindow) renderRow(item)
             }
             observe(owner, "clearMediaId", 1) { bind(root.invoke(it.receiver, it.arguments[0]) as? View, null) }
-        }.onFailure(::report)
+        }
     }
     private fun identity(view: View): String? {
         var v: View = view
@@ -406,7 +616,7 @@ internal class DualCatalog(
             }
             playerViews[view] = id.toString()
         } else playerViews.remove(view)
-        if (stopped || secondary == 0 || resolver == null) return null
+        if (stopped || secondary < 0 || resolver == null) return null
         val id = playerViews[view] ?: identity(view) ?: return null
         if (title.isNotBlank()) hints.put(id, Credit(title, artist))
         cached(id)?.let {
@@ -420,6 +630,10 @@ internal class DualCatalog(
         enqueue(id)
         return null
     }
+    private fun logBatch(count: Int, hits: Int, originals: Int, same: Boolean, paired: Int) {
+        com.tcrrry.lyrics.plugin.PluginDiagnosticLog.record(
+            "双地区批次 count=$count region=$secondary hits=$hits originalHits=$originals sameRegion=$same store=${hostStore != null} accountPairs=$paired")
+    }
     private fun flush() {
         val ids = pending.toList()
         val prefetched = ahead.toSet()
@@ -432,7 +646,8 @@ internal class DualCatalog(
         ids.filter { it in visible || it in players || it in prefetched }.sortedByDescending { it in visible || it in players }.chunked(25).forEach { batch ->
             val ticket = epoch
             val deadline = android.os.SystemClock.uptimeMillis() + 20000L
-            batch.forEach { running[it] = deadline }
+            com.tcrrry.lyrics.sources.LyricsTraffic.region.addAndGet(batch.size.toLong())
+            batch.forEach { recovered.remove(it); running[it] = deadline }
             main.postDelayed({
                 if (!stopped && ticket == epoch && batch.any { running[it] == deadline }) {
                     batch.filter { running[it] == deadline }.forEach {
@@ -442,6 +657,9 @@ internal class DualCatalog(
                     requestRefresh()
                 }
             }, 20000L)
+            val reverse = primary == 1
+            val accountIsTarget = (reverse || primary == 0 || primary == 6) && sameRegion(native)
+            var paired = 0
             var hits = 0
             var originals = 0
             var finished = 0
@@ -449,6 +667,8 @@ internal class DualCatalog(
                 if (stopped || ticket != epoch || running[id] != deadline) return
                 running.remove(id)
                 if (cn != null) hits++
+                if ((if (reverse) source else cn) != null)
+                    com.tcrrry.lyrics.sources.LyricsTraffic.resolved.incrementAndGet()
                 if (source != null) originals++
                 if (cn == null && source == null) {
                     misses.put(id, android.os.SystemClock.uptimeMillis() + 60000L)
@@ -460,50 +680,142 @@ internal class DualCatalog(
                     store?.put(key(id), pair, original)
                     translations?.prepare(id, pair)
                     // Stale hits keep their current layout. Refreshed data is used on the next cold bind.
-                    if (results.get(id) == null) results.put(id, store?.get(key(id))?.value ?: pair)
+                    results.put(id, store?.get(key(id))?.value ?: pair)
                 }
-                if (++finished == batch.size) com.tcrrry.lyrics.plugin.PluginDiagnosticLog.record(
-                    "双地区批次 count=$finished region=$secondary hits=$hits originalHits=$originals")
+                if (++finished == batch.size) logBatch(finished, hits, originals, accountIsTarget, paired)
                 requestRefresh()
             }
             val callback: (String, Any?) -> Unit = { id, alias ->
                 main.post {
                     if (stopped || ticket != epoch || running[id] != deadline) return@post
-                    val cn = runCatching { readCredit(alias) }.getOrNull()
-                    val hint = hints.get(id)
-                    val title = cn?.title?.takeIf { it.isNotBlank() } ?: hint?.title.orEmpty()
-                    val artist = cn?.artist?.takeIf { it.isNotBlank() } ?: hint?.artist.orEmpty()
-                    val item = nativeLookups.get(id)
-                    val isSong = item == null || runCatching {
-                        item.javaClass.getMethod("getEntityType").invoke(item) == song
-                    }.getOrDefault(false)
-                    // In ORIGINAL_HYPER the host already supplies the main name.
-                    if (!original || primary == 0 || !isSong || title.isBlank() || !active()) {
-                        complete(id, cn, null)
+                    if (reverse) {
+                        val origin = runCatching { readCredit(alias) }.getOrNull() ?: recovered.remove(id)
+                        val pair = RegionalNames.reversePair(mainland(id, accountIsTarget), origin)
+                        if (pair == null) complete(id, null, null)
+                        else complete(id, Credit(pair.title, pair.artist), Credit(pair.originalTitle, pair.originalArtist))
                         return@post
                     }
-                    runCatching {
-                        val data = metadata.newInstance(id, title, artist, null, null, null, null, false, 0L, 0L)
-                        val done: (Any?) -> Unit = { resolution ->
-                            main.post {
-                                val source = runCatching {
-                                    resolution?.let { readCredit(it.javaClass.getMethod("getAlias").invoke(it)) }
-                                }.getOrNull()
-                                complete(id, cn, source)
-                            }
-                            Unit
+                    if (alias == null && accountIsTarget) {
+                        val pair = localPair(id)
+                        if (pair != null) {
+                            paired++
+                            if (primary == 0) recentPairs.put(id, pair)
+                            results.put(id, pair)
+                            translations?.prepare(id, pair)
+                            com.tcrrry.lyrics.sources.LyricsTraffic.recovered.incrementAndGet()
+                            running.remove(id)
+                            misses.remove(id)
+                            if (++finished == batch.size) logBatch(finished, hits, originals, accountIsTarget, paired)
+                            requestRefresh()
+                            return@post
                         }
-                        originalMethod.invoke(native, data, priority, done)
-                    }.onFailure { report(it); complete(id, cn, null) }
+                    }
+                    val cn = runCatching { readCredit(alias) }.getOrNull() ?: recovered.remove(id)?.also {
+                        com.tcrrry.lyrics.sources.LyricsTraffic.recovered.incrementAndGet()
+                    }
+                    complete(id, cn, null)
                 }
                 Unit
             }
-            runCatching {
-                val lookups = batch.map { nativeLookups.get(it) ?: lookup.newInstance(it, listOf(it), song) }
-                resolve.invoke(native, lookups, secondary, priority, callback)
-            }.onFailure { err -> report(err); batch.forEach { callback(it, null) } }
+
+            fun live(id: String) = !stopped && active() && ticket == epoch && running[id] == deadline
+            fun request(ids: List<String>) {
+                val remaining = ids.filter(::live)
+                if (remaining.isEmpty()) return
+                runCatching {
+                    val lookups = remaining.map { nativeLookups.get(it) ?: lookup.newInstance(it, listOf(it), kind(it)) }
+                    resolve.invoke(native, lookups, secondary, priority, callback)
+                }.onFailure { err -> report(err); remaining.forEach { callback(it, null) } }
+            }
+            if (!reverse) {
+                request(batch)
+                return@forEach
+            }
+            // Read Core 27's original-region cache without changing the global profile.
+            // Only unresolved IDs enter the regular, coalesced per-selection resolver.
+            val unresolved = batch.filter { id ->
+                val prior = recentPairs.get(id) ?: store?.get("0-1-true:$id")
+                    ?.takeIf { it.expires > System.currentTimeMillis() }?.value
+                val cn = if (prior != null) mainland(id, accountIsTarget) else null
+                val source = RegionalNames.verifiedOrigin(cn, prior) ?: return@filter true
+                paired++
+                com.tcrrry.lyrics.sources.LyricsTraffic.recovered.incrementAndGet()
+                complete(id, cn, source)
+                false
+            }
+            if (unresolved.isEmpty()) return@forEach
+            val songs = unresolved.filter { kind(it) == song }
+            val cachedBatch = originalBatch
+            val usable = originalUsable
+            val mode = cachedBatch?.let { hostCachedModeArg(it) }
+            if (songs.isEmpty() || cachedBatch == null || mode == null || usable == null) {
+                request(unresolved)
+                return@forEach
+            }
+            val cachedDone: (Map<String, Any?>) -> Unit = { aliases ->
+                main.post {
+                    val missing = unresolved.filter { id ->
+                        if (!live(id)) return@filter false
+                        val alias = aliases[id] ?: return@filter true
+                        if (runCatching { usable.invoke(native, mode, id, alias, true) }.getOrNull() != true)
+                            return@filter true
+                        callback(id, alias)
+                        false
+                    }
+                    request(missing)
+                }
+                Unit
+            }
+            runCatching { cachedBatch.invoke(native, mode, songs, cachedDone) }
+                .onFailure { report(it); request(unresolved) }
         }
     }
+    /** Lookup/prefetch multi-region credit directly by numeric catalog ID (for AM++ 1.7.6 standalone Compose player). */
+    fun getById(id: String, title: String = "", artist: String = ""): Credit? {
+        if (stopped || secondary < 0 || resolver == null || id.toLongOrNull() == null) return null
+        val current = com.tcrrry.lyrics.plugin.PlayerContinuity.queueSong
+            ?: com.tcrrry.lyrics.engine.hook.CurrentLyricsSourceStatus.currentSongProvider?.invoke()?.appleMusicId
+        if (id.toLongOrNull() != current && id.toLongOrNull() != com.tcrrry.lyrics.plugin.PlayerContinuity.upcoming &&
+            id.toLongOrNull() != com.tcrrry.lyrics.engine.hook.CurrentLyricsSourceStatus.currentSongProvider?.invoke()?.appleMusicId)
+            return results.get(id)
+        if (title.isNotBlank()) hints.put(id, Credit(title, artist))
+        cached(id)?.let {
+            val enriched = it.copy(
+                originalTitle = it.originalTitle.ifBlank { title },
+                originalArtist = it.originalArtist.ifBlank { artist },
+            )
+            translations?.prepare(id, enriched)
+            return it
+        }
+        val now = android.os.SystemClock.uptimeMillis()
+        if ((misses.get(id) ?: 0L) > now || (running[id] ?: 0L) > now) return fallback.get(id)
+        ahead.add(id)
+        enqueue(id)
+        return fallback.get(id)
+    }
+
+    fun knownTitle(text: String, artist: String) =
+        store?.label(MediaMetadataTranslationPolicy.cacheKey(MediaTextRole.SONG, text, artist))
+
+    fun observePlayerPair(id: String, account: Credit, displayed: Credit) {
+        if (account == displayed || account.title.isBlank() || account.artist.isBlank() ||
+            displayed.title.isBlank() || displayed.artist.isBlank() || id.toLongOrNull() == null) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { observePlayerPair(id, account, displayed) }
+            return
+        }
+        if (stopped || !active() || primary != 0 || secondary != 1 || resolver == null) return
+        rememberOriginal(id, displayed)
+        // Session only: account credit is a fallback, never persist it as a verified storefront.
+        if (cached(id) != null) return
+        val pair = withOriginal(id, account)
+        if (fallback.put(id, pair) != pair) com.tcrrry.lyrics.sources.LyricsTraffic.recovered.incrementAndGet()
+    }
+    private val fallback = android.util.LruCache<String, Credit>(128)
+
+    fun translationById(id: String, role: MediaTextRole): RegionalCreditStore.Translation? =
+        if (id.toLongOrNull() == null) null else store?.translation(id, role)
+
     fun ready(view: View): Boolean {
         val id = playerViews[view] ?: identity(view) ?: return false
         return cached(id) != null
@@ -532,13 +844,14 @@ internal class DualCatalog(
         handles.forEach { runCatching { it.close() } }
         main.removeCallbacksAndMessages(null)
         resolver = null
+        recentPairs.evictAll()
+        hostStore = null
         roots.clear()
         nativeLookups.evictAll()
         pages.clear()
         currentPage = null
         playerViews.clear()
         results.evictAll()
-        originIds.clear()
         confirmed.evictAll()
     }
 }

@@ -47,6 +47,7 @@ internal object SingCoordinator {
                 PluginDiagnosticLog.record("Sing 自动关闭：检测到 AudioEnhancer 已开启人声分离")
             }
         )
+        StandaloneSingBridge.install(context)
     }
 
     @Synchronized
@@ -74,6 +75,7 @@ internal object SingCoordinator {
 
     @Synchronized
     fun close() {
+        runCatching { StandaloneSingBridge.close() }
         runCatching { singController?.close() }
         singController = null
         runtime = null

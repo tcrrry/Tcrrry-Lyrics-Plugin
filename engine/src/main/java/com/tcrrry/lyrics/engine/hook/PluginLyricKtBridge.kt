@@ -84,7 +84,21 @@ internal class PluginLyricKtBridge(
     private var hostStyleJob: Job? = null
     private var closed = false
     @Volatile internal var shouldHoldNativeWhileLoading: ((Long) -> Boolean)? = null
+        set(value) {
+            field = value
+            standaloneBridge?.shouldHoldNativeWhileLoading = value
+        }
+    @Volatile internal var standaloneBridge: StandaloneLyricsViewBridge? = null
+        set(value) {
+            field = value
+            value?.shouldHoldNativeWhileLoading = shouldHoldNativeWhileLoading
+            value?.documentOverride = documentOverride
+        }
     @Volatile internal var documentOverride: ((Long, String) -> String)? = null
+        set(value) {
+            field = value
+            standaloneBridge?.documentOverride = value
+        }
     @Volatile internal var reconcileSong: ((Any) -> Long?)? = null
     @Volatile internal var fragmentSongId: ((Any) -> Long?)? = null
     private var latestReadyDocument: Document? = null
@@ -130,6 +144,16 @@ internal class PluginLyricKtBridge(
             onMain { if (!closed) sessions.values.toList().forEach { it.applyPreferences(animate = true) } }
         }
         registration.onClose(appearance::close)
+        val glow = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.observeGlow(runtime.application) {
+            onMain {
+                if (!closed) {
+                    val policy = config.glowPolicy()
+                    sessions.values.toList().forEach { policy.applyTo(it.view) }
+                    ModernXposedRuntime.log("LyricKt glow updated sensitivity=${policy.sensitivity} position=${policy.position}")
+                }
+            }
+        }
+        registration.onClose(glow::close)
         hook(lifecycle.method("createView"), after = { call ->
             val fragment = call.thisObject ?: return@hook
             val root = call.result as? View ?: return@hook
@@ -309,6 +333,7 @@ internal class PluginLyricKtBridge(
             (waitingSongId == id || shouldHoldNativeWhileLoading?.invoke(id) == true)
 
     fun beginLoading(id: Long) = onMain {
+        standaloneBridge?.beginLoading(id)
         if (closed || id <= 0L || currentSong.current()?.details?.appleMusicId != id) return@onMain
         if (latestReadyDocument?.id == id) return@onMain
         armWaitingGate(id)
@@ -320,6 +345,7 @@ internal class PluginLyricKtBridge(
     }
 
     fun onLookupExhausted(id: Long) = onMain {
+        standaloneBridge?.onLookupExhausted(id)
         if (closed || id <= 0L) return@onMain
         if (waitingSongId == id) {
             clearWaitingGate()
@@ -342,6 +368,7 @@ internal class PluginLyricKtBridge(
         if (waitingSongId == id) clearWaitingGate()
         if (releasedWaitingSongId == id) releasedWaitingSongId = null
         val resolved = documentOverride?.invoke(id, xml) ?: xml
+        standaloneBridge?.onDocumentReady(id, resolved)
         val doc = Document(id, resolved)
         if (latestReadyDocument == doc && sessions.isNotEmpty() &&
             sessions.entries.all { (fragment, session) -> documents[fragment] == doc && session.document == doc }
@@ -350,7 +377,7 @@ internal class PluginLyricKtBridge(
         }
         val firstForSong = latestReadyDocument?.id != id
         latestReadyDocument = doc
-        if (firstForSong && sessions.isEmpty()) parsedDocument(doc)
+        if (firstForSong && sessions.isEmpty() && standaloneBridge?.isActive != true) parsedDocument(doc)
         ModernXposedRuntime.log("LyricKt direct document ready song=$id sessions=${sessions.size}")
         sessions.entries.toList().forEach { (fragment, session) ->
             offers.remove(fragment)
@@ -480,6 +507,7 @@ internal class PluginLyricKtBridge(
         private val fragmentRef = WeakReference(fragment)
         val view = NativeLyricsView(root.context, theme = typefaceTheme, applyViewportFade = false).apply {
             isNestedScrollingEnabled = false
+            config.glowPolicy().applyTo(this)
         }
         private val contentTransition = LyricsContentTransition()
         var document: Document? = null
@@ -691,6 +719,7 @@ internal class PluginLyricKtBridge(
                     view.setLineLayoutOrder(layoutOrder)
                 }
             }
+            updateViewport()
         }
 
         fun applyHostStyle(fontChanged: Boolean = false) {
@@ -698,6 +727,11 @@ internal class PluginLyricKtBridge(
             updateViewport()
             view.setFontWeight(hostStyle.weight)
             if (fontChanged) view.refreshTypeface()
+        }
+
+        private fun applyMarginOverride(ctx: android.content.Context, typography: LyricTypography): LyricTypography {
+            val customDp = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.effectiveHorizontalMarginDp(ctx) ?: return typography
+            return typography.copy(leftContentInsetDp = customDp, rightContentInsetDp = customDp)
         }
 
         private fun updateViewport() {
@@ -709,10 +743,11 @@ internal class PluginLyricKtBridge(
                 TabletModeQualifier.isOfficialTabletLandscape(ctx) ||
                 (config.orientation == Configuration.ORIENTATION_LANDSCAPE && config.smallestScreenWidthDp >= 600)
             if (!isTabletLandscape) {
-                val target = null to hostStyle.typography
+                val effectiveTypography = applyMarginOverride(ctx, hostStyle.typography)
+                val target = null to effectiveTypography
                 if (lastAppliedViewport != target) {
                     lastAppliedViewport = target
-                    view.setViewport(null, hostStyle.typography)
+                    view.setViewport(null, effectiveTypography)
                 }
                 return
             }
@@ -779,10 +814,11 @@ internal class PluginLyricKtBridge(
                 textSizeOffsetSp = hostStyle.typography.textSizeOffsetSp,
                 lineSpacingOffsetDp = hostStyle.typography.lineSpacingOffsetDp,
             )
-            val target = focusCenter to tabletTypography
+            val effectiveTabletTypography = applyMarginOverride(ctx, tabletTypography)
+            val target = focusCenter to effectiveTabletTypography
             if (lastAppliedViewport != target) {
                 lastAppliedViewport = target
-                view.setViewport(focusCenter, tabletTypography)
+                view.setViewport(focusCenter, effectiveTabletTypography)
             }
         }
 
@@ -847,6 +883,7 @@ internal class PluginLyricKtBridge(
             parse = worker.launch {
                 try {
                     val song = shared.await()
+                    dev.kifranei.ampp.media.HostMixTuner.lyrics(next.id, song)
                     ensureActive()
                     check(song.lines.isNotEmpty()) { "Empty parsed document" }
                     val chatSnapshot = synchronized(subLyricChats) { subLyricChats.toList() }
@@ -1176,7 +1213,7 @@ internal class PluginLyricKtBridge(
         private const val WAITING_TIMEOUT_MS = 10_000L
         private val activeBridges = Collections.newSetFromMap(WeakHashMap<PluginLyricKtBridge, Boolean>())
 
-        fun isDisplayingLyrics(): Boolean = activeBridges.any { bridge ->
+        fun isDisplayingLyrics(): Boolean = StandaloneLyricsViewBridge.isDisplayingLyrics() || activeBridges.any { bridge ->
             !bridge.closed && bridge.sessions.values.any { session ->
                 session.displaying && session.view.isShown
             }

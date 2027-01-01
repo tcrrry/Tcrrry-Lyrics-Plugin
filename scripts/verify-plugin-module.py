@@ -64,6 +64,11 @@ def main():
     composer = 'Landroidx/compose/runtime/Composer;'
     tabs_base = f0 + f1 + 'Lcom/kyant/backdrop/Backdrop;ILandroidx/compose/ui/Modifier;J' + f1 * 2 + 'FFF' + f3
     variants = {
+        '1.7.6': ('LiquidBottomTabs-gSoOK5k(' + tabs_base.replace('FFF', 'FFZF') + f0
+            + 'Lkotlin/jvm/functions/Function2;' + f0 + 'FFZLcom/kyant/backdrop/MaterialSampler;'
+            + f0 + f3 + 'Lkotlin/jvm/functions/Function4;' + composer + 'IIII)V',
+            'LiquidBottomTab(Landroidx/compose/foundation/layout/RowScope;' + f0 +
+            'Landroidx/compose/ui/Modifier;Landroidx/compose/ui/graphics/Shape;Ljava/lang/Integer;' + f3 + composer + 'II)V'),
         '1.7.1': ('LiquidBottomTabs-_qkcEIo(' + tabs_base + f0 + 'Lkotlin/jvm/functions/Function2;' + f0
             + 'FFZLkotlin/jvm/functions/Function2;Z' + f3 * 2 + composer + 'IIII)V',
             'LiquidBottomTab(Landroidx/compose/foundation/layout/RowScope;' + f0 + 'Landroidx/compose/ui/Modifier;Landroidx/compose/ui/graphics/Shape;' + f3 + composer + 'II)V'),

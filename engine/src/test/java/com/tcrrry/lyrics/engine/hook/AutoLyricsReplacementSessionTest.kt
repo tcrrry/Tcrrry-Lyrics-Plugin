@@ -450,6 +450,23 @@ class AutoLyricsReplacementSessionTest {
         assertTrue(session.isTracking(42L))
     }
 
+    @Test fun preloadingDoesNotLeakAcrossIdsOrSurviveEdits() {
+        val dir = Files.createTempDirectory("warm-lyrics").toFile()
+        try {
+            val cache = FileAutoLyricsCache(dir)
+            assertTrue(cache.write(42L, WORD_TTML))
+            cache.preload(42L)
+            assertEquals(null, cache.read(43L))
+            assertEquals(WORD_TTML, cache.read(42L))
+            cache.preload(42L)
+            assertTrue(cache.write(42L, LINE_TTML))
+            assertEquals(LINE_TTML, cache.read(42L))
+            cache.preload(42L)
+            assertTrue(cache.delete(42L))
+            assertEquals(null, cache.read(42L))
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test
     fun `file cache persists Word and Line TTML by Adam ID`() {
         val directory = Files.createTempDirectory("ampp-auto-lyrics-test").toFile()
@@ -670,6 +687,112 @@ class AutoLyricsReplacementSessionTest {
         missSession.ensureRequested(99L)
         queued.runAll()
         assertEquals(listOf(99L to false), missEvents)
+    }
+
+    @Test fun repeatedAutomaticSignalsShareQueuedWorkAndOneComparisonRead() {
+        val queue = QueuedExecutor()
+        var reads = 0
+        var searches = 0
+        var parses = 0
+        val cache = object: AutoLyricsCache {
+            override fun read(appleMusicId: Long): String { reads++; return WORD_TTML }
+            override fun write(appleMusicId: Long, ttml: String) = true
+        }
+        val lyrics = AutoLyricsReplacementSession(
+            cache = cache, fetchWithExisting = { _, previous ->
+                assertEquals(WORD_TTML, previous)
+                searches++
+                AutoLyricsCandidate("desktop-lyrics:test", WORD_TTML)
+            },
+            parseTtml = { parses++; Pointer() }, isAlive = { it is Pointer }, verifyPtr = { it is Pointer },
+            readAdamId = { (it as Pointer).adamId }, bindAdamId = { p,id -> (p as Pointer).adamId=id; true },
+            executor = queue, logger = {})
+        lyrics.onSongChanged(42)
+        repeat(20) { lyrics.refreshAutomatically(42); lyrics.ensureRequested(42) }
+        queue.runAll()
+        assertEquals(1, reads)
+        assertEquals(1, searches)
+        assertEquals(1, parses)
+    }
+
+    @Test fun manualSourceWinsAgainstQueuedAndLateAutomaticRequests() {
+        val queue = QueuedExecutor()
+        val completed = mutableListOf<Long?>()
+        var searches = 0
+        lateinit var lyrics: AutoLyricsReplacementSession
+        lyrics = AutoLyricsReplacementSession(
+            fetchCandidate = {
+                searches++
+                repeat(10) { lyrics.refreshAutomatically(42) }
+                AutoLyricsCandidate("desktop-lyrics:test", WORD_TTML)
+            },
+            cache = MemoryCache(), parseTtml = { Pointer() }, isAlive = { it is Pointer }, verifyPtr = { it is Pointer },
+            readAdamId = { (it as Pointer).adamId }, bindAdamId = { p,id -> (p as Pointer).adamId=id; true },
+            onTaggedRefreshFinished = { _,_,tag -> completed.add(tag) }, executor = queue, logger = {})
+        lyrics.onSongChanged(42)
+        lyrics.refreshAutomatically(42)
+        lyrics.refreshCurrent(42, 11)
+        lyrics.refreshCurrent(42, 12)
+        lyrics.refreshAutomatically(42)
+        queue.runAll()
+        assertEquals(listOf(12L), completed)
+        assertEquals(1, searches)
+    }
+
+    @Test fun auxiliaryBurstsHaveOneTrailingPassAndPreserveChangedText() {
+        val queue = QueuedExecutor()
+        var fetches = 0
+        val parsed = mutableListOf<String>()
+        lateinit var lyrics: AutoLyricsReplacementSession
+        lyrics = session(queue, fetch = {
+            repeat(12) { lyrics.refreshAutomatically(42) }
+            AutoLyricsCandidate("desktop-lyrics:test", WORD_TTML.replace("hello", "line" + ++fetches))
+        }, parse = { parsed.add(it); Pointer() })
+        lyrics.onSongChanged(42)
+        lyrics.ensureRequested(42)
+        queue.runAll()
+        assertEquals(2, fetches)
+        assertEquals(2, parsed.size)
+        assertTrue(parsed.last().contains("line2"))
+    }
+
+    @Test fun warmReturnRevalidatesIdAndIgnoresOnlyCacheBookkeeping() {
+        val queue = QueuedExecutor()
+        var parses = 0
+        val lyrics = session(queue, fetch = { AutoLyricsCandidate("desktop-lyrics:test", WORD_TTML) },
+            parse = { parses++; Pointer() })
+        lyrics.onSongChanged(42)
+        lyrics.ensureRequested(42); queue.runAll()
+        val first = lyrics.readyReplacementFor(42) as Pointer
+        lyrics.onSongChanged(43)
+        lyrics.ensureRequested(43); queue.runAll()
+        lyrics.onSongChanged(42)
+        assertNull(lyrics.readyReplacementFor(42))
+        lyrics.ensureRequested(42); queue.runAll()
+        assertSame(first, lyrics.readyReplacementFor(42))
+        assertEquals(2, parses)
+        first.live = false
+        lyrics.onSongChanged(43)
+        lyrics.onSongChanged(42)
+        lyrics.ensureRequested(42); queue.runAll()
+        assertEquals(3, parses)
+    }
+
+    @Test fun sourceChangesAreNotSuppressedByIdenticalText() {
+        val queue = QueuedExecutor()
+        var parses = 0
+        var source = "desktop-lyrics:first"
+        val lyrics = session(queue, fetch = { AutoLyricsCandidate(source, WORD_TTML) }, parse = { parses++; Pointer() })
+        lyrics.onSongChanged(42)
+        lyrics.ensureRequested(42); queue.runAll()
+        val original = lyrics.readyReplacementFor(42)
+        source = "desktop-lyrics:other"
+        lyrics.refreshCurrent(42); queue.runAll()
+        assertEquals(2, parses)
+        source = "desktop-lyrics:first"
+        lyrics.refreshCurrent(42); queue.runAll()
+        assertSame(original, lyrics.readyReplacementFor(42))
+        assertEquals(2, parses)
     }
 
     private fun session(

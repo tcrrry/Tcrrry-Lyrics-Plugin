@@ -220,7 +220,7 @@ internal class SongMenu(val app: ArtistRadio) {
 
         out += app.host.hooks.hook(contract.getItemCountMethod, false, object : PluginHook {
             override fun after(call: PluginCall) {
-                if (app.stopped || call.throwable != null) return
+                if (app.stopped || call.throwable != null || com.tcrrry.lyrics.engine.hook.StandaloneActionSheetGuard.isActive()) return
                 val adapter = call.receiver ?: return
                 val count = call.result as? Int ?: return
                 val target = runCatching { contract.adapterTargetField.get(adapter) }.getOrNull()
@@ -235,7 +235,7 @@ internal class SongMenu(val app: ArtistRadio) {
 
         out += app.host.hooks.hook(contract.getItemAtIndexMethod, false, object : PluginHook {
             override fun before(call: PluginCall) {
-                if (app.stopped) return
+                if (app.stopped || com.tcrrry.lyrics.engine.hook.StandaloneActionSheetGuard.isActive()) return
                 val adapter = call.receiver ?: return
                 val index = call.arguments?.firstOrNull() as? Int ?: return
                 val commands=runCatching { contract.adapterCommandsField?.get(adapter) as? List<*> }.getOrNull() ?: return
@@ -333,6 +333,16 @@ internal class SongMenu(val app: ArtistRadio) {
             return
         }
         val origin = captureOriginRect(anchor)
+        openCurrent(activity, origin)
+    }
+
+    /** Direct entry from standalone player's "..." action sheet ("高级电台"). */
+    fun openCurrent(activity: Activity, anchor: View?) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            app.toast("请先打开 Apple Music 主界面")
+            return
+        }
+        val origin = anchor?.let(::captureOriginRect)
         openCurrent(activity, origin)
     }
 

@@ -610,6 +610,14 @@ open class NativeLyricsView @JvmOverloads constructor(
         else if (!canSmoothReplace) alignFocusAfterResize()
     }
 
+    private var glowThresholds = GlowThresholds()
+    fun setGlowThresholds(bodyMs: Int?, tailMs: Int) {
+        val next = GlowThresholds(bodyMs?.toLong(), tailMs.toLong())
+        if (glowThresholds == next) return
+        glowThresholds = next
+        for (i in 0 until childCount) (getChildAt(i) as? LyricInkView)?.glowThresholds = next
+    }
+
     fun setFontWeight(value: Int) {
         if (lyricFontWeight == value) return
         lyricFontWeight = value
@@ -1806,6 +1814,7 @@ open class NativeLyricsView @JvmOverloads constructor(
                     (holder.itemView as? LyricInkView)?.let { view ->
                         view.spatialPronunciation = spatialPronunciation
                 view.kanjiKanaBelowMain = kanjiKanaBelowMain
+                view.glowThresholds = glowThresholds
                 view.lineLayoutOrder = lineLayoutOrder
                         view.forceLayout()
                     }
@@ -1830,6 +1839,7 @@ open class NativeLyricsView @JvmOverloads constructor(
                 view.translationOpacity = translationOpacity
                 view.spatialPronunciation = spatialPronunciation
                 view.kanjiKanaBelowMain = kanjiKanaBelowMain
+                view.glowThresholds = glowThresholds
                 view.lineLayoutOrder = lineLayoutOrder
                 if (view.refreshTypeface(typographyRevision)) {
                     view.requestLayout()
@@ -1918,6 +1928,7 @@ open class NativeLyricsView @JvmOverloads constructor(
                 view.translationOpacity = translationOpacity
                 view.spatialPronunciation = spatialPronunciation
                 view.kanjiKanaBelowMain = kanjiKanaBelowMain
+                view.glowThresholds = glowThresholds
                 view.lineLayoutOrder = lineLayoutOrder
                 view.bind(line, timed, if (isCredit) credits else "", if (isCredit) attribution else "", false,
                     translation, pronunciation, lyricFontWeight,
@@ -1954,3 +1965,5 @@ open class NativeLyricsView @JvmOverloads constructor(
         }
     }
 }
+
+internal data class GlowThresholds(val body: Long? = 1000L, val tail: Long = 1000L)

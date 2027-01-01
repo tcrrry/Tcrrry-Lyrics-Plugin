@@ -142,20 +142,31 @@ class DualCatalogTest {
             val (method, observer) = observed.getValue(name)
             observer.after(PluginObservation(method, receiver, args, null, null))
         }
+        fun active(resolver: AppleInternalCatalogResolver) {
+            event("ensureCurrentSong", AppleInAppMetadataResolutionCoordinator(resolver), "123",
+                AppleInternalCatalogResolver.RequestPriority.VISIBLE)
+        }
         try {
             catalog.install()
             for (selection in listOf(1, 6)) {
                 val resolver = AppleInternalCatalogResolver(selection)
-                event("cachedLocalizedMetadata", resolver)
+                active(resolver)
                 event("registerPlaylistRowBinding", null, root, "123")
                 repeat(2) { assertNull(catalog.get(v, false)) }
                 shadowOf(android.os.Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
                 assertEquals(1, resolver.batches)
-                assertEquals(1, resolver.requested)
+                assertEquals(if (selection == 1) 0 else 1, resolver.requested)
                 val pair = catalog.get(v, false)!!
                 assertEquals("title-123", pair.title)
                 assertEquals(if (selection == 1) "原名-123" else "title-123", catalog.companionName(pair, true))
                 assertEquals(if (selection == 1) "浜野はるき" else "artist-1", catalog.companionName(pair, false))
+                if (selection == 1) {
+                    event("registerPlaylistRowBinding", null, root, "125")
+                    catalog.get(v, false)
+                    shadowOf(android.os.Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    assertEquals("本地原名", catalog.get(v, false)?.originalTitle)
+                    assertEquals(1, resolver.batches)
+                }
                 event("registerPlaylistRowBinding", null, root, "124")
                 assertNull(catalog.get(v, false))
                 event("clearPlaylistRowBinding", null, root)
@@ -169,7 +180,7 @@ class DualCatalogTest {
             event("registerPlaylistRowBinding", null, root, "247")
             assertFalse(catalog.ready(v))
             val original = AppleInternalCatalogResolver(0)
-            event("cachedLocalizedMetadata", original)
+            active(original)
             event("registerPlaylistRowBinding", null, root, "999")
             assertEquals("本地歌曲", catalog.get(v, false)?.title)
             event("rememberOriginalMetadata", null, "999", AppleInternalCatalogResolver.Alias("待定", "待定"), false)
@@ -188,17 +199,17 @@ class DualCatalogTest {
                 Thread.sleep(10)
             }
             val native = AppleInternalCatalogResolver(6)
-            event("cachedLocalizedMetadata", native)
+            active(native)
             event("registerPlaylistRowBinding", null, root, "123")
             assertTrue(second.ready(v))
             assertEquals("title-123", second.get(v, false)?.title)
-            event("cachedLocalizedMetadata", AppleInternalCatalogResolver(1))
+            active(AppleInternalCatalogResolver(1))
             assertTrue(second.ready(v))
             assertEquals("原名-123", second.get(v, false)?.originalTitle)
             shadowOf(android.os.Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
             assertEquals(0, native.batches)
             val origin = AppleInternalCatalogResolver(0)
-            event("cachedLocalizedMetadata", origin)
+            active(origin)
             event("registerPlaylistRowBinding", null, root, "999")
             assertEquals("原曲", second.get(v, false)?.originalTitle)
             assertEquals("本地歌曲", second.get(v, false)?.title)
@@ -254,6 +265,21 @@ class DualCatalogTest {
         assertTrue(last.awaitClosed())
     }
 
+    @Test fun sameTitleOrArtistAloneCannotValidateARecycledRow() {
+        val pair = DualCatalog.Credit("Track", "Artist", "Original", "Singer")
+        assertNull(MediaTitleTranslationHook.pairedCredit(pair, "Track", "Other", true))
+        assertNull(MediaTitleTranslationHook.pairedCredit(pair, "Singer", "Other", false))
+        assertEquals(pair, MediaTitleTranslationHook.pairedCredit(pair, "Original", "Artist", true))
+        assertEquals(pair, MediaTitleTranslationHook.pairedCredit(pair, "Singer", "Track", false))
+    }
+
+    @Test fun staleArtistIsRejectedEvenWhenTheCatalogIdWasReused() {
+        val pair = DualCatalog.Credit("新曲", "几田莉拉", "Song", "幾田りら")
+        assertNull(MediaTitleTranslationHook.matchingCredit(pair, "Uru", false))
+        assertEquals(pair, MediaTitleTranslationHook.matchingCredit(pair, "幾田りら", false))
+        assertNull(MediaTitleTranslationHook.matchingCredit(pair, "Other", true))
+    }
+
     @Test fun bindsIdentityBeforeHostTextAndRendersAfterRowCompletion() {
         val observed = mutableMapOf<String, Pair<Method, PluginObserver>>()
         val loader = PluginContext::class.java.classLoader
@@ -288,8 +314,6 @@ class DualCatalogTest {
         val early = EarlyRowBinding(context, { true }, { _, value -> id = value }, { painted.add("$id:" + view.text) },
             { songId, artist -> credits[songId] = artist })
         early.install()
-        val (register, observeRegister) = observed.getValue("registerSongEntities")
-        observeRegister.after(PluginObservation(register, AppleCollectionSurfaceHooks(), emptyArray(), null, null))
         val (method, observer) = observed.getValue("t")
         repeat(100) { i ->
             val entity = TestEntity(i.toString())

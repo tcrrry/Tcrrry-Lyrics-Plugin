@@ -1,5 +1,6 @@
 package com.tcrrry.lyrics.engine.lyrics.source
 
+import com.tcrrry.lyrics.sources.LyricsTraffic
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -44,6 +45,7 @@ class HttpLyricTransport(
         requestResponse(url, ifNoneMatch)
 
     private fun requestResponse(url: String, ifNoneMatch: String?): LyricHttpResponse? = runCatching {
+        LyricsTraffic.begin(LyricsTraffic.Source.ONLINE)
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "GET"
@@ -71,7 +73,7 @@ class HttpLyricTransport(
 
     private fun readBounded(connection: HttpURLConnection): ByteArray? {
         val buffer = java.io.ByteArrayOutputStream()
-        connection.inputStream.use { input ->
+        LyricsTraffic.count(connection.inputStream, LyricsTraffic.Source.ONLINE).use { input ->
             val chunk = ByteArray(8192)
             while (buffer.size() < maxResponseBytes) {
                 val read = input.read(chunk)

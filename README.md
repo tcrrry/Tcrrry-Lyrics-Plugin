@@ -1,17 +1,25 @@
 # Tcrrry 歌词增强
 
-当前正式版 **1.5.3.1**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.5／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
+当前正式版 **1.5.4**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.6（兼容 1.7.5）／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
 
-[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.3.1.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.3.1/Tcrrry-Lyrics-Plugin-1.5.3.1.zip)
+[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.4.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.4/Tcrrry-Lyrics-Plugin-1.5.4.zip)
 [![下载翻译插件 ZIP](docs/images/downloads/translation-zip.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
 
-[1.5.3.1 发布说明](docs/RELEASE-1.5.3.1.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
+[1.5.4 发布说明](docs/RELEASE-1.5.4.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
 
 只需要歌词功能，导入歌词 ZIP 即可。需要离线机器翻译，再导入并启用翻译 ZIP；两个文件都在 AM++ 插件管理器导入，**无需安装翻译 APK**。中文模型内置，其他语言按需下载；下载语言包需要开启代理，下载完成后可离线使用。
 
 ## 一起听
 
 在 Apple Music 1626、1629、1631 或 1635 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+
+## 1.5.4 更新
+
+- **AM++ 1.7.6 独立播放器全面适配**：接入独立播放器歌词宿主槽位，保留 AM++ 原生流光背景、液态玻璃容器动画与进度条的同时，完整恢复插件歌词渲染（静态注音不跟随卡拉 OK 滚动、排版顺序、亮度、模糊与假名注音）、左下角原生样式歌词菜单、底部听歌设备图标与名称、长按倍速播放及全页双地区译名显示。
+- **液态玻璃控件与二级菜单升级**：适配 AM++ 1.7.6 最新 `LiquidBottomTabs`（`MaterialSampler`）接口，恢复歌词设置与高级电台的液态玻璃分段控件；定时关闭与播放页自定义操作排序弹窗全面适配 AM++ 液态玻璃底板风格并支持调整后统一保存即时生效；修复设置页需多次返回才能关闭的问题，并将三点菜单「高级电台」改为直达快捷操作页。
+- **独立歌词页辉光、排版与冷启动优化**：修复独立歌词页辉光灵敏度与句尾触发策略（支持全句 / 优先句尾 / 仅句尾），新增「歌词左右边距」自定义调节（支持同步播放页专辑信息与底部控件边距）；加入启动预热与下一首歌词预加载、切歌点按歌手直达艺人页，减少首曲「查找歌词中」等待并防止已缓存逐字歌词先闪现 AM 原生逐行。
+- **AM++ AutoMix 智能混音增强与 Core 27 适配**：新增「AM++ AutoMix 增强」，支持智能自动（5 档融合偏好）与手动模式、基于歌词起止与响度曲线的人声保护、本地 SQLite 歌曲特征库与有序歌曲对方案复用、混音历史记录及播放页点击查看决策徽标，并修复 Core 27 `CupertinoTrack.copy` 混音配对识别。
+- **人声分离（Sing）独立交互修复与音质档位扩展**：修复 AM++ 1.7.6 独立播放页人声分离按钮反复失灵与拖动滑块回弹问题，修复与右上角三点菜单的显示冲突；新增人声纯净度「保真」模式与分离精度「混合」双极性推理档位（超预算自动降档）。
 
 ## 1.5.3.1 更新
 
@@ -163,7 +171,7 @@
 
 ## 安装与升级
 
-1. 在 AM++ 插件管理器导入 `Tcrrry-Lyrics-Plugin-1.5.1.zip`。
+1. 在 AM++ 插件管理器导入 `Tcrrry-Lyrics-Plugin-1.5.4.zip`。
 2. 需要离线机翻时，再导入 `Tcrrry-Translation-Plugin-1.0.1.zip` 并启用。
 3. 自行完全退出并重新打开宿主，在「翻译与注音」下载所需原语言模型。
 

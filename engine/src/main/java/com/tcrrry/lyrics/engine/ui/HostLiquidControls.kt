@@ -34,6 +34,10 @@ internal object HostLiquidControls {
         listOf("float", "boolean", "float", f3, f0, "kotlin.jvm.functions.Function2", f0,
             "float", "float", "boolean", f3, "boolean", f3, "kotlin.jvm.functions.Function4",
             composer, "int", "int", "int", "int")
+    internal val tabs176 = tabsBase.take(9) +
+        listOf("float", "boolean", "float", f3, f0, "kotlin.jvm.functions.Function2", f0,
+            "float", "float", "boolean", "com.kyant.backdrop.MaterialSampler", f0, f3,
+            "kotlin.jvm.functions.Function4", composer, "int", "int", "int", "int")
     internal val tabLegacy = listOf("androidx.compose.foundation.layout.RowScope", f0,
         "androidx.compose.ui.Modifier", f3, composer, "int", "int")
     internal val tab1017 = tabLegacy.take(3) + "androidx.compose.ui.graphics.Shape" + tabLegacy.drop(3)
@@ -50,7 +54,8 @@ internal object HostLiquidControls {
 
     val tabs: Method by lazy {
         select(Class.forName(prefix + "LiquidBottomTabsKt", false, loader).declaredMethods,
-            listOf("LiquidBottomTabs-gSoOK5k" to tabs172, "LiquidBottomTabs-_qkcEIo" to tabs171, "LiquidBottomTabs-zD62xY4" to tabs1024,
+            listOf("LiquidBottomTabs-gSoOK5k" to tabs176, "LiquidBottomTabs-gSoOK5k" to tabs172,
+                "LiquidBottomTabs-_qkcEIo" to tabs171, "LiquidBottomTabs-zD62xY4" to tabs1024,
                 "LiquidBottomTabs-g4fP9js" to tabs1017, "LiquidBottomTabs-AKObu6Q" to tabsLegacy))
     }
     val tab: Method by lazy {
@@ -76,7 +81,8 @@ internal fun HostLiquidBottomTabs(
     content: @Composable RowScope.(idleAccentIndex: Int?) -> Unit,
 ) {
     val method = HostLiquidControls.tabs
-    if (method.parameterCount == HostLiquidControls.tabs172.size) {
+    if (method.parameterCount == HostLiquidControls.tabs176.size) {
+        val is176 = method.parameterTypes[20] != Boolean::class.javaPrimitiveType
         method.invoke(
             null,
             selectedTabIndex,
@@ -99,7 +105,7 @@ internal fun HostLiquidBottomTabs(
             1f,
             false,
             null,
-            false,
+            if (is176) null else false,
             refractionContent,
             content,
             currentComposer,

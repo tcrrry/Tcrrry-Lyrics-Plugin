@@ -84,6 +84,7 @@ internal data class KifraneiPortableConfig(
     val sharing: Boolean = true,
     val contentDownloads: Boolean = true,
     val autoTransition: Boolean = false,
+    val hostMix: HostMixOptions = HostMixOptions(),
     val autoTransitionDuration: Int = 0,
     val autoTransitionSpeedMatch: Boolean = true,
     val autoTransitionAnimate: Boolean = true,

@@ -87,12 +87,69 @@ internal object LyricsPreference {
     fun updateTranslationBrightness(context: Context, percent: Int) {
         prefs(context).edit().putInt("translation_brightness", percent.coerceIn(0, 100)).apply()
     }
+    const val MIN_HORIZONTAL_MARGIN_DP = 12
+    const val MAX_HORIZONTAL_MARGIN_DP = 36
+    const val DEFAULT_HORIZONTAL_MARGIN_DP = 26
+
+    fun customHorizontalMarginEnabled(context: Context): Boolean =
+        prefs(context).getBoolean("lyric_horizontal_margin_enabled", false)
+
+    fun updateCustomHorizontalMarginEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("lyric_horizontal_margin_enabled", enabled).apply()
+    }
+
+    fun horizontalMarginDp(context: Context): Int =
+        prefs(context).getInt("lyric_horizontal_margin_dp", DEFAULT_HORIZONTAL_MARGIN_DP)
+            .coerceIn(MIN_HORIZONTAL_MARGIN_DP, MAX_HORIZONTAL_MARGIN_DP)
+
+    fun updateHorizontalMarginDp(context: Context, dp: Int) {
+        prefs(context).edit()
+            .putInt("lyric_horizontal_margin_dp", dp.coerceIn(MIN_HORIZONTAL_MARGIN_DP, MAX_HORIZONTAL_MARGIN_DP))
+            .apply()
+    }
+
+    fun syncPlayerHorizontalMargin(context: Context): Boolean =
+        prefs(context).getBoolean("lyric_horizontal_margin_sync_player", true)
+
+    fun updateSyncPlayerHorizontalMargin(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("lyric_horizontal_margin_sync_player", enabled).apply()
+    }
+
+    fun effectiveHorizontalMarginDp(context: Context): Float? =
+        if (customHorizontalMarginEnabled(context)) horizontalMarginDp(context).toFloat() else null
+
+    fun effectivePlayerMarginDp(context: Context): Float? =
+        if (customHorizontalMarginEnabled(context) && syncPlayerHorizontalMargin(context)) {
+            horizontalMarginDp(context).toFloat()
+        } else {
+            null
+        }
+
+    fun resetHorizontalMargin(context: Context) {
+        prefs(context).edit()
+            .putBoolean("lyric_horizontal_margin_enabled", false)
+            .putInt("lyric_horizontal_margin_dp", DEFAULT_HORIZONTAL_MARGIN_DP)
+            .putBoolean("lyric_horizontal_margin_sync_player", true)
+            .apply()
+    }
+
+    fun observeGlow(context: Context, changed: () -> Unit): AutoCloseable {
+        val values = context.applicationContext.pluginPreferences("ampp-embedded-settings", Context.MODE_PRIVATE)
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "lyric_glow_sensitivity" || key == "lyric_glow_position") changed()
+        }
+        values.registerOnSharedPreferenceChangeListener(listener)
+        return AutoCloseable { values.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
     fun observeAppearance(context: Context, changed: () -> Unit): AutoCloseable {
         val values = prefs(context)
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key in setOf("lyric_contrast", "pronunciation_brightness", "translation_brightness",
                 "body_highlight_brightness", "body_base_brightness", "auxiliary_text_brightness",
-                "kanji_kana_below_main", "lyric_layout_order", "ruby_pronunciation")) changed()
+                "kanji_kana_below_main", "lyric_layout_order", "ruby_pronunciation",
+                "lyric_horizontal_margin_enabled", "lyric_horizontal_margin_dp",
+                "lyric_horizontal_margin_sync_player")) changed()
         }
         values.registerOnSharedPreferenceChangeListener(listener)
         return AutoCloseable { values.unregisterOnSharedPreferenceChangeListener(listener) }

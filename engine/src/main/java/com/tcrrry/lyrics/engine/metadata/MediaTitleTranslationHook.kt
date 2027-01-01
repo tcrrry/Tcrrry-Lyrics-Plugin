@@ -49,7 +49,11 @@ internal object MediaTitleTranslationHook {
         var shown: String? = null,
         var chinese: String? = null,
         var translationStarted: Boolean = false,
+        var requestVersion: Long = 0,
+        var requestAt: Long = 0,
+        var searchName: String? = null,
         var lastId: String? = null,
+        var pairedContext: String? = null,
         var pendingRunnable: Runnable? = null,
     )
 
@@ -86,6 +90,13 @@ internal object MediaTitleTranslationHook {
     @Volatile private var appRef: Application? = null
     @Volatile private var translator: MediaMetadataTranslator? = null
     @Volatile private var hookHandle: AutoCloseable? = null
+    @Volatile private var standaloneHookHandle: AutoCloseable? = null
+    private var standaloneRefreshHandle: (() -> Unit)? = null
+    private var standaloneRefreshPending = false
+    private val standaloneRefreshTask = Runnable {
+        standaloneRefreshPending = false
+        if (installed.get()) runCatching { standaloneRefreshHandle?.invoke() }
+    }
 
     // Cached preferences for zero-IPC hot-path reads
     @Volatile var enabled: Boolean = true
@@ -102,6 +113,10 @@ internal object MediaTitleTranslationHook {
     private var idSubtitleD2 = 0
     private var idTitleGridE = 0
     private var idSubtitleE = 0
+    private var idArtistName = 0
+    private var idArtistTitle = 0
+    private fun isHeader(id: Int) = id != 0 && (id == idCollectionHeaderArtist ||
+        id == idCollectionHeaderTitle || id == idArtistName || id == idArtistTitle)
     private var idCollectionHeaderTitle = 0
     private var idCollectionHeaderArtist = 0
     private var idTextMetadataContainer = 0
@@ -124,6 +139,7 @@ internal object MediaTitleTranslationHook {
     private var idSelectTrackCheckbox = 0
     private var idArtworkArea = 0
     private var idArtwork = 0
+    private var idArtworkView = 0
     private var idEyebrow = 0
     private var idSecondarySubtitle = 0
     private var idDancingBar = 0
@@ -169,7 +185,7 @@ internal object MediaTitleTranslationHook {
                     val view = call.receiver as? TextView ?: return
                     val viewId = view.id
                     if (viewId == View.NO_ID || !isWatchedId(viewId)) return
-                    if (view.javaClass.name != CUSTOM_TEXT_VIEW_CLASS &&
+                    if (!isHeader(viewId) && view.javaClass.name != CUSTOM_TEXT_VIEW_CLASS &&
                         !(viewId == idTitle && hasAncestorId(view, idCollectionListItem))) return
 
                     view.removeOnAttachStateChangeListener(attachment)
@@ -185,7 +201,8 @@ internal object MediaTitleTranslationHook {
                         return
                     }
 
-                    val classification = classify(view, viewId) ?: return
+                    val classification = classify(view, viewId)
+                    if (classification == null && view.isAttachedToWindow) return
 
                     trackText(view, raw, classification)
                 }
@@ -193,6 +210,159 @@ internal object MediaTitleTranslationHook {
         }.onFailure { err ->
             runtime.log("曲目与歌手中文翻译 Hook 安装失败", err)
         }
+        installStandalonePlayerHook(runtime)
+    }
+
+    private fun scheduleStandaloneRefresh() {
+        if (!installed.get() || standaloneRefreshHandle == null || standaloneRefreshPending) return
+        standaloneRefreshPending = true
+        mainHandler.postDelayed(standaloneRefreshTask, 80L)
+    }
+
+    private fun installStandalonePlayerHook(runtime: PluginContext) {
+        val loader = runtime.javaClass.classLoader ?: return
+        runCatching {
+            val playbackKt = loader.loadClass("dev.amenhancer.module.hook.StandalonePlaybackKt")
+            val trackClass = loader.loadClass("dev.amenhancer.module.hook.PlaybackTrack")
+            val withAlias = playbackKt.declaredMethods.firstOrNull {
+                it.name == "withAlias" && it.parameterTypes.size == 2 && it.parameterTypes[0] == trackClass
+            } ?: return@runCatching
+            val titleField = trackClass.getDeclaredField("title").apply { isAccessible = true }
+            val artistField = trackClass.getDeclaredField("artist").apply { isAccessible = true }
+            val catalogIdField = trackClass.getDeclaredField("catalogId").apply { isAccessible = true }
+            val copyMethod = trackClass.declaredMethods.first {
+                it.name == "copy" && it.parameterTypes.size == 9
+            }
+            val queueIdField = trackClass.getDeclaredField("queueId").apply { isAccessible = true }
+            val mediaIdField = trackClass.getDeclaredField("mediaId").apply { isAccessible = true }
+            val queuedField = trackClass.getDeclaredField("queued").apply { isAccessible = true }
+            val continuousField = trackClass.getDeclaredField("continuous").apply { isAccessible = true }
+            val artworkUriField = trackClass.getDeclaredField("artworkUri").apply { isAccessible = true }
+            val explicitField = trackClass.getDeclaredField("explicit").apply { isAccessible = true }
+
+            val runtimeClass = runCatching { loader.loadClass("dev.amenhancer.module.hook.FragmentContentRuntime") }.getOrNull()
+            val runtimeInstance = runCatching { runtimeClass?.getDeclaredField("INSTANCE")?.get(null) }.getOrNull()
+            val refreshPlayers = runCatching { runtimeClass?.getMethod("refreshPlayers") }.getOrNull()
+            if (runtimeInstance != null && refreshPlayers != null) {
+                standaloneRefreshHandle = { runCatching { refreshPlayers.invoke(runtimeInstance) } }
+            }
+
+            standaloneHookHandle = runtime.hooks.hook(withAlias, false, object : PluginHook {
+                override fun after(call: PluginCall) {
+                    if (!enabled || call.throwable != null) return
+                    val track = call.result ?: return
+                    if (!trackClass.isInstance(track)) return
+                    runCatching {
+                        val rawTitle = titleField.get(track) as? String ?: return@runCatching
+                        val rawArtist = artistField.get(track) as? String ?: ""
+                        val catalogId = (catalogIdField.get(track) as? String)?.takeIf { it.isNotBlank() }
+                        val base = call.arguments[0]
+                        if (catalogId != null && base !== track && trackClass.isInstance(base) &&
+                            catalogId == catalogIdField.get(base) && queueIdField.getLong(base) == queueIdField.getLong(track) &&
+                            (catalogId.toLongOrNull() == com.tcrrry.lyrics.plugin.PlayerContinuity.queueSong ||
+                                catalogId.toLongOrNull() == com.tcrrry.lyrics.engine.hook.CurrentLyricsSourceStatus.currentSongProvider?.invoke()?.appleMusicId)) {
+                            catalog?.observePlayerPair(catalogId, DualCatalog.Credit(titleField.get(base) as String,
+                                artistField.get(base) as String), DualCatalog.Credit(rawTitle, rawArtist))
+                        }
+                        val decoratedTitle = decorateStandaloneText(catalogId, rawTitle, rawArtist, isSong = true)
+                        val decoratedArtist = decorateStandaloneText(catalogId, rawArtist, rawTitle, isSong = false)
+                        if (decoratedTitle != rawTitle || decoratedArtist != rawArtist) {
+                            call.returnResult(
+                                copyMethod.invoke(
+                                    track,
+                                    queueIdField.getLong(track),
+                                    mediaIdField.get(track),
+                                    decoratedTitle,
+                                    decoratedArtist,
+                                    queuedField.getBoolean(track),
+                                    continuousField.getBoolean(track),
+                                    artworkUriField.get(track),
+                                    explicitField.getBoolean(track),
+                                    catalogIdField.get(track),
+                                )
+                            )
+                        }
+                    }
+                }
+            })
+            runtime.log("AM++ 独立播放器双语/多地区标题已接入", null)
+        }
+    }
+
+    internal fun matchingCredit(pair: DualCatalog.Credit?, raw: String, song: Boolean): DualCatalog.Credit? {
+        if (pair == null || raw.isBlank()) return null
+        val names = if (song) listOf(pair.title, pair.originalTitle) else listOf(pair.artist, pair.originalArtist)
+        return pair.takeIf { names.any { it.trim().equals(raw.trim(), ignoreCase = true) } }
+    }
+
+    internal fun pairedCredit(credit: DualCatalog.Credit?, raw: String, paired: String, song: Boolean) =
+        matchingCredit(credit, raw, song)?.takeIf {
+            paired.isBlank() || matchingCredit(it, paired, !song) != null ||
+                (if (song) it.artist.isBlank() && it.originalArtist.isBlank()
+                 else it.title.isBlank() && it.originalTitle.isBlank())
+        }
+
+    internal fun decorateStandaloneText(
+        catalogId: String?,
+        primaryText: String,
+        pairedText: String,
+        isSong: Boolean,
+    ): String {
+        if (!enabled || primaryText.isBlank()) return primaryText
+        val role = if (isSong) MediaTextRole.SONG else MediaTextRole.ARTIST
+        val cat = catalog
+        val credit = if (!catalogId.isNullOrBlank()) {
+            cat?.getById(catalogId, if (isSong) primaryText else pairedText, if (isSong) pairedText else primaryText)
+        } else null
+        val trusted = pairedCredit(credit, primaryText, pairedText, isSong)
+        val nativeName = RegionalNames.different(primaryText, cat?.companionName(trusted, isSong))
+
+        var chinese: String? = null
+        if (extraChinese) {
+            val stored = if (isSong) cat?.knownTitle(primaryText, pairedText) else null
+            chinese = stored?.text ?: when {
+                isSong && offlineFallbackEnabled -> MediaMetadataTranslationPolicy.localTitle(primaryText)
+                !isSong -> cat?.knownArtist(primaryText) ?: nativeName?.let { cat?.knownArtist(it) }
+                else -> null
+            }
+            val search = when {
+                chinese != null -> null
+                MediaMetadataTranslationPolicy.isEligibleForTranslation(primaryText, role) -> primaryText
+                else -> nativeName?.takeIf { MediaMetadataTranslationPolicy.isEligibleForTranslation(it, role) }
+            }
+            if (search != null) {
+                val contextArtist = if (isSong) pairedText.ifBlank { trusted?.artist.orEmpty() } else pairedText
+                val cached = translator?.cachedHit(role, search, contextArtist)
+                fun visibleTrack(): Boolean {
+                    val id = catalogId?.toLongOrNull() ?: return false
+                    return id == com.tcrrry.lyrics.plugin.PlayerContinuity.queueSong ||
+                        id == com.tcrrry.lyrics.plugin.PlayerContinuity.upcoming ||
+                        id == com.tcrrry.lyrics.engine.hook.CurrentLyricsSourceStatus.currentSongProvider?.invoke()?.appleMusicId
+                }
+                chinese = cached?.takeIf { !MediaMetadataTranslationPolicy.containsKana(it) }
+                    ?: if (!isSong && artistReading) MediaMetadataTranslationPolicy.artistReading(search) else null
+                if (visibleTrack() && (cached == null || translator?.needsUpgrade(role, search, contextArtist) == true)) {
+                    translator?.resolveAsync(
+                        role = role,
+                        rawText = search,
+                        artistContext = contextArtist,
+                        offlineFallbackEnabled = offlineFallbackEnabled,
+                        isStillVisible = { installed.get() && enabled && extraChinese && visibleTrack() },
+                    ) { translated ->
+                        if (!MediaMetadataTranslationPolicy.containsKana(translated) &&
+                            !MediaMetadataTranslationPolicy.containsHangul(translated) &&
+                            MediaMetadataTranslationPolicy.containsHanzi(translated)
+                        ) {
+                            mainHandler.post { scheduleStandaloneRefresh() }
+                        }
+                    }
+                }
+            }
+        }
+        val names = RegionalNames.additions(primaryText, nativeName, if (extraChinese) chinese else null)
+        if (names.isEmpty()) return primaryText
+        val suffix = RegionalNames.suffix(names, parentheses)
+        return if (primaryText.endsWith(suffix)) primaryText else primaryText + suffix
     }
 
     fun refreshPreferences(context: android.content.Context) {
@@ -226,7 +396,7 @@ internal object MediaTitleTranslationHook {
         })
     }
 
-    private fun trackText(view: TextView, raw: String, classification: TargetClassification) {
+    private fun trackText(view: TextView, raw: String, classification: TargetClassification?) {
         val gen = generationCounter.incrementAndGet()
         synchronized(viewStates) {
             viewStates[view] = BoundState(raw, gen)
@@ -235,7 +405,9 @@ internal object MediaTitleTranslationHook {
         // Defer lookup by one frame tick so sibling title & subtitle finish binding in the same RecyclerView row.
         val target = java.lang.ref.WeakReference(view)
         val runnable = Runnable {
-            target.get()?.let { processDeferred(it, raw, gen, classification) }
+            val current = target.get() ?: return@Runnable
+            val role = classify(current, current.id) ?: classification ?: return@Runnable
+            processDeferred(current, raw, gen, role)
         }
         synchronized(viewStates) {
             val state = viewStates[view]
@@ -255,9 +427,13 @@ internal object MediaTitleTranslationHook {
         fun render(view: View, depth: Int) {
             if (view is TextView) {
                 if (view.id == idTitle && (root.id == idCollectionListItem || hasAncestorId(view, idCollectionListItem)) &&
-                    synchronized(viewStates) { viewStates[view] == null }) {
+                    synchronized(viewStates) { viewStates[view]?.rawText != view.text?.toString() }) {
                     val raw = view.text?.toString().orEmpty()
                     if (raw.isNotBlank()) trackText(view, raw, TargetClassification(MediaTextRole.SONG, false, idSubtitle, false))
+                }
+                val state = synchronized(viewStates) { viewStates[view] }
+                if ((state == null || state.rawText != view.text.toString()) && view.text.isNotBlank()) {
+                    classify(view, view.id)?.let { trackText(view, view.text.toString(), it) }
                 }
                 val task = synchronized(viewStates) { viewStates[view]?.pendingRunnable } ?: return
                 mainHandler.removeCallbacks(task)
@@ -270,10 +446,13 @@ internal object MediaTitleTranslationHook {
     }
 
     private fun refreshVisible() {
+        scheduleStandaloneRefresh()
         val states = synchronized(viewStates) { viewStates.entries.map { it.key to it.value } }
         states.forEach { (view, state) ->
             if (!enabled) clearDisplay(view)
-            if (enabled && view.isAttachedToWindow && view.isShown) state.pendingRunnable?.run()
+            if (enabled && view.isAttachedToWindow && view.isShown) {
+                state.pendingRunnable?.run()
+            }
         }
     }
 
@@ -292,6 +471,10 @@ internal object MediaTitleTranslationHook {
         if (!installed.compareAndSet(true, false)) return
         runCatching { hookHandle?.close() }
         hookHandle = null
+        runCatching { standaloneHookHandle?.close() }
+        standaloneHookHandle = null
+        standaloneRefreshHandle = null
+        standaloneRefreshPending = false
         CatalogLyricNames.provider = null
         catalog?.close()
         catalog = null
@@ -317,9 +500,10 @@ internal object MediaTitleTranslationHook {
     ) {
         if (!enabled || !view.isAttachedToWindow) return
         val currentState = synchronized(viewStates) { viewStates[view] } ?: return
-        if (currentState.generation != gen || currentState.rawText != raw) return
+        if (currentState.generation != gen || currentState.rawText != raw || view.text.toString() != raw) return
 
         val siblingRaw = readSiblingRawText(view, classification.siblingSubtitleId)
+        val headerField = isHeader(view.id)
 
         // Refine role for search rows where subtitle is literally "艺人" / "Artist".
         val effectiveRole = if (!classification.isSubtitleField &&
@@ -343,6 +527,7 @@ internal object MediaTitleTranslationHook {
         } else {
             // Keep the paired title available even if the song already has a translation.
             val pairedId = when (view.id) {
+                idCollectionHeaderArtist -> idCollectionHeaderTitle
                 idSubtitle, idArtist -> idTitle
                 idSubtitleView -> idTitleView
                 idSubtitleD2 -> idTitleGridD2
@@ -354,33 +539,41 @@ internal object MediaTitleTranslationHook {
         }
 
         val isSong = effectiveRole == MediaTextRole.SONG
-        val credit = catalog?.get(view, classification.isPlayerSurface,
+        val credit = if (headerField) null else catalog?.get(view, classification.isPlayerSurface,
             if (isSong) queryTarget else artistContext, if (isSong) artistContext else queryTarget)
         // AM++ owns the leading text, including any later host-side correction.
-        currentState.nativeName = RegionalNames.different(queryTarget, catalog?.companionName(credit, isSong))
-        val lookupContext = if (isSong && artistContext.isBlank()) credit?.artist.orEmpty() else artistContext
-        val id = catalog?.boundId(view)
-        if (currentState.lastId != id) {
+        val trusted = pairedCredit(credit, queryTarget, artistContext, isSong)
+        currentState.nativeName = RegionalNames.different(queryTarget, catalog?.companionName(trusted, isSong))
+        val lookupContext = if (isSong && artistContext.isBlank()) trusted?.artist.orEmpty() else artistContext
+        val id = if (headerField) null else catalog?.boundId(view)
+        if (currentState.lastId != id || currentState.pairedContext != lookupContext) {
+            currentState.requestVersion++
+            currentState.pairedContext = lookupContext
             currentState.lastId = id
             currentState.translationStarted = false
             currentState.chinese = null
             currentState.artistCacheKey = null
         }
-        if (extraChinese && id != null) {
-            val stored = catalog?.translation(view, effectiveRole)
-            if (stored != null || credit != null || catalog?.waiting(view) == true) {
+        // A recycled row can retain the previous song ID. Artist labels must match by name.
+        if (extraChinese && !isSong) {
+            catalog?.knownArtist(queryTarget)?.let {
+                currentState.requestVersion++
+                currentState.translationStarted = false
+                currentState.artistCacheKey = null
+                currentState.chinese = it
+                renderNames(view, currentState, segment)
+                return
+            }
+        }
+        if (extraChinese && isSong && id != null) {
+            val stored = catalog?.knownTitle(queryTarget, lookupContext)
+            if (stored != null) {
+                currentState.requestVersion++
+                currentState.translationStarted = false
                 // Commit a complete line once. Higher-ranked results are kept for the next bind.
-                if (currentState.chinese == null) {
-                    currentState.chinese = stored?.text ?: when {
-                        isSong && offlineFallbackEnabled -> MediaMetadataTranslationPolicy.localTitle(queryTarget)
-                        !isSong -> catalog?.knownArtist(queryTarget) ?: currentState.nativeName?.let { catalog?.knownArtist(it) }
-                        else -> null
-                    }
-                }
-                if (!isSong && currentState.chinese == null) {
-                    currentState.artistCacheKey = MediaMetadataTranslationPolicy.cacheKey(effectiveRole, queryTarget)
-                    currentState.segment = segment
-                    currentState.translationStarted = true
+                if (currentState.chinese != stored.text) {
+                    currentState.chinese = stored.text
+                    currentState.artistCacheKey = null
                 }
                 renderNames(view, currentState, segment)
                 return
@@ -393,10 +586,28 @@ internal object MediaTitleTranslationHook {
                 MediaMetadataTranslationPolicy.isEligibleForTranslation(it, effectiveRole)
             }
         }
+        val now = android.os.SystemClock.uptimeMillis()
+        if (currentState.searchName != search ||
+            (currentState.translationStarted && currentState.chinese == null && now - currentState.requestAt >= 30_000L)) {
+            currentState.requestVersion++
+            currentState.searchName = search
+            currentState.translationStarted = false
+            currentState.artistCacheKey = null
+            currentState.chinese = null
+        }
+        if (search == null && extraChinese) {
+            currentState.chinese = when {
+                !isSong -> catalog?.knownArtist(queryTarget)
+                offlineFallbackEnabled -> MediaMetadataTranslationPolicy.localTitle(queryTarget)
+                else -> null
+            }
+        }
         if (search == null || currentState.translationStarted) {
             renderNames(view, currentState, segment)
             return
         }
+        currentState.requestAt = now
+        val version = ++currentState.requestVersion
         currentState.translationStarted = true
 
         if (effectiveRole == MediaTextRole.ARTIST) {
@@ -425,12 +636,16 @@ internal object MediaTitleTranslationHook {
                 val current = target.get()
                 current != null && enabled && extraChinese && current.isAttachedToWindow && synchronized(viewStates) {
                     val st = viewStates[current]
-                    st != null && st.generation == gen && st.rawText == raw
+                    st != null && st.generation == gen && st.requestVersion == version && st.rawText == raw
                 }
             },
         ) { translated ->
             mainHandler.post {
-                target.get()?.let { if (catalog?.boundId(it) == id) applyOnMainThread(it, raw, gen, translated, segment) }
+                val current = target.get() ?: return@post
+                if (synchronized(viewStates) { viewStates[current]?.requestVersion } != version) return@post
+                if (!headerField && catalog?.boundId(current) != id) return@post
+                if (isSong && readSiblingRawText(current, classification.siblingSubtitleId) != siblingRaw) return@post
+                applyOnMainThread(current, raw, gen, translated, segment)
             }
         }
     }
@@ -458,7 +673,8 @@ internal object MediaTitleTranslationHook {
     ) {
         if (!enabled || !view.isAttachedToWindow) return
         val currentState = synchronized(viewStates) { viewStates[view] } ?: return
-        if (currentState.generation != gen || currentState.rawText != raw) return
+        if (currentState.generation != gen || currentState.rawText != raw || view.text.toString() != raw) return
+        if (currentState.lastId != null && currentState.lastId != catalog?.boundId(view)) return
 
         if (!extraChinese || !currentState.translationStarted ||
             MediaMetadataTranslationPolicy.containsKana(translated) ||
@@ -641,10 +857,12 @@ internal object MediaTitleTranslationHook {
         if (siblingId == 0) return null
         var parent = view.parent as? ViewGroup ?: return null
         repeat(3) {
+            if (parent is android.widget.AbsListView || parent.javaClass.name.contains("RecyclerView")) return null
             val sibling = parent.findViewById<View>(siblingId) as? TextView
             if (sibling != null && sibling !== view && sibling.visibility == View.VISIBLE) {
-                val tracked = synchronized(viewStates) { viewStates[sibling]?.rawText }
-                return tracked ?: sibling.text?.toString()
+                val state = synchronized(viewStates) { viewStates[sibling] }
+                val visible = sibling.text?.toString()
+                return if (state != null && state.shown == visible) state.rawText else visible
             }
             if (parent.id == idCollectionListItem) return null
             parent = parent.parent as? ViewGroup ?: return null
@@ -666,6 +884,13 @@ internal object MediaTitleTranslationHook {
                 isPlayerSurface = true,
                 siblingSubtitleId = 0,
                 isSubtitleField = true,
+            )
+            idArtistName, idArtistTitle -> return TargetClassification(MediaTextRole.ARTIST, false, 0, false)
+            idCollectionHeaderTitle -> return TargetClassification(
+                role = MediaTextRole.SONG,
+                isPlayerSurface = false,
+                siblingSubtitleId = idCollectionHeaderArtist,
+                isSubtitleField = false,
             )
             idCollectionHeaderArtist -> return TargetClassification(
                 role = MediaTextRole.ARTIST,
@@ -803,6 +1028,19 @@ internal object MediaTitleTranslationHook {
             ) {
                 return TargetClassification(MediaTextRole.ARTIST, isPlayerSurface = false, siblingSubtitleId = 0, isSubtitleField = false)
             }
+            // 9. Artist page "Top Songs" / lockup rows & Epoxy MediaEntity rows (artwork + title + subtitle,
+            //    or a row already bound to a verified numeric Apple Music catalog ID by EarlyRowBinding).
+            val hasArtworkContainer = (idArtwork != 0 && (parent.findViewById<View>(idArtwork) != null || grandParent?.findViewById<View>(idArtwork) != null)) ||
+                (idArtworkView != 0 && (parent.findViewById<View>(idArtworkView) != null || grandParent?.findViewById<View>(idArtworkView) != null)) ||
+                (idArtworkArea != 0 && grandParent?.findViewById<View>(idArtworkArea) != null)
+            val hasSubtitleSibling = idSubtitle != 0 && (parent.findViewById<View>(idSubtitle) != null || grandParent?.findViewById<View>(idSubtitle) != null)
+            if ((hasArtworkContainer && hasSubtitleSibling) || catalog?.boundId(view) != null) {
+                return if (id == idTitle) {
+                    TargetClassification(MediaTextRole.SONG, isPlayerSurface = false, siblingSubtitleId = idSubtitle, isSubtitleField = false)
+                } else {
+                    TargetClassification(MediaTextRole.ARTIST, isPlayerSurface = false, siblingSubtitleId = 0, isSubtitleField = true)
+                }
+            }
         }
         return null
     }
@@ -843,6 +1081,8 @@ internal object MediaTitleTranslationHook {
         idSubtitleD2 = id("subtitle_d2")
         idTitleGridE = id("title_grid_e")
         idSubtitleE = id("subtitle_e")
+        idArtistName = id("artist_name")
+        idArtistTitle = id("artist_title")
         idCollectionHeaderTitle = id("collection_header_title")
         idCollectionHeaderArtist = id("collection_header_artist")
         idTextMetadataContainer = id("text_metadata_container")
@@ -864,6 +1104,7 @@ internal object MediaTitleTranslationHook {
         idSelectTrackCheckbox = id("select_track_checkbox")
         idArtworkArea = id("artwork_area")
         idArtwork = id("artwork")
+        idArtworkView = id("artwork_view")
         idEyebrow = id("eyebrow")
         idSecondarySubtitle = id("secondary_subtitle")
         idDancingBar = id("dancing_bar")
@@ -874,7 +1115,7 @@ internal object MediaTitleTranslationHook {
             idTitle, idSubtitle, idArtist,
             idTitleView, idSubtitleView, idGridACSubtitle,
             idTitleGridD2, idSubtitleD2, idTitleGridE, idSubtitleE,
-            idCollectionHeaderArtist,
+            idCollectionHeaderTitle, idCollectionHeaderArtist, idArtistName, idArtistTitle,
             idMiniPlayerTitle, idMiniPlayerArtist, idMiniPlayerSubtitle,
         ).filter { it != 0 }.distinct().toIntArray()
     }

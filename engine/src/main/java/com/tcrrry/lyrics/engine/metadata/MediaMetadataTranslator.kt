@@ -1,5 +1,6 @@
 package com.tcrrry.lyrics.engine.metadata
 
+import com.tcrrry.lyrics.sources.LyricsTraffic
 import android.content.Context
 import android.icu.text.Transliterator
 import android.os.Build
@@ -727,6 +728,7 @@ internal class MediaMetadataTranslator(
         isItunes: Boolean = false,
     ): String {
         transport?.let { return it(url) }
+        LyricsTraffic.begin(LyricsTraffic.Source.NAMES)
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = minOf(CONNECT_TIMEOUT_MS, timeoutMs)
@@ -739,7 +741,7 @@ internal class MediaMetadataTranslator(
                 itunesBackoffUntilMs = System.currentTimeMillis() + ITUNES_BACKOFF_MS
             }
             if (code !in 200..299) error("HTTP $code")
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            BufferedReader(InputStreamReader(LyricsTraffic.count(conn.inputStream, LyricsTraffic.Source.NAMES), Charsets.UTF_8)).use { it.readText() }
         } finally {
             conn.disconnect()
         }
@@ -748,6 +750,7 @@ internal class MediaMetadataTranslator(
     private fun postFormText(url: String, headers: Map<String, String>, form: Map<String, String>): String {
         val body = form.entries.joinToString("&") { (k, v) -> "${encode(k)}=${encode(v)}" }.toByteArray(Charsets.UTF_8)
         transport?.let { return it(url) }
+        LyricsTraffic.begin(LyricsTraffic.Source.NAMES)
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -758,9 +761,10 @@ internal class MediaMetadataTranslator(
         }
         return try {
             conn.outputStream.use { it.write(body) }
+            LyricsTraffic.sent(body.size, LyricsTraffic.Source.NAMES)
             val code = conn.responseCode
             if (code !in 200..299) error("HTTP $code")
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            BufferedReader(InputStreamReader(LyricsTraffic.count(conn.inputStream, LyricsTraffic.Source.NAMES), Charsets.UTF_8)).use { it.readText() }
         } finally {
             conn.disconnect()
         }

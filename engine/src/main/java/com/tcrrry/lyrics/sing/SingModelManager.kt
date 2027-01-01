@@ -5,6 +5,7 @@
  */
 package com.tcrrry.lyrics.sing
 
+import com.tcrrry.lyrics.sources.LyricsTraffic
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
@@ -321,6 +322,7 @@ class SingModelManager @JvmOverloads constructor(
         var redirects = 0
         while (redirects < 6) {
             if (cancelFlag.get()) throw IOException("下载已取消")
+            LyricsTraffic.begin(LyricsTraffic.Source.SING)
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
                 readTimeout = 30000
@@ -343,7 +345,7 @@ class SingModelManager @JvmOverloads constructor(
                 var downloaded = 0L
                 val buf = ByteArray(65536)
                 var lastReportMs = 0L
-                conn.inputStream.use { input ->
+                LyricsTraffic.count(conn.inputStream, LyricsTraffic.Source.SING).use { input ->
                     FileOutputStream(dest).use { output ->
                         while (true) {
                             if (cancelFlag.get()) throw IOException("下载已取消")

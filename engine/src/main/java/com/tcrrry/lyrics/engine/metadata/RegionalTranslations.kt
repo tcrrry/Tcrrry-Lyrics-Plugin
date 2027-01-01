@@ -27,21 +27,24 @@ internal class RegionalTranslations(
     private val hits = linkedMapOf<String, Int>()
     private var elapsed = 0L
 
+    private val latest = android.util.LruCache<String, String>(512)
     fun prepare(id: String, pair: DualCatalog.Credit) {
         if (closed || !enabled() || (id.toLongOrNull() ?: 0) <= 0) return
         val now = SystemClock.elapsedRealtime()
         val signature = "$id|$pair"
+        if (latest.put(id, signature) != signature) last.remove(signature)
         if ((last.get(signature) ?: 0L) > now) return
         last.put(signature, now + 300000L)
         val token = generation
         val wall = System.currentTimeMillis()
         val roles = MediaTextRole.values().filter { role ->
-            val existing = store.translation(id, role)
+            val candidate = options(pair, role).firstOrNull() ?: return@filter false
+            val existing = store.label(MediaMetadataTranslationPolicy.cacheKey(role, candidate.first, candidate.second))
             existing == null || (existing.quality < 4 && wall - existing.updated >= 6 * 3600000L)
         }
         if (roles.isEmpty()) return
         worker.execute {
-            fun alive() = !closed && token == generation && enabled() && SystemClock.elapsedRealtime() - now < 45000L
+            fun alive() = !closed && token == generation && latest.get(id) == signature && enabled() && SystemClock.elapsedRealtime() - now < 45000L
             if (!alive()) return@execute
             for (role in roles) {
                 val candidates = options(pair, role)
@@ -51,7 +54,8 @@ internal class RegionalTranslations(
                     val hit = translator.cache.get(key) ?: return
                     if (hit.translation != value || !alive()) return
                     main.post {
-                        if (!alive() || !store.remember(id, role, value, hit.source)) return@post
+                        if (!alive()) return@post
+                        store.remember(id, role, value, hit.source)
                         hits[hit.source] = (hits[hit.source] ?: 0) + 1
                         elapsed += SystemClock.elapsedRealtime() - now
                         if (++count % 20 == 0) PluginDiagnosticLog.record(

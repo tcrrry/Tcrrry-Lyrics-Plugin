@@ -162,10 +162,15 @@ public final class PlaylistActionSheetMenu {
     public void install() {
         PluginHooks hooks = runtime.getHooks();
 
+        // AM++ 1.7.6 StandaloneActionSheet.extract() asserts (count - actions.size) in 0..1.
+        // Ensure the shared guard is active so extra rows are skipped during headless extraction.
+        com.tcrrry.lyrics.engine.hook.StandaloneActionSheetGuard.install(runtime);
+
         registrations.add(hooks.hook(host.actionSheetGetItemCountMethod, false, new PluginHook() {
             @Override public void after(PluginCall call) {
                 if (!isAnyActionEnabled()
                         || Boolean.TRUE.equals(readingNativeCount.get())
+                        || com.tcrrry.lyrics.engine.hook.StandaloneActionSheetGuard.isActive()
                         || call.getThrowable() != null) {
                     return;
                 }
@@ -188,7 +193,7 @@ public final class PlaylistActionSheetMenu {
 
         registrations.add(hooks.hook(host.actionSheetGetItemAtIndexMethod, false, new PluginHook() {
             @Override public void before(PluginCall call) {
-                if (!isAnyActionEnabled()) {
+                if (!isAnyActionEnabled() || com.tcrrry.lyrics.engine.hook.StandaloneActionSheetGuard.isActive()) {
                     return;
                 }
                 Object adapter = call.getReceiver();

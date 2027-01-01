@@ -31,7 +31,8 @@ data class SingConfig @JvmOverloads constructor(
     enum class PurityMode(val key: String, val label: String) {
         OFF("off", "关闭"),
         STANDARD("standard", "自然净化"),
-        DEEP("deep", "深度净化");
+        DEEP("deep", "深度净化"),
+        GENTLE("gentle", "保真净化");
 
         companion object {
             @JvmStatic
@@ -48,7 +49,8 @@ data class SingConfig @JvmOverloads constructor(
     enum class QualityMode(val key: String, val label: String, val overlapFactor: Int) {
         STANDARD("standard", "标准 (1×)", 1),
         HIGH("high", "高纯净 (2× 去边)", 2),
-        ULTRA("ultra", "极致 (4× 集成)", 4);
+        ULTRA("ultra", "极致 (4× 集成)", 4),
+        HYBRID("hybrid", "混合 (2× 重叠 + 双极性)", 2);
 
         companion object {
             @JvmStatic

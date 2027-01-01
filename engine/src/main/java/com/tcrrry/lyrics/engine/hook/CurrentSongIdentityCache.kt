@@ -24,7 +24,13 @@ class CurrentSongIdentityCache {
         } else {
             null
         }
-        current.set(published)
+        val previous = current.getAndSet(published)
+        if (previous?.details == published?.details && previous?.nativeMetadata === published?.nativeMetadata) {
+            com.tcrrry.lyrics.sources.LyricsTraffic.merged.incrementAndGet()
+            return
+        }
+        if (published != null && previous?.details?.appleMusicId != published.details.appleMusicId)
+            com.tcrrry.lyrics.sources.LyricsTraffic.changes.incrementAndGet()
         notifyPublished(published)
     }
 

@@ -35,6 +35,8 @@ internal object LyricsSourceMenuPolicy {
         com.tcrrry.lyrics.engine.model.CustomLyricsSources.AM_LYRICS, "ampp:am-lyrics" -> "AM++ · AM-Lyrics"
         "ampp:amll-ttml-db" -> "AM++ · AMLL TTML 库"
         "ampp:lunabeat-ttml-hub" -> "AM++ · Lunabeat"
+        "ampp:qq-music" -> "AM++ · QQ音乐"
+        "ampp:netease-music" -> "AM++ · 网易云音乐"
         "ampp:manual" -> "AM++ · 自定义 TTML"
         else -> if (applied?.startsWith("ampp:") == true) "AM++" else provider(applied) ?: when (applied) {
             "manual" -> "手动歌词"

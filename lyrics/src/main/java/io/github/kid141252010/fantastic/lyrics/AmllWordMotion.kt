@@ -130,11 +130,21 @@ internal object AmllWordMotion {
     fun reverseNormalFloatCursor(releaseCursorMs: Long, elapsedSinceReleaseMs: Long): Long =
         (releaseCursorMs - elapsedSinceReleaseMs.coerceAtLeast(0L)).coerceAtLeast(0L)
 
-    fun shouldEmphasize(text: String, durationMs: Long): Boolean {
+    fun terminalToken(tokens: List<LyricToken>): Int {
+        var index = -1
+        for (i in tokens.indices) {
+            val token = tokens[i]
+            if (token.end > token.begin && token.text.any { it.isLetterOrDigit() } &&
+                (index < 0 || token.end >= tokens[index].end)) index = i
+        }
+        return index
+    }
+
+    fun shouldEmphasize(text: String, durationMs: Long, thresholdMs: Long = 1_000L): Boolean {
         if (text.isEmpty()) return false
-        if (isAmllCjk(text)) return durationMs >= 1_000L
+        if (isAmllCjk(text)) return durationMs >= thresholdMs
         val trimmedLength = text.trim().length
-        return durationMs >= 1_000L && trimmedLength in 2..7
+        return durationMs >= thresholdMs && trimmedLength in 2..7
     }
 
     /**
@@ -146,11 +156,12 @@ internal object AmllWordMotion {
         text: String,
         durationMs: Long,
         hasInlineReading: Boolean,
+        thresholdMs: Long = 1_000L,
     ): Boolean {
         if (!hasInlineReading || text.length <= 1 || !isAmllCjk(text)) {
-            return shouldEmphasize(text, durationMs)
+            return shouldEmphasize(text, durationMs, thresholdMs)
         }
-        return durationMs / text.length >= 1_000L
+        return durationMs / text.length >= thresholdMs
     }
 
     /** Emphasis parameters for one merged word/chunk group. */
@@ -161,6 +172,7 @@ internal object AmllWordMotion {
         characterCount: Int,
         rubyCharCount: Int,
         lastWord: Boolean,
+        thresholdMs: Long = 1_000L,
     ): EmphasisTiming {
         val delayMs = (wordStartMs - lineStartMs).coerceAtLeast(0L).toDouble()
         var durationMs = max(1_000L, wordEndMs - wordStartMs).toDouble()
@@ -179,6 +191,12 @@ internal object AmllWordMotion {
             durationMs *= 1.2
         }
         amount = min(1.2, amount)
+        // Newly eligible short notes otherwise round down to an invisible halo.
+        // Do not stretch the lyric clock, glyph scale or animation timeline.
+        if (thresholdMs < 1_000L) {
+            val boost = (1_000L - thresholdMs) / 800.0
+            blur = max(blur, (.06 + .16 * boost) * if (lastWord) 1.3 else 1.0)
+        }
         blur = min(.8, blur)
 
         return EmphasisTiming(

@@ -35,7 +35,7 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
     val controller = SingCoordinator.controller()
     if (!SingCoordinator.isSupported() || controller == null) {
         val body = ui.card(activity).apply {
-            addView(ui.title(activity, "人声分离（Sing）", 20f))
+            addView(ui.title(activity, "22cms 人声分离（移植）", 20f))
             addView(
                 ui.label(
                     activity,
@@ -53,7 +53,7 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
     }
 
     val body = ui.card(activity)
-    body.addView(ui.title(activity, "人声分离（Sing）", 20f))
+    body.addView(ui.title(activity, "22cms 人声分离（移植）", 20f))
     val subtitleView = ui.label(
         activity,
         "实时神经分离人声与伴奏 · 液态玻璃适配版",
@@ -61,6 +61,7 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
         colors.secondary,
     )
     body.addView(subtitleView, ui.fullMargin(activity, 4))
+    body.addView(ui.label(activity, "源自 22cms 的 Sing for Android，参考 XExcent 的 Audio Enhancer。", 12f, colors.secondary), ui.fullMargin(activity, 4))
 
     // Conflict alert banner (shown when AudioEnhancer Sing is active)
     val conflictBanner = LinearLayout(activity).apply {
@@ -127,7 +128,7 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
         masterHolder.addView(
             ui.binaryChoice(
                 activity,
-                "启用人声分离（Sing）",
+                "启用人声分离",
                 checked,
                 enabled = !conflict || checked,
             ) { next ->
@@ -342,12 +343,13 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
         SingConfig.PurityMode.OFF,
         SingConfig.PurityMode.STANDARD,
         SingConfig.PurityMode.DEEP,
+        SingConfig.PurityMode.GENTLE,
     )
     activeSection.addView(
         ui.segmentedChoice(
             activity,
             "人声纯净度",
-            listOf("关闭", "自然净化", "深度净化"),
+            listOf("关闭", "自然", "深度", "保真"),
             purityModes.indexOf(initCfg.purityMode).coerceAtLeast(0),
             inlineGlass = true,
         ) { idx ->
@@ -361,12 +363,13 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
         SingConfig.QualityMode.STANDARD,
         SingConfig.QualityMode.HIGH,
         SingConfig.QualityMode.ULTRA,
+        SingConfig.QualityMode.HYBRID,
     )
     activeSection.addView(
         ui.segmentedChoice(
             activity,
             "分离精度档位",
-            listOf("标准 1×", "高质量 2×", "极致 4×"),
+            listOf("标准 1×", "高质 2×", "极致 4×", "混合"),
             qualityModes.indexOf(initCfg.qualityMode).coerceAtLeast(0),
             inlineGlass = true,
         ) { idx ->
@@ -376,6 +379,8 @@ internal fun showSingSettings(activity: Activity, onChanged: () -> Unit = {}) {
         ui.fullMargin(activity, 12),
     )
 
+    activeSection.addView(ui.label(activity,
+        "保真仅轻度抑制 MDX 人声中的伴奏残留。混合使用重叠分块和双极性推理，负载较高，超出预算会降档。播放中改档将在下次开麦或音频流重置时生效。", 12f, colors.secondary), ui.fullMargin(activity, 6))
     activeSection.addView(ui.title(activity, "混音与控制选项", 16f), ui.fullMargin(activity, 14))
     activeSection.addView(
         ui.binaryChoice(activity, "保留双声道和声", initCfg.preserveSide) { v ->

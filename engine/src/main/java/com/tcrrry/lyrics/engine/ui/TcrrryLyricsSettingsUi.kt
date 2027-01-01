@@ -64,7 +64,7 @@ internal object TcrrryLyricsSettingsUi {
             }, fullMargin(activity, 10))
         }, fullMargin(activity, 12))
         parent.addView(title(activity, "设置", 14f), fullMargin(activity, 24))
-        parent.addView(menuRow(activity, "歌词偏好", "匹配优先级与发音排版") {
+        parent.addView(menuRow(activity, "歌词偏好", "亮度、排版、边距与匹配优先级") {
             showLyricsPreferences(activity, id, refreshPage)
         }, fullMargin(activity, 8))
         parent.addView(menuRow(activity, "翻译与注音", "补充译文、离线注音与语言包") {
@@ -322,6 +322,7 @@ internal object TcrrryLyricsSettingsUi {
                         activity,
                         when {
                             itemCount > 0 -> "$sourceName · $itemCount 条"
+                            isAmpp -> "AM++ · 等待歌词文档"
                             loadingSources && !isAmpp -> "$sourceName · 检索中…"
                             else -> "$sourceName · 暂无"
                         },
@@ -352,7 +353,7 @@ internal object TcrrryLyricsSettingsUi {
             if (isAmpp) {
                 if (hostSnapshots.isEmpty()) {
                     sourcesContainer.addView(
-                        label(activity, "当前歌曲暂未收到 Apple Music / AM++ 歌词文档", 12.5f, colors.muted),
+                        label(activity, "尚未收到这首歌的 AM++ 歌词正文。请打开歌词页加载后再查看。", 12.5f, colors.muted),
                         fullMargin(activity, 6),
                     )
                 } else {
@@ -1171,6 +1172,18 @@ internal object TcrrryLyricsSettingsUi {
                         redraw()
                     }
                 }, fullMargin(activity, 14))
+                val marginSummary = if (policy.customHorizontalMarginEnabled(activity)) {
+                    val dpVal = policy.horizontalMarginDp(activity)
+                    val syncSuffix = if (policy.syncPlayerHorizontalMargin(activity)) "同步底部" else "仅歌词"
+                    "${dpVal}dp · $syncSuffix"
+                } else {
+                    "跟随原生"
+                }
+                body.addView(menuRow(activity, "歌词左右边距", marginSummary) {
+                    showLyricHorizontalMargin(activity) {
+                        redraw()
+                    }
+                }, fullMargin(activity, 14))
             }
             body.addView(segmentedChoice(activity, "匹配优先级", listOf("质量优先", "逐字优先"),
                 if (policy.qualityFirst(activity)) 0 else 1, inlineGlass = true) { which ->
@@ -1208,6 +1221,121 @@ internal object TcrrryLyricsSettingsUi {
         body.addView(title(activity, "歌词亮度", 20f))
         body.addView(lyricContrastControls(activity), fullMargin(activity, 12))
         bubbleDialog(activity, body, compact = true).show()
+    }
+
+    private fun showLyricHorizontalMargin(activity: Activity, onChanged: () -> Unit) {
+        val policy = com.tcrrry.lyrics.engine.lyrics.LyricsPreference
+        val colors = SettingsUiTheme.colors(activity)
+        val body = card(activity)
+        val dialog = bubbleDialog(activity, body, compact = true)
+        lateinit var redraw: () -> Unit
+        redraw = {
+            body.removeAllViews()
+            body.addView(title(activity, "歌词左右边距", 20f))
+            val enabled = policy.customHorizontalMarginEnabled(activity)
+            val currentDp = policy.horizontalMarginDp(activity)
+            val syncPlayer = policy.syncPlayerHorizontalMargin(activity)
+
+            body.addView(binaryChoice(activity, "自定义左右边距", enabled) { checked ->
+                policy.updateCustomHorizontalMarginEnabled(activity, checked)
+                onChanged()
+                redraw()
+            }, fullMargin(activity, 14))
+
+            val sliderBox = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                alpha = if (enabled) 1f else 0.45f
+            }
+            val valueLabel = label(activity, "${currentDp} dp", 14f, colors.secondary).apply {
+                setSingleLine()
+                fontFeatureSettings = "tnum"
+            }
+            val row = LinearLayout(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    label(activity, "左右留白", 15f, colors.text),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                addView(valueLabel)
+            }
+            sliderBox.addView(row, fullMargin(activity, 6))
+            val slider = settingsSlider(activity).apply {
+                min = policy.MIN_HORIZONTAL_MARGIN_DP
+                max = policy.MAX_HORIZONTAL_MARGIN_DP
+                progress = currentDp
+                isEnabled = enabled
+                contentDescription = "左右留白"
+                minimumHeight = dp(activity, 40)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        valueLabel.text = "$progress dp"
+                        if (fromUser && policy.customHorizontalMarginEnabled(activity)) {
+                            policy.updateHorizontalMarginDp(activity, progress)
+                            onChanged()
+                        }
+                    }
+                    override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                    override fun onStopTrackingTouch(bar: SeekBar?) {
+                        if (policy.customHorizontalMarginEnabled(activity)) {
+                            policy.updateHorizontalMarginDp(activity, progress)
+                            onChanged()
+                        }
+                    }
+                })
+            }
+            sliderBox.addView(slider)
+            sliderBox.addView(
+                label(
+                    activity,
+                    "默认原生约 32dp，歌词页顶部小封面边距约 28.5dp；调至 24–28dp 可更舒展并与顶部自然对齐。",
+                    12f,
+                    colors.secondary,
+                ),
+                fullMargin(activity, 4),
+            )
+            body.addView(sliderBox, fullMargin(activity, 12))
+
+            body.addView(
+                binaryChoice(
+                    activity,
+                    "同步调整播放器底部边距",
+                    syncPlayer,
+                    enabled = enabled,
+                ) { checked ->
+                    policy.updateSyncPlayerHorizontalMargin(activity, checked)
+                    onChanged()
+                    redraw()
+                },
+                fullMargin(activity, 14),
+            )
+            body.addView(
+                label(
+                    activity,
+                    "同步联动独立播放器的进度条、控制栏与左下/右下按钮左右边距（不影响顶部封面展开动画）。",
+                    12f,
+                    colors.secondary,
+                ).apply { alpha = if (enabled) 1f else 0.55f },
+                fullMargin(activity, 4),
+            )
+
+            body.addView(
+                label(activity, "恢复默认", 13f, colors.primary).apply {
+                    minimumHeight = dp(activity, 44)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(activity, 8), 0, dp(activity, 8), 0)
+                    isFocusable = true
+                    setOnClickListener {
+                        policy.resetHorizontalMargin(activity)
+                        onChanged()
+                        redraw()
+                    }
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { gravity = Gravity.END; topMargin = dp(activity, 4) },
+            )
+        }
+        redraw()
+        dialog.show()
     }
 
     internal fun lyricContrastControls(activity: Activity): LinearLayout {
@@ -1624,7 +1752,7 @@ internal object TcrrryLyricsSettingsUi {
         }
         body.addView(speedRow, fullMargin(activity, 14))
 
-        val singRow = menuRow(activity, "人声分离（Sing）", com.tcrrry.lyrics.sing.SingCoordinator.menuSummary(activity)) {}
+        val singRow = menuRow(activity, "XExcent人声分离（移植）", com.tcrrry.lyrics.sing.SingCoordinator.menuSummary(activity)) {}
         var singSummaryView: TextView? = null
         run {
             val leftCol = (singRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
@@ -1635,7 +1763,7 @@ internal object TcrrryLyricsSettingsUi {
                 showSingSettings(activity) {
                     val summary = com.tcrrry.lyrics.sing.SingCoordinator.menuSummary(activity)
                     singSummaryView?.text = summary
-                    singRow.contentDescription = "人声分离（Sing），$summary"
+                    singRow.contentDescription = "XExcent人声分离（移植），$summary"
                 }
             }
         }
@@ -3078,9 +3206,126 @@ internal object TcrrryLyricsSettingsUi {
         val coordinator = com.tcrrry.lyrics.plugin.MoreToolsCoordinator
         val colors = SettingsUiTheme.colors(activity)
         val initialCfg = coordinator.kifraneiConfig(activity)
-        val initialSnap = coordinator.kifraneiConflictSnapshot(activity)
-        val body = card(activity).apply { addView(title(activity, "智能混音（自动过渡）", 20f)) }
+        val body = card(activity).apply { addView(title(activity, "智能混音", 20f)) }
+        val mix = initialCfg.hostMix
+        val tuner = dev.kifranei.ampp.media.HostMixTuner
+        val details = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val status = label(activity, "", 12f, colors.secondary)
+        val mode = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val automatic = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val recent = label(activity, "", 13f, colors.secondary)
+        fun refreshMix() {
+            val current = coordinator.kifraneiConfig(activity).hostMix
+            mode.visibility = if (current.enabled && !current.manual) View.VISIBLE else View.GONE
+            automatic.visibility = if (current.smart) View.VISIBLE else View.GONE
+            details.visibility = if (!current.smart) View.VISIBLE else View.GONE
+            recent.visibility = if (current.enabled) View.VISIBLE else View.GONE
+            recent.text = "最近一次决策\n" + tuner.summary()
+            status.text = when {
+                !current.enabled -> "开启后自动选择切入点。需同时开启 AM++ 的 AutoMix。"
+                !tuner.installed -> "增强暂未接入，请检查版本及插件冲突。"
+                current.manual -> "正在使用手动参数，可在更多设置中切回自动。"
+                current.smart -> "沉浸优先保留 AM++ 原版转场。修改从下一次计划生效。"
+                tuner.applied -> "按个人偏好混音。修改从下一次计划生效。"
+                else -> "已接入，等待 AM++ 生成智能转场计划。"
+            }
+        }
+        body.addView(binaryChoice(activity, "AM++ AutoMix 增强", mix.enabled) { enabled ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(enabled = enabled)) }
+            refreshMix()
+            onChanged()
+        }, fullMargin(activity, 12))
+        body.addView(status, fullMargin(activity, 6))
+        body.addView(mode, fullMargin(activity, 4))
+        mode.addView(binaryChoice(activity, "智能自动", mix.smart) { enabled ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(smart = enabled)) }
+            refreshMix()
+            onChanged()
+        }, fullMargin(activity, 6))
+        mode.addView(automatic, fullMargin(activity, 2))
+        automatic.addView(segmentedChoice(activity, "融合偏好", listOf("克制","稍轻","均衡","稍强","沉浸"), mix.blend + 2) { i ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(blend = i - 2)) }
+            onChanged()
+        }, fullMargin(activity, 10))
+        mode.addView(details, fullMargin(activity, 2))
+        details.addView(segmentedChoice(activity, "开始时机", listOf("更早", "稍早", "正常", "稍晚", "更晚"), mix.timingBias + 2) { i ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(timingBias = i - 2)) }
+            onChanged()
+        }, fullMargin(activity, 10))
+        details.addView(label(activity, "优先去掉首尾静音，保留轻声前奏和尾奏。合拍时可稍早或稍晚切入。", 12f, colors.secondary), fullMargin(activity, 4))
+        details.addView(segmentedChoice(activity, "混音条件", listOf("宽松", "稍宽", "正常", "稍严", "严格"), mix.strictness + 2) { i ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(strictness = i - 2)) }
+            onChanged()
+        }, fullMargin(activity, 12))
+        details.addView(label(activity, "选择「更早」和「宽松」可完全沿用 AM++ 原版计划。", 12f, colors.secondary), fullMargin(activity, 4))
+        recent.isClickable = true
+        recent.setOnClickListener { refreshMix() }
+        body.addView(recent, fullMargin(activity, 12))
+        body.addView(action(activity, "混音历史 · 最近 100 次") {
+            val history = card(activity)
+            history.addView(title(activity, "混音历史", 20f))
+            history.addView(label(activity, tuner.historyText(), 13f, colors.text).apply {
+                setTextIsSelectable(true)
+            }, fullMargin(activity, 10))
+            bubbleDialog(activity, history).show()
+        }, fullMargin(activity, 10))
+        body.addView(action(activity, "更多设置") {
+            showMixDetails(activity) { refreshMix(); onChanged() }
+        }, fullMargin(activity, 16))
+        refreshMix()
+        bubbleDialog(activity, body).show()
+    }
 
+    private fun showMixDetails(activity: Activity, onChanged: () -> Unit) {
+        val coordinator = com.tcrrry.lyrics.plugin.MoreToolsCoordinator
+        val colors = SettingsUiTheme.colors(activity)
+        val initialCfg = coordinator.kifraneiConfig(activity)
+        val initialSnap = coordinator.kifraneiConflictSnapshot(activity)
+        val mix = initialCfg.hostMix
+        val body = card(activity).apply { addView(title(activity, "更多混音设置", 20f)) }
+        val details = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (mix.manual) View.VISIBLE else View.GONE
+        }
+        body.addView(binaryChoice(activity, "手动设定转场参数", mix.manual) { enabled ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(manual = enabled)) }
+            details.visibility = if (enabled) View.VISIBLE else View.GONE
+            onChanged()
+        }, fullMargin(activity, 12))
+        body.addView(details, fullMargin(activity, 4))
+        fun choices(title: String, list: List<Int>, value: Int, unit: String, change: (Int) -> Unit) {
+            details.addView(segmentedChoice(activity, title, list.map { "$it$unit" },
+                list.indexOf(value).coerceAtLeast(0), nativeOnly = true) { i ->
+                change(list[i])
+                onChanged()
+            }, fullMargin(activity, 10))
+        }
+        choices("最长混音", listOf(4, 6, 8, 10, 15), mix.seconds, "秒") { n ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(seconds = n)) }
+        }
+        choices("最多提前", listOf(6, 10, 15, 20, 30), mix.lead, "秒") { n ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(lead = n)) }
+        }
+        choices("最多跳过前奏", listOf(0, 1, 3, 5, 10), mix.intro, "秒") { n ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(intro = n)) }
+        }
+        choices("允许变速上限", listOf(0, 1, 2, 3, 5), mix.tempo, "%") { n ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(tempo = n)) }
+        }
+        choices("混音灵敏度", listOf(20, 40, 65, 80, 100), mix.sensitivity, "%") { n ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(sensitivity = n)) }
+        }
+        details.addView(label(activity, "灵敏度越低，契合度不足时混音越短。变速超出上限时保持原速。提前量和混音时长取更严格的限制。", 12f, colors.secondary), fullMargin(activity, 6))
+        body.addView(binaryChoice(activity, "参考已有歌词保护人声", mix.vocals) { v ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(vocals = v)) }
+            onChanged()
+        }, fullMargin(activity, 10))
+        body.addView(binaryChoice(activity, "歌曲特征与配对记忆", mix.cache) { v ->
+            coordinator.updateKifraneiConfig(activity) { copy(hostMix = hostMix.copy(cache = v)) }
+            onChanged()
+        }, fullMargin(activity, 10))
+        body.addView(label(activity, "只记已有分析数据。完成转场后记住方案，顺序或设置变化时重新计算。命中率见混音历史。", 12f, colors.secondary), fullMargin(activity, 6))
+        body.addView(title(activity, "Tcrrry 独立混音", 17f), fullMargin(activity, 20))
         body.addView(label(activity, "同时开启时优先使用 AM++ 自动过渡。关闭宿主自动过渡后，插件按这里保存的设置恢复。", 12.5f, colors.secondary), fullMargin(activity, 8))
         if (!coordinator.isKifraneiExtendedSupported()) {
             body.addView(
@@ -3234,14 +3479,14 @@ internal object TcrrryLyricsSettingsUi {
         fun refreshCacheLabel() {
             val (count, bytes) = coordinator.automixCacheStats(activity)
             val kbText = if (bytes <= 0L) "0 KB" else "${kotlin.math.max(1L, (bytes + 1023L) / 1024L)} KB"
-            cacheStatusView.text = "本地分析缓存：已记录 $count 首曲目（约 $kbText），完整播完一次后自动入库以加速后续触发"
+            cacheStatusView.text = "独立混音缓存 · $count 首（约 $kbText）\n${dev.kifranei.ampp.media.HostMixTuner.stats()}"
         }
         refreshCacheLabel()
         body.addView(cacheStatusView, fullMargin(activity, 10))
-        body.addView(action(activity, "清理过渡分析缓存") {
-            val cleared = coordinator.clearAutomixCache(activity)
+        body.addView(action(activity, "清理歌曲特征、配对及统计（含独立缓存）") {
+            coordinator.clearAutomixCache(activity)
             refreshCacheLabel()
-            toast(activity, if (cleared) "已清理本地过渡分析缓存" else "当前暂无分析缓存")
+            toast(activity, "已请求清理缓存和配对统计")
         }, fullMargin(activity, 8))
 
         refreshAutoControls()
@@ -4256,7 +4501,7 @@ internal object TcrrryLyricsSettingsUi {
         fun save(next: ModuleSettings) { current = next; onSettingsChanged(next) }
         return card(activity).apply {
             addView(title(activity, "歌词辉光增强", 18f))
-            addView(label(activity, "辉光增强默认启用。灵敏度越高越容易触发；位置与灵敏度保存后生效，不改变逐字时间。",
+            addView(label(activity, "逐字歌词中，灵敏度越高，越短的音也能触发辉光。松手后生效，不改变逐字时间。AM++ 轻量模式会关闭动画。",
                 12f, SettingsUiTheme.colors(activity).secondary), fullMargin(activity, 5))
             val value = label(activity, "辉光灵敏度：${current.lyricGlowSensitivity}%", 14f, SettingsUiTheme.colors(activity).text)
             addView(value, fullMargin(activity, 12))
@@ -4264,16 +4509,20 @@ internal object TcrrryLyricsSettingsUi {
                 max = ModuleSettings.MAX_LYRIC_GLOW_SENSITIVITY - ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY
                 progress = current.lyricGlowSensitivity.coerceIn(ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY, ModuleSettings.MAX_LYRIC_GLOW_SENSITIVITY) - ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY
                 contentDescription = "辉光灵敏度"
+                var dragging = false
 
 
 
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
                         value.text = "辉光灵敏度：${progress + ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY}%"
-                        if (fromUser) save(current.copy(lyricGlowSensitivity = progress + ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY))
+                        if (fromUser && !dragging) save(current.copy(lyricGlowSensitivity = progress + ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY))
                     }
-                    override fun onStartTrackingTouch(bar: SeekBar?) = Unit
-                    override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+                    override fun onStartTrackingTouch(bar: SeekBar?) { dragging = true }
+                    override fun onStopTrackingTouch(bar: SeekBar?) {
+                        dragging = false
+                        if (bar != null) save(current.copy(lyricGlowSensitivity = bar.progress + ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY))
+                    }
                 })
             }
             addView(sensitivity, fullMargin(activity, 4))
@@ -5464,18 +5713,19 @@ internal object TcrrryLyricsSettingsUi {
     }
 
     internal fun segmentedChoice(activity: Activity, heading: String, choices: List<String>,
-        selected: Int, inlineGlass: Boolean = false, choose: (Int) -> Unit): View = LinearLayout(activity).apply {
+        selected: Int, inlineGlass: Boolean = false, nativeOnly: Boolean = false, choose: (Int) -> Unit): View = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
         addView(title(activity, heading, 15f))
         addView(SettingsSegmentedControl(activity, heading, choices, selected, choose).apply {
-            this.inlineGlass = inlineGlass
+            this.nativeOnly = nativeOnly
+            this.inlineGlass = inlineGlass && !nativeOnly
         }, fullMargin(activity, 10))
     }
 
     internal fun showMatchingInformation(activity: Activity, id: Long) {
         val body = card(activity).apply {
             addView(title(activity, "当前匹配信息", 20f))
-            addView(label(activity, com.tcrrry.lyrics.sources.LyricsTraffic.summary(), 13f,
+            addView(label(activity, com.tcrrry.lyrics.sources.LyricsTraffic.diagnostics(), 13f,
                 SettingsUiTheme.colors(activity).secondary), fullMargin(activity, 10))
             addView(label(activity, CurrentLyricsSourceStatus.matchingInformation(activity, id), 14f,
                 SettingsUiTheme.colors(activity).text).apply { setTextIsSelectable(true) }, fullMargin(activity, 12))

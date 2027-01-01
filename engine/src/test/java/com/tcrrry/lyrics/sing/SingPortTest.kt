@@ -430,7 +430,7 @@ class SingPortTest {
             models = catalog.models,
             selectedModelId = "uvr_mdxnet_1"
         )
-        assertEquals(listOf("uvr_mdxnet_1", "uvr_mdxnet_kara_2", "apple_sing"), defaultVisible.map { it.id })
+        assertEquals(listOf("uvr_mdxnet_1", "uvr_mdxnet_kara_2", "apple_sing","uvr_mdxnet_voc_ft","kim_vocal_2"), defaultVisible.map { it.id })
 
         val withLegacyLocal = SingModelCatalog.visibleModelsForUi(
             models = catalog.models,
@@ -438,7 +438,7 @@ class SingPortTest {
             hasLocalFiles = { it.id == "uvr_mdxnet_voc_ft" }
         )
         assertEquals(
-            listOf("uvr_mdxnet_1", "uvr_mdxnet_kara_2", "apple_sing", "uvr_mdxnet_voc_ft"),
+            listOf("uvr_mdxnet_1", "uvr_mdxnet_kara_2", "apple_sing", "uvr_mdxnet_voc_ft", "kim_vocal_2"),
             withLegacyLocal.map { it.id }
         )
 
@@ -546,5 +546,24 @@ class SingPortTest {
             listOf(SingBackendPlanner.ProviderAttempt.ORT_XNNPACK, SingBackendPlanner.ProviderAttempt.ORT_CPU),
             SingBackendPlanner.planFallbackChain(SingConfig.HardwareTarget.AUTO, onnxFp32, wsaProfile)
         )
+    }
+
+    @Test
+    fun standaloneSingBridgeMapsLevelsAndFiltersMicroJitterDrags() {
+        assertEquals(0f, StandaloneSingBridge.mapStandaloneLevelToNormalized(0.05f, allowZeroFloor = true), 0.001f)
+        assertEquals(1f, StandaloneSingBridge.mapStandaloneLevelToNormalized(1.0f, allowZeroFloor = true), 0.001f)
+        assertEquals(0.05f, StandaloneSingBridge.mapNormalizedToStandaloneLevel(0f, allowZeroFloor = true), 0.001f)
+        assertEquals(1.0f, StandaloneSingBridge.mapNormalizedToStandaloneLevel(1f, allowZeroFloor = true), 0.001f)
+        val mid = StandaloneSingBridge.mapNormalizedToStandaloneLevel(0.5f, allowZeroFloor = true)
+        assertEquals(0.5f, StandaloneSingBridge.mapStandaloneLevelToNormalized(mid, allowZeroFloor = true), 0.01f)
+
+        // Sub-slop thumb roll during a tap (< 450ms) must NOT be treated as a slider drag
+        val travel = 468f // ~156dp at 3x density
+        assertFalse(StandaloneSingBridge.isRealStandaloneDrag(absDisplacementY = 1.5f, travel = travel, elapsedMs = 140L))
+        assertFalse(StandaloneSingBridge.isRealStandaloneDrag(absDisplacementY = 12f, travel = travel, elapsedMs = 260L))
+        // Deliberate vertical movement past deadzone IS treated as a real drag immediately
+        assertTrue(StandaloneSingBridge.isRealStandaloneDrag(absDisplacementY = 30f, travel = travel, elapsedMs = 120L))
+        // Deliberate press-and-hold (>= 450ms) allows even fine 1px adjustments
+        assertTrue(StandaloneSingBridge.isRealStandaloneDrag(absDisplacementY = 1f, travel = travel, elapsedMs = 450L))
     }
 }

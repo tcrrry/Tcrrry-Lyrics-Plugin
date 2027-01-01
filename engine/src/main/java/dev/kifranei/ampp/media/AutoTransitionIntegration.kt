@@ -161,7 +161,9 @@ internal class AutoTransitionIntegration(
                     update(state.getBoolean(param.thisObject))
                 }
             }, observer)
-            MediaRuntime.observeMethod(type.getDeclaredMethod("setEnabled", Boolean::class.javaPrimitiveType),
+            val toggle = type.declaredMethods.singleOrNull { it.name == "configure" && it.parameterCount == 2 &&
+                it.parameterTypes[0] == Boolean::class.javaPrimitiveType } ?: type.getDeclaredMethod("setEnabled", Boolean::class.javaPrimitiveType)
+            MediaRuntime.observeMethod(toggle,
                 object : PluginMethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (param.throwable == null) update(state.getBoolean(param.thisObject))
@@ -213,7 +215,6 @@ internal class AutoTransitionIntegration(
     private var transitionOutId: String? = null
     private var transitionInId: String? = null
     private var transitionInStartUs: Long? = null
-    private var transitionSampler: Runnable? = null
     private var transitionFieldsDumped = false
     private var lastCueLog = ""
     private var lastAutoSkipLog = ""
@@ -738,16 +739,10 @@ internal class AutoTransitionIntegration(
                     .onEach { it.isAccessible = true }
             }
             if (seqTargets.isNotEmpty()) {
-                var lastBypassLogMs = 0L
                 val seqHook = object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled || !allowAlbumSequential()) return
                         param.result = false
-                        val now = android.os.SystemClock.elapsedRealtime()
-                        if (now - lastBypassLogMs > 10_000L) {
-                            lastBypassLogMs = now
-                            flog("areSequentialItems -> false（已放行同专辑连续曲目过渡）")
-                        }
                     }
                 }
                 var hookedCount = 0
@@ -1853,27 +1848,10 @@ internal class AutoTransitionIntegration(
         )
         transitionCurve = plan?.curve ?: FadeCurve.GENTLE
         transitionDurationMs = activeFadeDurationMs.coerceAtLeast(800L)
-        val sampler = object : Runnable {
-            override fun run() {
-                if (!crossfadeInProgress) return
-                val elapsed = android.os.SystemClock.elapsedRealtime() - transitionStartedMs
-                flog(
-                    "TRANSITION tick: +${elapsed}ms inLevel=${"%.3f".format(fadeFloat("fadeInLevel") ?: -1f)} " +
-                        "outLevel=${"%.3f".format(fadeFloat("fadeOutLevel") ?: -1f)} " +
-                        "phase=${fadeFloat("fadePhase")} pos=${(actualPositionMs() ?: lastPositionMs) / 1000f}s " +
-                        "eq=[${AutoMixEqualizer.snapshot()}]"
-                )
-                coverHoldHandler.postDelayed(this, 1000L)
-            }
-        }
-        transitionSampler = sampler
-        coverHoldHandler.postDelayed(sampler, 1000L)
     }
 
     private fun endActualTransitionLog() {
         val elapsed = android.os.SystemClock.elapsedRealtime() - transitionStartedMs
-        transitionSampler?.let { coverHoldHandler.removeCallbacks(it) }
-        transitionSampler = null
         flog(
             "TRANSITION actual-end: elapsed=${elapsed}ms planned=${transitionPlannedSec}s mode=$transitionModeName " +
                 "finalIn=${"%.3f".format(fadeFloat("fadeInLevel") ?: -1f)} " +

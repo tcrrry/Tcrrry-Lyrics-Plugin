@@ -310,6 +310,7 @@ class SupplementTranslation(private val context: Context) {
         val address = endpoint.trimEnd('/').let { if (it.endsWith("/chat/completions")) it else "$it/chat/completions" }
         val url = URL(address)
         require(url.protocol == "https" && url.userInfo == null)
+        LyricsTraffic.begin(LyricsTraffic.Source.API)
         val connection = url.openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = 12000; connection.readTimeout = 45000
@@ -329,7 +330,9 @@ class SupplementTranslation(private val context: Context) {
             if (url.host.equals("api.deepseek.com", true) || url.host.equals("open.bigmodel.cn", true)) {
                 body.put("thinking", JSONObject().put("type", "disabled"))
             }
-            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val payload = body.toString().toByteArray(Charsets.UTF_8)
+            connection.outputStream.use { it.write(payload) }
+            LyricsTraffic.sent(payload.size, LyricsTraffic.Source.API)
             val responseCode = connection.responseCode
             if (responseCode !in 200..299) {
                 val rawError = connection.errorStream?.bufferedReader()?.use { it.readText().take(4000) }.orEmpty()
@@ -338,7 +341,7 @@ class SupplementTranslation(private val context: Context) {
                 throw ApiHttpException(responseCode,
                     "API $responseCode" + if (detail.isBlank()) "：请检查密钥、模型或额度" else "：$detail")
             }
-            val raw = connection.inputStream.bufferedReader().use { it.readText().take(200000) }
+            val raw = LyricsTraffic.count(connection.inputStream, LyricsTraffic.Source.API).bufferedReader().use { it.readText().take(200000) }
             val content = JSONObject(raw).getJSONArray("choices").getJSONObject(0)
                 .getJSONObject("message").getString("content").trim()
             val start = content.indexOf('['); val end = content.lastIndexOf(']')

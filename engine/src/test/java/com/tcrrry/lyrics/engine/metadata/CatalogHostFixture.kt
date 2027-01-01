@@ -13,11 +13,13 @@ class AppleInternalCatalogResolver(private val contentUiLanguageSelection: Int) 
     enum class RequestPriority { VISIBLE }
     data class LocalizedLookup(val mediaId: String, val lookupIds: Collection<String>, val entityType: LocalizedEntityType)
     data class Alias(val title: String, val artist: String)
-    data class OriginalResolution(val alias: Alias?)
-    fun resolveOriginalMetadata(item: MediaMetadataCache.Metadata, priority: RequestPriority,
-        done: (OriginalResolution) -> Unit) {
-        done(OriginalResolution(Alias("原名-" + item.id, "浜野はるき")))
+    enum class Mode(val contentUiLanguageSelection: Int) { ORIGINAL_HYPER(0), MAINLAND_CHINA(1) }
+    fun resolveCachedOriginalLocalizedMetadataBatch(mode: Mode, ids: Collection<String>, done: (Map<String, Alias?>) -> Unit) {
+        check(mode == Mode.ORIGINAL_HYPER)
+        done(ids.associateWith { if (it == "125") Alias("本地原名", "本地原歌手") else null })
     }
+    fun isOriginalSongAliasUsable(mode: Mode, id: String, alias: Alias, allow: Boolean) = id == "125"
+    private fun accountLocale(allow: Boolean) = "cn" to "zh-CN"
     var batches = 0
     var requested = 0
     fun cachedLocalizedMetadata(selection: Int, type: LocalizedEntityType, id: String): Alias? =
@@ -26,10 +28,13 @@ class AppleInternalCatalogResolver(private val contentUiLanguageSelection: Int) 
         priority: RequestPriority, callback: (String, Alias?) -> Unit) {
         batches++
         requested = selection
-        lookups.forEach { callback(it.mediaId, Alias("title-" + it.mediaId, "artist-" + selection)) }
+        lookups.forEach { callback(it.mediaId, if (selection == 0) Alias("原名-" + it.mediaId, "浜野はるき")
+            else Alias("title-" + it.mediaId, "artist-" + selection)) }
     }
 }
 class AppleInAppMetadataResolutionCoordinator(private val catalogResolver: AppleInternalCatalogResolver) {
+    private val metadataStore = AppleMetadataOverrideStore()
+    fun ensureCurrentSong(id: String, priority: AppleInternalCatalogResolver.RequestPriority) = Unit
     fun effectiveAlias(id: String) = Unit
 }
 class TestAttributes(val artistName: String)
@@ -58,6 +63,12 @@ class AppleDataBindingMetadataHooks {
     fun clearMediaId(binding: Any) = Unit
 }
 
+object AppleMetadataResolutionEngine {
+    fun accountLocaleMatches(language: String, region: String, locale: Pair<String, String>) = locale.first == region
+}
 class AppleMetadataOverrideStore {
+    fun entityType(id: String) = AppleInternalCatalogResolver.LocalizedEntityType.SONG
+    fun accountMetadata(id: String) = AppleInternalCatalogResolver.Alias("title-" + id, "artist-1")
+    fun resolvedSongAlias(id: String, original: Boolean): AppleInternalCatalogResolver.Alias? = null
     fun rememberOriginalMetadata(id: String, alias: AppleInternalCatalogResolver.Alias, confirmed: Boolean) = Unit
 }

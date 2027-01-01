@@ -6,6 +6,11 @@ import com.tcrrry.lyrics.engine.model.ModuleSettings
 /** Changes the trigger threshold only; lyric timing and word sweep duration stay native. */
 internal data class LyricGlowTriggerPolicy(val sensitivity: Int = 100,
     val position: LyricGlowPosition = LyricGlowPosition.ALL) {
+    fun applyTo(view: com.tcrrry.lyrics.lyrickt.NativeLyricsView) {
+        view.setGlowThresholds(if (position == LyricGlowPosition.TAIL_ONLY) null else threshold(1000, false),
+            threshold(1000, true))
+    }
+
     fun threshold(baseMs: Int, terminal: Boolean): Int {
         val scale = if (position == LyricGlowPosition.TAIL_PREFERRED && !terminal) 150 else 100
         return (baseMs.toLong() * scale / sensitivity.coerceIn(ModuleSettings.MIN_LYRIC_GLOW_SENSITIVITY, ModuleSettings.MAX_LYRIC_GLOW_SENSITIVITY)).toInt()
@@ -53,3 +58,8 @@ internal fun isGlowTailText(html: String): Boolean = html.replace(Regex("<[^>]*>
 
 internal fun promotedGlowDuration(value: Long, actualMs: Int): Long =
     if (actualMs in 1..999) (value * actualMs / 1000).coerceAtLeast(0) else value
+
+internal fun com.tcrrry.lyrics.engine.config.TargetConfigClient.glowPolicy(): LyricGlowTriggerPolicy {
+    val settings = settings()
+    return LyricGlowTriggerPolicy(settings.lyricGlowSensitivity, settings.lyricGlowPosition)
+}

@@ -18,6 +18,23 @@ class LyricsCachePolicyTest {
     @org.junit.Before fun attach() { TestPluginContext.attach() }
     @org.junit.After fun close() { TestPluginContext.current.close() }
     private val document = "<?xml version=\"1.0\"?><tt><body><p>hello</p></body></tt>"
+    @Test fun cacheHeadersDoNotChangeParserInputButActualEditsDo() {
+        val policy = AutoLyricsCachePolicy(true, true, "profile")
+        val stamped = policy.stamp(AutoLyricsCachePolicy.stampEnrichmentComplete(
+            AutoLyricsCachePolicy.stampSource(document, "desktop-lyrics:test"), true))
+        assertEquals(document, AutoLyricsCachePolicy.parseIdentity(stamped))
+        assertNotEquals(document, AutoLyricsCachePolicy.parseIdentity(stamped.replace("hello", "changed")))
+    }
+    @Test fun oldWorkerCannotWriteAfterSettingsOrRequestEnd() {
+        val app = RuntimeEnvironment.getApplication()
+        val cache = createAutoLyricsRuntime(app).cache
+        cache.readForRequest(42, true)
+        LyricsPreference.update(app, quality = true)
+        assertFalse(cache.write(42, document))
+        cache.readForRequest(42, true)
+        cache.finishRequest()
+        assertFalse(cache.write(42, document))
+    }
     @Test fun creditVisibilitySwitchInvalidatesRenderedCacheInBothDirections() {
         val application = RuntimeEnvironment.getApplication()
         val cache = createAutoLyricsRuntime(application).cache

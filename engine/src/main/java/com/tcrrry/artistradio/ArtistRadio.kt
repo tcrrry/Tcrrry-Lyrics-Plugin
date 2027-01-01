@@ -989,17 +989,27 @@ class ArtistRadio : AmppPlugin() {
 
     internal fun pools(g: Group): Map<String, List<Track>> = poolTask(g).invoke().tracks
 
+    internal var songMenu: SongMenu? = null
+
     internal fun currentHostActivity(): android.app.Activity? = home?.currentActivity()
+
+    internal fun openCurrentQuickSheet(activity: android.app.Activity, anchor: android.view.View?): Boolean {
+        if (stopped || activity.isFinishing || activity.isDestroyed) return false
+        val menu = songMenu ?: SongMenu(this)
+        menu.openCurrent(activity, anchor)
+        return true
+    }
 
     override fun onStart() {
         player.attach(hooks)
         runCatching { observeProfiles(hooks) }.onFailure { host.log("Artist profile view unavailable",it) }
         home = Home(host.application, this).also { it.attach() }
-        runCatching { SongMenu(this).attach(hooks) }
+        songMenu = runCatching { SongMenu(this).also { it.attach(hooks) } }.getOrNull()
     }
 
     override fun onStop() {
         if (stopped) return
+        songMenu = null
         save()
         if (heardDirty) {
             heardDirty = false

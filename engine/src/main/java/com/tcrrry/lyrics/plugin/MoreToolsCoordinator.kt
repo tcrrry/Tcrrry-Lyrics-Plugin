@@ -179,6 +179,8 @@ internal object MoreToolsCoordinator {
         AdvancedRadioCoordinator.setEnabled(context, enabled)
     fun openAdvancedRadioPanel(activity: Activity): Boolean =
         AdvancedRadioCoordinator.openPanel(activity)
+    fun openAdvancedRadioQuickSheet(activity: Activity, anchor: android.view.View? = null): Boolean =
+        AdvancedRadioCoordinator.openQuickSheet(activity, anchor)
 
     private fun installSleepTimer(context: PluginContext, host1629: Boolean) {
         runCatching {
@@ -213,6 +215,23 @@ internal object MoreToolsCoordinator {
             }
 
         }.onFailure { error -> context.log("Hardened sleep timer unavailable for Apple Music "+context.hostVersionCode, error) }
+    }
+
+    fun showPlayerTimer(activity: Activity) {
+        val timer = sleepTimer ?: return
+        dev.kifranei.ampp.media.StandaloneMoreSheetUi.showSleepTimerSheet(
+            activity = activity,
+            recentCustomMinutes = timer.savedRecentCustomMinutes,
+            isActive = { sleepTimer === timer && timer.isActive },
+            remainingMs = { if (sleepTimer === timer) timer.remainingMs else 0L },
+            lastCustomMinutes = { timer.lastCustomMinutes },
+            onSelectMinutes = { mins ->
+                if (sleepTimer === timer) timer.startCustomMinutes(mins)
+            },
+            onCancelTimer = {
+                if (sleepTimer === timer) timer.cancelFromSettings()
+            },
+        )
     }
 
     fun isSleepTimerSupported(): Boolean = sleepTimer != null

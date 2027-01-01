@@ -143,7 +143,7 @@ internal class PlayerMoreMenuIntegration(
             }
             check(MediaRuntime.observeMethod(create, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.throwable != null) return
+                    if (param.throwable != null || com.tcrrry.lyrics.engine.hook.StandaloneActionSheetGuard.isActive()) return
                     val owner = param.thisObject ?: return
                     val dialog = param.result as? Dialog ?: return
                     if (!dialogType.isInstance(dialog)) return

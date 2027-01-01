@@ -6,6 +6,14 @@ import org.junit.Test
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(manifest = org.robolectric.annotation.Config.NONE, sdk = [35])
 class LyricsSourceMenuPolicyTest {
+    @org.junit.Test fun stableHostSourcesStayDistinctFromPluginSearch() {
+        for ((tag, name) in listOf("qq-music" to "QQ音乐", "netease-music" to "网易云音乐")) {
+            org.junit.Assert.assertEquals("AM++ · " + name, LyricsSourceMenuPolicy.caption("ampp:" + tag))
+            org.junit.Assert.assertEquals("AM++", LyricsSourceMenuPolicy.provider("ampp:" + tag))
+            org.junit.Assert.assertEquals(name, LyricsSourceMenuPolicy.provider("desktop-lyrics:" + name))
+        }
+    }
+
     @Test fun disabledReplacementStillReportsTheActualHostCustomTtml() {
         val context = org.robolectric.RuntimeEnvironment.getApplication()
         val xml = "<tt><body><p begin=\"1s\" end=\"2s\">歌词</p></body></tt>"

@@ -61,7 +61,7 @@ internal object SettingsGlassMaterial {
     fun mark(view: View, kind: SettingsGlassKind, accent: Boolean = false, filled: Boolean = false) {
         styles[view] = SettingsGlassStyle(kind, accent, filled)
     }
-    fun style(view: View) = styles[view]
+    fun style(view: View) = styles[view]?.takeUnless { view is SettingsSegmentedControl && view.nativeOnly }
 }
 
 internal data class SettingsGlassBounds(val view: View, val style: SettingsGlassStyle,

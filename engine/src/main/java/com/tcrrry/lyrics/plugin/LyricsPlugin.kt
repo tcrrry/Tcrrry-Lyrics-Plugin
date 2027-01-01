@@ -19,6 +19,10 @@ class LyricsPlugin : AmppPlugin() {
     private val currentSong=CurrentSongIdentityCache()
     private val settingsViews=java.util.Collections.newSetFromMap(java.util.WeakHashMap<View,Boolean>())
     private val dialogs=java.util.Collections.newSetFromMap(java.util.WeakHashMap<android.app.Dialog,Boolean>())
+    private var standaloneLyrics: StandaloneLyricsViewBridge? = null
+    private var standaloneMenu: StandaloneLyricsMenuBridge? = null
+    private var standaloneOutput: dev.kifranei.ampp.media.StandaloneAudioOutputBridge? = null
+    private var autoLyricsCache: AutoLyricsCache? = null
     override fun onLoad(context: PluginContext) {
         com.tcrrry.lyrics.sources.LyricsTraffic.reset()
         val host1629 = (context.hostVersionCode in setOf(1629L, 1631L) && context.hostVersionName == "7.1.0-beta") ||
@@ -39,6 +43,7 @@ class LyricsPlugin : AmppPlugin() {
         val build=TargetBuild(context.hostPackageName,context.hostVersionName,context.hostVersionCode)
         val resolver=IndexedTargetSymbolResolver(build,ApkTargetClassSource(context.application,context.hostClassLoader))
         val automatic=createAutoLyricsRuntime(context.application)
+        autoLyricsCache = automatic.cache
         (automatic.executor as? java.util.concurrent.ExecutorService)?.let { service -> context.onClose { service.shutdownNow() } }
         fun requireActive(label: String,result: TargetCapabilityInstall) {
             if(result !is TargetCapabilityInstall.Active) {
@@ -55,8 +60,18 @@ class LyricsPlugin : AmppPlugin() {
         CurrentLyricsSourceStatus.songChangeSubscriptionInstaller = { listener ->
             currentSong.addListener { cur -> listener(cur?.details) }
         }
+        PlayerContinuity.install(context, currentSong, automatic)
+        StandaloneActionSheetGuard.install(context)
+        StandalonePlayerMarginBridge.install(context)
         NativeLyricsSourceMenu.install(context.hostClassLoader,{currentSong.current()?.details?.appleMusicId},::openSettings,build)
+        val standalone = StandaloneLyricsViewBridge(currentSong, config).takeIf { it.install(context) }
+        standaloneLyrics = standalone
+        standaloneMenu = standalone?.let { bridge ->
+            StandaloneLyricsMenuBridge(currentSong, bridge, ::openSettings).takeIf { it.install(context) }
+        }
+        standaloneOutput = dev.kifranei.ampp.media.StandaloneAudioOutputBridge().takeIf { it.install(context) }
         val lyricKt = PluginLyricKtBridge(currentSong, config).takeIf { it.install() }?.also {
+            it.standaloneBridge = standalone
             it.reconcileSong = identityTarget::reconcile
             it.fragmentSongId = identityTarget::fragmentItemId
         }
@@ -102,11 +117,29 @@ class LyricsPlugin : AmppPlugin() {
         MoreToolsCoordinator.start()
         ReleaseUpdates.start(runtime.application)
         Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
+            val app = runtime.application
+            runCatching { configuration.settings() }
+            runCatching {
+                com.tcrrry.lyrics.engine.lyrics.LyricsPreference.lyricsReplacementEnabled(app)
+                com.tcrrry.lyrics.engine.lyrics.LyricsPreference.highlightBrightness(app)
+                com.tcrrry.lyrics.engine.lyrics.LyricsPreference.baseBrightness(app)
+                com.tcrrry.lyrics.engine.lyrics.LyricsPreference.auxiliaryBrightness(app)
+                com.tcrrry.lyrics.engine.lyrics.LyricsPreference.rubyPronunciation(app)
+                com.tcrrry.lyrics.engine.lyrics.LyricsPreference.sourceOrder(app)
+            }
+            runCatching { autoLyricsCache?.cachedIds() }
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
-            prewarmSettingsGlassContext(runtime.application)
-        }, "tcrrry-glass-prewarm").apply { isDaemon = true }.start()
+            prewarmSettingsGlassContext(app)
+        }, "tcrrry-startup-prewarm").apply { isDaemon = true }.start()
     }
     override fun onStop() {
+        StandalonePlayerMarginBridge.close()
+        StandaloneActionSheetGuard.close()
+        autoLyricsCache = null
+        standaloneOutput?.close(); standaloneOutput = null
+        standaloneMenu?.close(); standaloneMenu = null
+        standaloneLyrics?.close(); standaloneLyrics = null
         ListenTogetherLyricsChatPane.close()
         ListenTogetherChatOverlay.close()
         com.tcrrry.lyrics.engine.metadata.MediaTitleTranslationHook.close()
@@ -159,6 +192,8 @@ class LyricsPlugin : AmppPlugin() {
         refresh();settingsViews.add(body);return body
     }
     private fun openSettings(activity:Activity) {
+        dialogs.removeAll { !it.isShowing }
+        if (dialogs.isNotEmpty()) return
         val dialog=TcrrryLyricsSettingsUi.mainDialog(activity,render(activity))
         dialogs.add(dialog);dialog.setOnDismissListener { dialogs.remove(dialog) };dialog.show()
     }

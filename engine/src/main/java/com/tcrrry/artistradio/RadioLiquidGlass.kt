@@ -177,6 +177,12 @@ internal object RadioHostLiquidControls {
             "float", "float", "boolean", f3, "boolean", f3, "kotlin.jvm.functions.Function4",
             composer, "int", "int", "int", "int",
         )
+    internal val tabs176 = tabsBase.take(9) +
+        listOf(
+            "float", "boolean", "float", f3, f0, "kotlin.jvm.functions.Function2", f0,
+            "float", "float", "boolean", "com.kyant.backdrop.MaterialSampler", f0, f3,
+            "kotlin.jvm.functions.Function4", composer, "int", "int", "int", "int",
+        )
     internal val tabLegacy = listOf(
         "androidx.compose.foundation.layout.RowScope", f0,
         "androidx.compose.ui.Modifier", f3, composer, "int", "int",
@@ -190,6 +196,7 @@ internal object RadioHostLiquidControls {
         "LiquidBottomTab" to tabLegacy,
     )
     internal val tabsSignatures: List<Pair<String, List<String>>> = listOf(
+        "LiquidBottomTabs-gSoOK5k" to tabs176,
         "LiquidBottomTabs-gSoOK5k" to tabs172,
         "LiquidBottomTabs-_qkcEIo" to tabs171,
         "LiquidBottomTabs-zD62xY4" to tabs1024,
@@ -240,7 +247,8 @@ internal fun RadioHostLiquidBottomTabs(
     content: @Composable RowScope.(idleAccentIndex: Int?) -> Unit,
 ) {
     val method = RadioHostLiquidControls.tabs
-    if (method.parameterCount == RadioHostLiquidControls.tabs172.size) {
+    if (method.parameterCount == RadioHostLiquidControls.tabs176.size) {
+        val is176 = method.parameterTypes[20] != Boolean::class.javaPrimitiveType
         method.invoke(
             null,
             selectedTabIndex,
@@ -263,7 +271,7 @@ internal fun RadioHostLiquidBottomTabs(
             1f,
             false,
             null,
-            false,
+            if (is176) null else false,
             refractionContent,
             content,
             currentComposer,

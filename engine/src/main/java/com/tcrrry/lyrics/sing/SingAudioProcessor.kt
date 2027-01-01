@@ -135,11 +135,48 @@ class SingAudioProcessor {
             aiEngine?.onClockResyncNeeded = value
         }
 
+    @Volatile private var exitRequested = false
+    @Volatile private var exiting = false
+    @Volatile var onStalled: (() -> Unit)? = null
+
+    @Synchronized fun stopAfterDrain() {
+        if (isEnabled && aiEngine?.active == true && sourceFrames > outputFramesWritten) {
+            exitRequested = true
+        } else isEnabled = false
+    }
+
+    // Called only from existing PCM callbacks. Never block the UI waiting for inference.
+    private fun prepareExit(engine: SingSeparationEngine) {
+        if (exiting || !isEnabled || !engine.active) return
+        if (!exitRequested && !engine.inferenceExpired()) return
+        val timedOut = !exitRequested
+        onEndOfStream()
+        engine.startExit()
+        exiting = true
+        exitRequested = false
+        if (timedOut) onStalled?.invoke()
+    }
+
+    private fun drainBeforeInput(engine:SingSeparationEngine,rate:Int,encoding:Int,allocator:OutputBufferAllocator):Boolean {
+        prepareExit(engine)
+        if (!exiting) return false
+        if (drainPendingDirect(rate,2,encoding,allocator)) return true
+        isEnded() // completes the transition to bypass once the resampler has drained
+        allocator.allocate(0).apply { clear(); flip() }
+        return true
+    }
+
     @Volatile
     @set:Synchronized
     var isEnabled: Boolean = false
         set(value) {
             val was = field
+            if (value && exiting) {
+                aiEngine?.deactivate()
+                resetResampling()
+            }
+            exitRequested = false
+            exiting = false
             field = value
             if (value && !was) {
                 burstBackoffUntilMs = 0L
@@ -228,12 +265,7 @@ class SingAudioProcessor {
             backpressureCount,
             engine.resetCount
         )
-        val effSuffix = if (engine.effectiveQualityMode != engine.qualityMode) {
-            " · 已自适应降档(${engine.effectiveQualityMode.label})"
-        } else {
-            ""
-        }
-        val status = "$base · 实际 ${engine.effectiveQualityMode.label} · ${engine.purityMode.label}$effSuffix"
+        val status = "$base · 实际 ${engine.qualityStatus} · ${engine.purityMode.label}"
         return if (err.isNotBlank()) "$status · 异常: $err" else status
     }
 
@@ -257,7 +289,7 @@ class SingAudioProcessor {
             underrunCount = engine.underrunFallbackCount,
             backpressureCount = backpressureCount,
             resetCount = engine.resetCount,
-            effectiveQualityLabel = engine.effectiveQualityMode.label,
+            effectiveQualityLabel = engine.qualityStatus,
             purityLabel = engine.purityMode.label,
             pathLabel = activePathLabel,
             providerShort = activeProviderShort,
@@ -425,7 +457,10 @@ class SingAudioProcessor {
         val startA: Float
         val endA: Float
         if (smoothRamp) {
-            val alpha = SingStemMixer.smoothingAlpha(framesModel, targetRate)
+            // Larger fader jumps take a little longer; small adjustments retain the original response.
+            val delta = maxOf(kotlin.math.abs(targetV-smoothedVocal),kotlin.math.abs(targetA-smoothedAccompaniment))
+            val tau = SingStemMixer.DEFAULT_GAIN_RAMP_TAU_SEC + .045f * ((delta-.15f)/.85f).coerceIn(0f,1f)
+            val alpha = SingStemMixer.smoothingAlpha(framesModel, targetRate, tau)
             startV = smoothedVocal
             endV = startV + alpha * (targetV - startV)
             startA = smoothedAccompaniment
@@ -501,6 +536,7 @@ class SingAudioProcessor {
                 out.flip()
                 return
             }
+            if (drainBeforeInput(engine, sampleRate, encoding, allocator)) return
             if (!engine.active) {
                 engine.activate()
                 resetResampling()
@@ -581,6 +617,7 @@ class SingAudioProcessor {
         allocator: OutputBufferAllocator
     ): Boolean {
         val engine = aiEngine ?: return false
+        prepareExit(engine)
         if (!isEnabled || !engine.active || !engine.isEndOfStream) return false
         if (channelCount != 2 || !PcmOutput.isSupportedEncoding(encoding)) return false
         if (engine.availableVocalFrames > 0L && sourceFrames <= outputFramesWritten) {
@@ -633,6 +670,8 @@ class SingAudioProcessor {
                 passThrough(processorObj, inputBuffer)
                 return
             }
+            if ((exitRequested || exiting || engine.inferenceExpired()) &&
+                drainBeforeInput(engine,sampleRate,encoding,allocatorForHostProcessor(processorObj))) return
             if (!engine.active) {
                 engine.activate()
                 resetResampling()
@@ -699,6 +738,7 @@ class SingAudioProcessor {
 
     @Synchronized
     fun reset() {
+        if (exitRequested || exiting) isEnabled = false
         burstBackoffUntilMs = 0L
         aiEngine?.reset()
         resetResampling()
@@ -727,7 +767,10 @@ class SingAudioProcessor {
     fun isEnded(): Boolean {
         val engine = aiEngine ?: return true
         if (!isEnabled || !engine.active) return true
-        return engine.isEnded() && (upResampler == null || outputResamplerDrained)
+        prepareExit(engine)
+        val done = engine.isEnded() && (upResampler == null || outputResamplerDrained)
+        if (done && exiting) isEnabled = false
+        return done
     }
 
     fun maybeBurstDecode(rendererObj: Any) {
@@ -771,6 +814,7 @@ class SingAudioProcessor {
     @Synchronized
     fun drainPendingOutput(processorObj: Any): ByteBuffer? {
         val engine = aiEngine ?: return null
+        prepareExit(engine)
         if (!isEnabled || !engine.active || !engine.isEndOfStream) return null
         val inputFormat = try {
             findField(processorObj.javaClass, "inputAudioFormat").get(processorObj) ?: return null

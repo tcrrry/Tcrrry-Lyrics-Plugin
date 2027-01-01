@@ -551,7 +551,15 @@ internal class LyricInkView(
         voice.pronunciation.ifBlank { voice.tokens.map { it.pronunciation.trim() }.filter(String::isNotEmpty).joinToString(" ") }
     } else null
 
-    private fun pressInsetFor(width: Int): Int = if (width > 2 * rowPressInsetPx) rowPressInsetPx else 0
+    private fun pressInsetFor(width: Int): Int {
+        val minContentInsetDp = listOfNotNull(typography.leftContentInsetDp, typography.rightContentInsetDp).minOrNull()
+        val effectiveInset = if (minContentInsetDp != null) {
+            minOf(rowPressInsetPx, dp((minContentInsetDp - 4f).coerceAtLeast(4f)).roundToInt())
+        } else {
+            rowPressInsetPx
+        }
+        return if (width > 2 * effectiveInset) effectiveInset else 0
+    }
 
     private fun hiddenBackgroundSlide(): Float = if (backgroundAbove) 80f else -80f
 
@@ -1053,10 +1061,20 @@ internal class LyricInkView(
         return count
     }
 
+    internal var glowThresholds = GlowThresholds()
+        set(value) {
+            if (field == value) return
+            field = value
+            if (line != null && isWord) {
+                invalidateLayout()
+                forceLayout()
+            }
+        }
+
     private fun wordGroups(tokens: List<LyricToken>, groupIndices: IntArray): Array<Emphasis?> {
         val result = arrayOfNulls<Emphasis>(tokens.size)
         val iterator = charBreaks
-        val lastWord = tokens.lastOrNull { it.text.isNotBlank() }?.text.orEmpty()
+        val terminal = AmllWordMotion.terminalToken(tokens)
         var index = 0
         while (index < tokens.size) {
             val first = index
@@ -1066,10 +1084,13 @@ internal class LyricInkView(
             val text = buildString { for (i in first..last) append(tokens[i].text.trim()) }
             val start = (first..last).minOf { tokens[it].begin }
             val end = (first..last).maxOf { tokens[it].end }
+            val tail = terminal in first..last
+            val threshold = if (tail) glowThresholds.tail else glowThresholds.body ?: continue
+            if (!text.any { it.isLetterOrDigit() }) continue
             val emphasized = (first..last).any { i ->
                 val word = tokens[i]
-                AmllWordMotion.shouldEmphasizeChunk(word.text, word.end - word.begin, word.pronunciation.isNotBlank())
-            } || (!AmllWordMotion.isAmllCjk(text) && AmllWordMotion.shouldEmphasize(text, end - start))
+                AmllWordMotion.shouldEmphasizeChunk(word.text, word.end - word.begin, word.pronunciation.isNotBlank(), threshold)
+            } || (!AmllWordMotion.isAmllCjk(text) && AmllWordMotion.shouldEmphasize(text, end - start, threshold))
             if (!emphasized) continue
             var count = 0
             for (i in first..last) {
@@ -1078,7 +1099,7 @@ internal class LyricInkView(
             }
             val rubyCount = (first..last).sumOf { i -> tokens[i].ruby.sumOf { it.text.length } }
             val timing = AmllWordMotion.emphasisTiming(start, end, lineStartMs = 0L,
-                characterCount = count, rubyCharCount = rubyCount, lastWord = lastWord in text)
+                characterCount = count, rubyCharCount = rubyCount, lastWord = tail, thresholdMs = threshold)
             val group = Emphasis(timing, count)
             for (i in first..last) result[i] = group
         }
@@ -1465,7 +1486,7 @@ internal class LyricInkView(
                 .roundToInt().coerceAtLeast(1)
         } else usable
         val x = if (duetRightAligned == true) width - rightInset - available else leftInset
-        val rowMargin = dp(KARAOKE_ROW_MARGIN_DP)
+        val rowMargin = minOf(dp(KARAOKE_ROW_MARGIN_DP), minOf(leftInset, rightInset))
         val frameLeft = x - (leftInset - rowMargin)
         val frameRight = x + available + (rightInset - rowMargin)
         var y = if (isStatic && model != null) 0f else dp(LyricMotion.karaokeRowTopPaddingDp)

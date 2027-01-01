@@ -141,7 +141,9 @@ object SingModelCatalog {
     val CURATED_MODEL_IDS: List<String> = listOf(
         "uvr_mdxnet_1",
         "uvr_mdxnet_kara_2",
-        "apple_sing"
+        "apple_sing",
+        "uvr_mdxnet_voc_ft",
+        "kim_vocal_2"
     )
 
     @JvmStatic
@@ -149,7 +151,7 @@ object SingModelCatalog {
         CURATED_MODEL_IDS.any { it.equals(modelId, ignoreCase = true) }
 
     /**
-     * Filters catalog models for the settings UI: always shows the 3 curated mainline models
+     * Filters catalog models for the settings UI: always shows the 5 curated mainline models
      * (in curated priority order, pinning 9703 first), plus any legacy model that is currently
      * selected or already has a local/reused file on disk.
      */

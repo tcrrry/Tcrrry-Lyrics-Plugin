@@ -1,11 +1,14 @@
 package com.tcrrry.lyrics.plugin
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioTrack
 import android.media.PlaybackParams
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -25,6 +28,7 @@ import dev.amenhancer.plugin.api.PluginContext
 import dev.amenhancer.plugin.api.PluginHook
 import dev.amenhancer.plugin.api.PluginRegistration
 import java.lang.ref.WeakReference
+import java.lang.reflect.Proxy
 import java.util.Locale
 import java.util.WeakHashMap
 import kotlin.math.abs
@@ -88,6 +92,22 @@ internal object LongPressPlaybackSpeed {
     private var activeRootRef: WeakReference<ViewGroup>? = null
     private var floatingPill: TextView? = null
     private var hidePillRunnable: Runnable? = null
+
+    // AM++ 1.7.6 standalone Compose player transport button support.
+    private val inStandaloneButtonIsFast = ThreadLocal<Boolean?>()
+    private val standaloneInteractionsLock = Any()
+    private val standaloneInteractionIsFast = WeakHashMap<Any, Boolean>()
+    private var standalonePressedIsFast: Boolean? = null
+    private var standaloneLongPressTriggered = false
+    private var standaloneSuppressClickUntilMs = 0L
+    private var lastResumedActivityRef: WeakReference<Activity>? = null
+    private var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
+
+    private val standaloneLongPressRunnable = Runnable {
+        if (!runtimeEnabled) return@Runnable
+        val isFast = standalonePressedIsFast ?: return@Runnable
+        triggerStandaloneLongPress(isFast)
+    }
 
     private val longPressRunnable = Runnable {
         val view = activeViewRef?.get() ?: return@Runnable
@@ -247,6 +267,236 @@ internal object LongPressPlaybackSpeed {
                     }
                 }))
             }.onFailure { context.log("LongPressPlaybackSpeed: touch dispatch hook failed", it) }
+
+            installStandaloneComposeHooks(context)
+        }
+    }
+
+    private fun installStandaloneComposeHooks(context: PluginContext) {
+        val loader = context.javaClass.classLoader ?: return
+        val componentsKt = runCatching { loader.loadClass("dev.amenhancer.player.PlayerComponentsKt") }.getOrNull() ?: return
+        val buttonMethod = componentsKt.declaredMethods.firstOrNull { method ->
+            method.name.startsWith("Button") &&
+                method.parameterTypes.size >= 5 &&
+                method.parameterTypes[1].name.endsWith("ModuleText")
+        } ?: return
+        val pressKt = runCatching {
+            loader.loadClass("androidx.compose.foundation.interaction.PressInteractionKt")
+        }.getOrNull() ?: return
+        val collectPressed = pressKt.declaredMethods.firstOrNull {
+            it.name == "collectIsPressedAsState" && it.parameterTypes.size >= 1
+        } ?: return
+        val interactionImpl = runCatching {
+            loader.loadClass("androidx.compose.foundation.interaction.MutableInteractionSourceImpl")
+        }.getOrNull() ?: return
+        val emitMethod = interactionImpl.declaredMethods.firstOrNull {
+            it.name == "emit" && it.parameterTypes.size == 2
+        } ?: return
+        val tryEmitMethod = interactionImpl.declaredMethods.firstOrNull {
+            it.name == "tryEmit" && it.parameterTypes.size == 1
+        }
+        val pressClass = runCatching {
+            loader.loadClass("androidx.compose.foundation.interaction.PressInteraction\$Press")
+        }.getOrNull() ?: return
+        val releaseClass = runCatching {
+            loader.loadClass("androidx.compose.foundation.interaction.PressInteraction\$Release")
+        }.getOrNull() ?: return
+        val cancelClass = runCatching {
+            loader.loadClass("androidx.compose.foundation.interaction.PressInteraction\$Cancel")
+        }.getOrNull() ?: return
+        val sessionClass = runCatching {
+            loader.loadClass("dev.amenhancer.module.hook.StandalonePlayerSession")
+        }.getOrNull()
+        val sessionNext = runCatching { sessionClass?.getMethod("next") }.getOrNull()
+        val sessionPrev = runCatching { sessionClass?.getMethod("previous") }.getOrNull()
+
+        val app = context.application
+        if (lifecycleCallbacks == null) {
+            val cb = object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(a: Activity, s: Bundle?) { lastResumedActivityRef = WeakReference(a) }
+                override fun onActivityStarted(a: Activity) { lastResumedActivityRef = WeakReference(a) }
+                override fun onActivityResumed(a: Activity) { lastResumedActivityRef = WeakReference(a) }
+                override fun onActivityPaused(a: Activity) = Unit
+                override fun onActivityStopped(a: Activity) = Unit
+                override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(a: Activity) {
+                    if (lastResumedActivityRef?.get() === a) lastResumedActivityRef = null
+                }
+            }
+            lifecycleCallbacks = cb
+            runCatching { app.registerActivityLifecycleCallbacks(cb) }
+        }
+
+        // Also capture active Activity on user touch so hot-enabling mid-session still shows the speed pill.
+        runCatching {
+            val onUserInteraction = Activity::class.java.getMethod("onUserInteraction")
+            hookRegistrations.add(context.hooks.hook(onUserInteraction, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    val act = call.receiver as? Activity ?: return
+                    if (lastResumedActivityRef?.get() !== act) {
+                        lastResumedActivityRef = WeakReference(act)
+                    }
+                }
+            }))
+        }
+
+        fun dispatchInteraction(source: Any?, interaction: Any?) {
+            if (!runtimeEnabled || source == null || interaction == null) return
+            val isFast = synchronized(standaloneInteractionsLock) { standaloneInteractionIsFast[source] } ?: return
+            val pressed = when {
+                pressClass.isInstance(interaction) -> true
+                releaseClass.isInstance(interaction) || cancelClass.isInstance(interaction) -> false
+                else -> return
+            }
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                handleStandalonePressState(isFast, pressed)
+            } else {
+                mainHandler.post { handleStandalonePressState(isFast, pressed) }
+            }
+        }
+
+        runCatching {
+            // 1. Tag Button(PLAYER_NEXT / PLAYER_PREVIOUS) regardless of current runtimeEnabled so
+            //    toggling the switch ON later immediately recognizes already-composed transport buttons.
+            hookRegistrations.add(context.hooks.hook(buttonMethod, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    val label = call.arguments.getOrNull(1) as? Enum<*> ?: return
+                    val isFast = when (label.name) {
+                        "PLAYER_NEXT" -> true
+                        "PLAYER_PREVIOUS" -> false
+                        else -> return
+                    }
+                    inStandaloneButtonIsFast.set(isFast)
+                }
+
+                override fun after(call: PluginCall) {
+                    inStandaloneButtonIsFast.remove()
+                }
+            }))
+
+            // 2. Capture the exact MutableInteractionSource bound to Next / Previous buttons.
+            hookRegistrations.add(context.hooks.hook(collectPressed, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    val isFast = inStandaloneButtonIsFast.get() ?: return
+                    val source = call.arguments.firstOrNull() ?: return
+                    synchronized(standaloneInteractionsLock) {
+                        standaloneInteractionIsFast[source] = isFast
+                    }
+                }
+            }))
+
+            // 3. Observe PressInteraction.Press / Release / Cancel directly on MutableInteractionSourceImpl
+            //    so press events fire synchronously on touch without depending on Compose recomposition.
+            val interactionHook = object : PluginHook {
+                override fun before(call: PluginCall) {
+                    dispatchInteraction(call.receiver, call.arguments.firstOrNull())
+                }
+            }
+            hookRegistrations.add(context.hooks.hook(emitMethod, false, interactionHook))
+            if (tryEmitMethod != null) {
+                hookRegistrations.add(context.hooks.hook(tryEmitMethod, false, interactionHook))
+            }
+
+            // 4. Swallow StandalonePlayerSession.next() / previous() on release after a long press.
+            if (sessionNext != null) {
+                hookRegistrations.add(context.hooks.hook(sessionNext, false, object : PluginHook {
+                    override fun before(call: PluginCall) {
+                        if (runtimeEnabled && consumeStandaloneClickIfLongPressed(isFast = true)) {
+                            call.returnResult(null)
+                        }
+                    }
+                }))
+            }
+            if (sessionPrev != null) {
+                hookRegistrations.add(context.hooks.hook(sessionPrev, false, object : PluginHook {
+                    override fun before(call: PluginCall) {
+                        if (runtimeEnabled && consumeStandaloneClickIfLongPressed(isFast = false)) {
+                            call.returnResult(null)
+                        }
+                    }
+                }))
+            }
+
+            context.log("LongPressPlaybackSpeed: standalone compose hooks active", null)
+        }.onFailure { context.log("LongPressPlaybackSpeed: standalone compose hook failed", it) }
+    }
+
+    internal fun handleStandalonePressState(isFast: Boolean, pressed: Boolean) {
+        if (!runtimeEnabled) return
+        if (pressed) {
+            if (standalonePressedIsFast == isFast) return
+            mainHandler.removeCallbacks(standaloneLongPressRunnable)
+            standalonePressedIsFast = isFast
+            standaloneLongPressTriggered = false
+            activeIsFast = isFast
+            mainHandler.postDelayed(standaloneLongPressRunnable, LONG_PRESS_DELAY_MS)
+        } else {
+            if (standalonePressedIsFast != isFast) return
+            mainHandler.removeCallbacks(standaloneLongPressRunnable)
+            standalonePressedIsFast = null
+            if (standaloneLongPressTriggered) {
+                finishStandaloneLongPressRelease()
+            }
+        }
+    }
+
+    internal fun consumeStandaloneClickIfLongPressed(isFast: Boolean): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (standaloneLongPressTriggered && activeIsFast == isFast) {
+            mainHandler.removeCallbacks(standaloneLongPressRunnable)
+            standalonePressedIsFast = null
+            finishStandaloneLongPressRelease()
+            return true
+        }
+        return now <= standaloneSuppressClickUntilMs
+    }
+
+    private fun finishStandaloneLongPressRelease() {
+        standaloneLongPressTriggered = false
+        standaloneSuppressClickUntilMs = SystemClock.uptimeMillis() + 300L
+        if (cachedConfig.holdMode) {
+            applySpeedToAudioTracks(1.0f, keepPitch = true)
+            fadeOutPill(delayMs = 150L)
+        }
+    }
+
+    private fun triggerStandaloneLongPress(isFast: Boolean) {
+        standaloneLongPressTriggered = true
+        activeIsFast = isFast
+        val decor = lastResumedActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }?.window?.decorView
+        runCatching { decor?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+
+        val cfg = cachedConfig
+        val targetSpeed = if (isFast) cfg.fastSpeed else cfg.slowSpeed
+        if (cfg.holdMode) {
+            lockedModeSpeed = null
+            val applied = applySpeedToAudioTracks(targetSpeed, cfg.keepPitch)
+            val label = if (applied == null) {
+                "当前输出通道不支持倍速"
+            } else if (isFast) {
+                "⏩ ${formatSpeed(applied)} 倍速中"
+            } else {
+                "⏪ ${formatSpeed(applied)} 慢放中"
+            }
+            if (decor != null) {
+                showPill(decor, label, autoHideMs = if (applied != null) null else 1500L)
+            }
+        } else {
+            val alreadyLocked = lockedModeSpeed?.let { abs(it - targetSpeed) < 0.01f } == true
+            if (alreadyLocked) {
+                lockedModeSpeed = null
+                applySpeedToAudioTracks(1.0f, keepPitch = true)
+                if (decor != null) showPill(decor, "已恢复 1.0x 原速", autoHideMs = 1400L)
+            } else {
+                val applied = applySpeedToAudioTracks(targetSpeed, cfg.keepPitch)
+                if (applied != null) {
+                    lockedModeSpeed = applied
+                    val dir = if (isFast) "⏩" else "⏪"
+                    if (decor != null) showPill(decor, "$dir 已锁定 ${formatSpeed(applied)}（再次长按恢复）", autoHideMs = 1800L)
+                } else if (decor != null) {
+                    showPill(decor, "当前输出通道不支持倍速", autoHideMs = 1500L)
+                }
+            }
         }
     }
 
@@ -288,6 +538,7 @@ internal object LongPressPlaybackSpeed {
 
     private fun cancelPendingTrigger() {
         mainHandler.removeCallbacks(longPressRunnable)
+        mainHandler.removeCallbacks(standaloneLongPressRunnable)
     }
 
     private fun triggerLongPress(view: View) {
@@ -484,6 +735,17 @@ internal object LongPressPlaybackSpeed {
         cancelPendingTrigger()
         lockedModeSpeed = null
         longPressTriggered = false
+        standalonePressedIsFast = null
+        standaloneLongPressTriggered = false
+        standaloneSuppressClickUntilMs = 0L
+        inStandaloneButtonIsFast.remove()
+        synchronized(standaloneInteractionsLock) { standaloneInteractionIsFast.clear() }
+        val app = runtimeContext?.application
+        lifecycleCallbacks?.let { cb ->
+            if (app != null) runCatching { app.unregisterActivityLifecycleCallbacks(cb) }
+        }
+        lifecycleCallbacks = null
+        lastResumedActivityRef = null
         if (abs(currentAppliedSpeed - 1.0f) > 0.005f) {
             runCatching { applySpeedToAudioTracks(1.0f, keepPitch = true) }
         }

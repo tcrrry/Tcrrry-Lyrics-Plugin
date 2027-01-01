@@ -10,11 +10,15 @@ internal data class TtmlAuxiliaryOrigins(val translation: Set<String> = emptySet
     fun detail(): String = (translation.mapNotNull { when (it) {
         "native" -> "原生译文"; "author" -> "AM-Lyrics 译文"; "custom" -> "自带译文"; "source" -> "来源自带译文"; "offline" -> "机翻译文"; "api" -> "API 译文"
         "ampp:amll-ttml-db" -> "AMLL TTML 库 译文"; "ampp:lunabeat-ttml-hub" -> "Lunabeat 译文"
+        "ampp:qq-music" -> "AM++ · QQ音乐 译文"
+        "ampp:netease-music" -> "AM++ · 网易云音乐 译文"
         AuxiliarySourcePreference.AMPP -> "AM++ 译文"
         "QQ音乐", "网易云音乐", "酷狗音乐" -> "$it 译文"; else -> null
     } } + pronunciation.mapNotNull { when (it) {
         "native" -> "原生发音"; "author" -> "AM-Lyrics 发音"; "custom" -> "自带发音"; "source" -> "来源自带发音"; "dictionary" -> "离线注音"
         "ampp:amll-ttml-db" -> "AMLL TTML 库 发音"; "ampp:lunabeat-ttml-hub" -> "Lunabeat 发音"
+        "ampp:qq-music" -> "AM++ · QQ音乐 发音"
+        "ampp:netease-music" -> "AM++ · 网易云音乐 发音"
         AuxiliarySourcePreference.AMPP -> "AM++ 发音"
         "QQ音乐", "网易云音乐", "酷狗音乐" -> "$it 发音"; else -> null
     } }).joinToString(" · ")

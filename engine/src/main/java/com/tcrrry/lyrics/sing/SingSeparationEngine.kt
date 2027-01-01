@@ -626,6 +626,11 @@ class SingSeparationEngine internal constructor(
     // STFT worker buffers
     private val chunkInPcm = FloatArray(CHUNK_SAMPLES * 2)
     private val chunkStftTensor = FloatArray(StftEngine.MAX_TENSOR_SIZE)
+    private val hybrid = SingHybrid()
+    @Volatile private var passStartNs = 0L
+    @Volatile private var passGeneration = -1L
+    private var exitStart = -1L
+    private var exitEnd = -1L
     private val chunkVocalTensor = FloatArray(StftEngine.MAX_TENSOR_SIZE)
     private val chunkVocalPcm = FloatArray(CHUNK_SAMPLES * 2)
     private val chunkCenterPcm = FloatArray(CHUNK_SAMPLES * 2)
@@ -732,10 +737,10 @@ class SingSeparationEngine internal constructor(
         set(value) {
             val changed = field != value
             if (!changed) return
-            field = value
-            effectiveQualityMode = initialEffectiveQualityMode()
-            if (active) {
-                reset()
+            lock.withLock {
+                field = value
+                // Do not invalidate PCM already accepted by the current playback session.
+                if (!active || inWriteFrames == 0L) effectiveQualityMode = initialEffectiveQualityMode()
             }
         }
 
@@ -756,7 +761,17 @@ class SingSeparationEngine internal constructor(
         }
     }
 
+    @Volatile private var sessionQuality = SingConfig.QualityMode.STANDARD
+    val qualityStatus: String get() = when {
+        active && sessionQuality != qualityMode -> "${effectiveQualityMode.label} · 待切换"
+        effectiveQualityMode != qualityMode -> "${effectiveQualityMode.label} · 已降档"
+        else -> effectiveQualityMode.label
+    }
     private fun initialEffectiveQualityMode(): SingConfig.QualityMode {
+        sessionQuality = qualityMode
+        if (qualityMode == SingConfig.QualityMode.HYBRID) {
+            return if (isTimeDomain || isVr3Band) SingConfig.QualityMode.STANDARD else qualityMode
+        }
         return if (!isTimeDomain &&
             !isVr3Band &&
             currentBackend.numBins >= 3072 &&
@@ -815,7 +830,7 @@ class SingSeparationEngine internal constructor(
 
     private fun hopFor(mode: SingConfig.QualityMode): Int = when (mode) {
         SingConfig.QualityMode.STANDARD -> HOP_SAMPLES
-        SingConfig.QualityMode.HIGH -> HIGH_HOP_SAMPLES
+        SingConfig.QualityMode.HYBRID, SingConfig.QualityMode.HIGH -> HIGH_HOP_SAMPLES
         SingConfig.QualityMode.ULTRA -> ULTRA_HOP_SAMPLES
     }
 
@@ -910,6 +925,7 @@ class SingSeparationEngine internal constructor(
         lock.withLock {
             if (running && !active) {
                 active = true
+                exitStart = -1L
                 seekGeneration.incrementAndGet()
                 isBufferingInitialChunk = true
                 primingFirstVocalAtMs = 0L
@@ -936,6 +952,26 @@ class SingSeparationEngine internal constructor(
                 pacingCond.signalAll()
             }
         }
+    }
+
+    fun inferenceExpired():Boolean {
+        val started = passStartNs
+        return started != 0L && passGeneration == seekGeneration.get() &&
+            System.nanoTime() - started > 4_000_000_000L
+    }
+
+    // Cancel unpublished work. Preserve the unread input ring until it reaches the sink.
+    fun startExit() = lock.withLock {
+        if (!active || exitStart >= 0) return@withLock
+        seekGeneration.incrementAndGet()
+        exitStart = vocalReadFrames
+        exitEnd = minOf(vocalWriteFrames, inWriteFrames, exitStart + modelSampleRate * 12L / 100)
+        inProcessedFrames = inWriteFrames
+        vocalWriteFrames = inWriteFrames
+        endOfStreamSignaled = true
+        isBufferingInitialChunk = false
+        workCond.signalAll()
+        pacingCond.signalAll()
     }
 
     fun deactivate() {
@@ -1116,7 +1152,7 @@ class SingSeparationEngine internal constructor(
             val rampGains = toBlend > 1 &&
                 (kotlin.math.abs(vEnd - vStart) > 1e-6f || kotlin.math.abs(aEnd - aStart) > 1e-6f)
             val invSpan = if (rampGains) 1.0f / (toBlend - 1).toFloat() else 0.0f
-            val purityModeSnap = purityMode
+            val purityModeSnap = purityMode.let { if (it == SingConfig.PurityMode.GENTLE) SingConfig.PurityMode.OFF else it }
             val staticPurityAmt = if (purityModeSnap != SingConfig.PurityMode.OFF && !rampGains) {
                 SingVocalPurityFilter.purityAmount(vEnd, aEnd)
             } else {
@@ -1131,6 +1167,12 @@ class SingSeparationEngine internal constructor(
                     val idx = ((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt()
                     val inL = inRing[idx]
                     val inR = inRing[idx + 1]
+                    if (exitStart >= 0 && rp >= exitEnd) {
+                        outSamples[i*2] = inL
+                        outSamples[i*2+1] = inR
+                        rp++
+                        continue
+                    }
                     val stemL = vocalRing[idx]
                     val stemR = vocalRing[idx + 1]
                     val curV = if (rampGains) vStart + (vEnd - vStart) * (i * invSpan) else vEnd
@@ -1181,7 +1223,11 @@ class SingSeparationEngine internal constructor(
                             inR, stemR, isInst, hasCenter, centerR, curV, curA
                         )
                     }
-                    if (i < recoverLen) {
+                    if (exitStart >= 0) {
+                        val mix = (rp-exitStart+1).toFloat() / (exitEnd-exitStart).coerceAtLeast(1L)
+                        outSamples[i*2] = blendedL + (inL-blendedL)*mix
+                        outSamples[i*2+1] = blendedR + (inR-blendedR)*mix
+                    } else if (i < recoverLen) {
                         val ramp = (i + 1).toFloat() / recoverLen.toFloat()
                         outSamples[i * 2] = (1.0f - ramp) * inL + ramp * blendedL
                         outSamples[i * 2 + 1] = (1.0f - ramp) * inR + ramp * blendedR
@@ -1244,6 +1290,7 @@ class SingSeparationEngine internal constructor(
 
     fun reset() {
         lock.withLock {
+            exitStart = -1L
             seekGeneration.incrementAndGet()
             inWriteFrames = 0L
             inProcessedFrames = 0L
@@ -1591,14 +1638,35 @@ class SingSeparationEngine internal constructor(
             val bins = backend.numBins.coerceIn(1, StftEngine.MAX_N_BINS)
             dspBridge.stftForward(chunkInPcm, chunkStftTensor, bins)
             if (myGen != seekGeneration.get()) return
+            passGeneration = myGen
+            passStartNs = inferStartNs
             backend.run(chunkStftTensor, chunkVocalTensor)
+            var skipHybrid = false
+            if (runMode == SingConfig.QualityMode.HYBRID && myGen == seekGeneration.get()) {
+                val now = System.nanoTime()
+                val hopMs = HIGH_HOP_SAMPLES * 1000L / modelSampleRate
+                skipHybrid = !SingHybrid.withinBudget((now-inferStartNs)/1_000_000L, hopMs)
+                if (!skipHybrid) {
+                    passStartNs = now
+                    try {
+                        if (!hybrid.secondPass(backend,chunkStftTensor,chunkVocalTensor,
+                                4*bins*StftEngine.N_FRAMES) { !running || !active || myGen != seekGeneration.get() }) return
+                    } catch (e: Exception) {
+                        skipHybrid = true
+                        lastWorkerError = "双极性推理失败，保留首轮 · ${e.javaClass.simpleName}"
+                    }
+                }
+            }
+            passStartNs = 0L
             if (myGen != seekGeneration.get()) return
             val activePurityMode = purityMode
             if (!isInstrumental && activePurityMode != SingConfig.PurityMode.OFF) {
                 val spectralStrength = SingVocalPurityFilter.purityAmount(vocalGainHint, accompanimentGainHint)
                 if (spectralStrength > 0.05f) {
                     val fftSize = backend.modelSpec.fftSize.takeIf { it > 0 } ?: StftEngine.N_FFT
-                    spectralPurityDsp.applyInPlace(
+                    if (activePurityMode == SingConfig.PurityMode.GENTLE) {
+                        SingHybrid.gentle(chunkStftTensor,chunkVocalTensor,bins * StftEngine.N_FRAMES,spectralStrength)
+                    } else spectralPurityDsp.applyInPlace(
                         mixTensor = chunkStftTensor,
                         vocalTensor = chunkVocalTensor,
                         bins = bins,
@@ -1650,8 +1718,12 @@ class SingSeparationEngine internal constructor(
                         val repeatedSlow = lastSlowGeneration == myGen && lastSlowHop == hop
                         lastSlowGeneration = if (evalInferMs > budgetMs) myGen else Long.MIN_VALUE
                         lastSlowHop = hop
-                        if (evalInferMs >= hopMs || (evalInferMs > budgetMs && repeatedSlow)) {
+                        if (skipHybrid || evalInferMs >= hopMs || (evalInferMs > budgetMs && repeatedSlow)) {
                             when (runMode) {
+                                SingConfig.QualityMode.HYBRID -> {
+                                    effectiveQualityMode = SingConfig.QualityMode.HIGH
+                                    logInfo("Hybrid -> HIGH (infer=${evalInferMs}ms)")
+                                }
                                 SingConfig.QualityMode.ULTRA -> {
                                     effectiveQualityMode = SingConfig.QualityMode.HIGH
                                     logInfo("Auto-downgraded STFT quality ULTRA -> HIGH (infer=${evalInferMs}ms, budget=${budgetMs}ms)")
@@ -1692,6 +1764,7 @@ class SingSeparationEngine internal constructor(
             }
             logError("STFT separation error: ${t.message}", t)
         } finally {
+            passStartNs = 0L
             processingLock.unlock()
         }
         paceWorker(myGen, (ECO_TARGET_CUSHION_FRAMES + CROSSFADE_SAMPLES).toLong())

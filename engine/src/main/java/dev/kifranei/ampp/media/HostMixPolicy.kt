@@ -19,6 +19,11 @@ internal data class HostMixOptions(
 )
 
 internal object HostMixPolicy {
+    internal const val MIN_HOST_PLAN_LENGTH = 0.6
+    internal const val MAX_HOST_PLAN_LENGTH = 60.0
+    internal const val MIN_HOST_TEMPO_RATE = 0.80
+    internal const val MAX_HOST_TEMPO_RATE = 1.25
+
     data class Plan(val out: Double, val into: Double, val length: Double, val a: Double, val b: Double)
     data class Grid(val beats: List<Double>, val bars: List<Double>, val bpm: Double?,
                     val db: List<Double> = emptyList(), val step: Double = 0.0, val cachedDb: Double? = null)
@@ -99,10 +104,13 @@ internal object HostMixPolicy {
     fun tune(o: HostMixOptions, p: Plan, end: Double, next: Double, a: Grid, b: Grid,
              x: Feature? = null, y: Feature? = null, left: Voice? = null, right: Voice? = null): Plan {
         if (!o.enabled || !end.isFinite() || !next.isFinite() || minOf(end, next) < 4 ||
-            p.length !in 3.0..32.0 || p.out !in 0.0..end || p.into !in 0.0..next ||
-            p.a !in .94..1.06 || p.b !in .94..1.06) return p
+            p.length !in MIN_HOST_PLAN_LENGTH..MAX_HOST_PLAN_LENGTH ||
+            p.out !in 0.0..end || p.into !in 0.0..next ||
+            p.a !in MIN_HOST_TEMPO_RATE..MAX_HOST_TEMPO_RATE ||
+            p.b !in MIN_HOST_TEMPO_RATE..MAX_HOST_TEMPO_RATE) return p
         val score = fit(a,b,if (o.cache) x else null,if (o.cache) y else null)
         if (!o.manual) return natural(o,p,end,next,a,b,score,left,right)
+        if (p.length < 3.0) return p
         val sensitivity = o.sensitivity.coerceIn(0,100) / 100.0
         val confidence = sensitivity * (.35 + .65 * score)
         val match = confidence >= .45 && maxOf(abs(p.a-1),abs(p.b-1)) <= o.tempo.coerceIn(0,5) / 100.0 + 1e-8
@@ -158,8 +166,10 @@ internal object HostMixPolicy {
     fun decide(o: HostMixOptions, p: Plan, end: Double, next: Double, a: Grid, b: Grid,
                x: Feature? = null, y: Feature? = null, left: Voice? = null, right: Voice? = null): Decision {
         if (!o.enabled || !end.isFinite() || !next.isFinite() || minOf(end,next) < 4 ||
-            p.length !in 3.0..32.0 || p.out !in 0.0..end || p.into !in 0.0..next ||
-            p.a !in .94..1.06 || p.b !in .94..1.06) return Decision(p,"保留原版计划")
+            p.length !in MIN_HOST_PLAN_LENGTH..MAX_HOST_PLAN_LENGTH ||
+            p.out !in 0.0..end || p.into !in 0.0..next ||
+            p.a !in MIN_HOST_TEMPO_RATE..MAX_HOST_TEMPO_RATE ||
+            p.b !in MIN_HOST_TEMPO_RATE..MAX_HOST_TEMPO_RATE) return Decision(p,"保留原版计划")
         if (o.manual) {
             val t = tune(o,p,end,next,a,b,x,y,left,right)
             val limited = o.vocals && ((left != null && left.last in 0.1..end && end-left.last <= t.length+.31) ||

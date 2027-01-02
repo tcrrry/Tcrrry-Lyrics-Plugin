@@ -4,9 +4,9 @@
   "id": "com.tcrrry.lyrics",
   "name": "Tcrrry 歌词增强",
   "author": "Tcrrry",
-  "versionName": "1.5.4",
-  "versionCode": 256,
+  "versionName": "1.5.5",
+  "versionCode": 266,
   "entryClass": "com.tcrrry.lyrics.plugin.LyricsPlugin",
   "minAndroidApi": 31,
-  "description": "AM++ 1.7.6 正式版全面适配：恢复独立播放器歌词渲染、液态玻璃控件、人声分离交互与保真/混合模式、智能混音增强（含 Core 27 混音配对与特征库）、辉光灵敏度与句尾触发、左右间距调节及曲目预加载。"
+  "description": "整合 XExcent 音质增强（人声分离与 USB 独占增强／智能独占、播放页详细音频信息与独立版自动避让）；修复人声分离与手动拖动进度条歌词同步、已缓存歌词重播重复匹配翻译、AM++ 宿主逐字/逐行显示偏差、AutoMix 双轨过渡中断及独立播放器人声按钮共享显隐。"
 }

@@ -745,6 +745,12 @@ open class NativeLyricsView @JvmOverloads constructor(
         receivePosition(positionMs, playing, discontinuity)
     }
 
+    /** True while an external or tap seek preview is pending confirmation. */
+    val isPreviewingSeek: Boolean get() = seekPreview != null
+
+    /** True when the active seek preview targets [positionMs]. */
+    fun hasSeekPreviewFor(positionMs: Long): Boolean = seekPreview == positionMs.coerceAtLeast(0L)
+
     /** Previews an external seek or scrub without causing a click callback. */
     fun previewSeek(positionMs: Long) {
         if (timeline == null || document?.timing == "None") return

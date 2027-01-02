@@ -154,6 +154,12 @@ internal class PluginLyricKtBridge(
             }
         }
         registration.onClose(glow::close)
+        val singClockSub = com.tcrrry.lyrics.sing.SingClockSync.addResyncListener {
+            onMain {
+                if (!closed) sessions.values.toList().forEach { it.clockChanged(jump = true) }
+            }
+        }
+        registration.onClose(singClockSub::close)
         hook(lifecycle.method("createView"), after = { call ->
             val fragment = call.thisObject ?: return@hook
             val root = call.result as? View ?: return@hook

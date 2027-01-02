@@ -44,10 +44,10 @@ internal object SingCoordinator {
             },
             onForceDisablePersist = {
                 persistEnabled(app, false)
+                runCatching { StandaloneSingBridge.close() }
                 PluginDiagnosticLog.record("Sing 自动关闭：检测到 AudioEnhancer 已开启人声分离")
             }
         )
-        StandaloneSingBridge.install(context)
     }
 
     @Synchronized
@@ -59,6 +59,7 @@ internal object SingCoordinator {
         if (!isModuleEnabled(app)) return
         if (ExternalSingConflictGuard.isAudioEnhancerSingEnabled(ctx.dataDirectory)) {
             persistEnabled(app, false)
+            runCatching { StandaloneSingBridge.close() }
             controller.markAutoDisabledByConflict(showToastNotice = true)
             PluginDiagnosticLog.record("Sing 启动检查：AudioEnhancer 人声分离已启用，自动关闭本插件人声分离")
             return
@@ -69,6 +70,7 @@ internal object SingCoordinator {
             false
         }
         if (started) {
+            StandaloneSingBridge.install(ctx)
             PluginDiagnosticLog.record("Sing 人声分离模块已启动")
         }
     }
@@ -127,12 +129,15 @@ internal object SingCoordinator {
             }
             if (!started) {
                 persistEnabled(context, false)
+                runCatching { StandaloneSingBridge.close() }
                 false to SingController.CONFLICT_MESSAGE
             } else {
+                StandaloneSingBridge.install(ctx)
                 PluginDiagnosticLog.record("Sing 模块已手动开启")
                 true to "人声分离已启用（支持双击原生麦克风打开混音浮窗 / 上下拖动调节）"
             }
         } else {
+            runCatching { StandaloneSingBridge.close() }
             controller.stop()
             PluginDiagnosticLog.record("Sing 模块已手动关闭")
             true to "人声分离已关闭"

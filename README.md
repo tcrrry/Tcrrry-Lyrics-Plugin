@@ -1,17 +1,24 @@
 # Tcrrry 歌词增强
 
-当前正式版 **1.5.4**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.6（兼容 1.7.5）／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
+当前正式版 **1.5.5**，基于 **AM++ SDK v2** 构建，适配 **AM++ 1.7.6（兼容 1.7.5）／Apple Music 7.1.0（1635）**（无法导入旧版 SDK v1 的 AM++ 宿主；需要一体完整包请前往 [AMPP-Lyrics](https://github.com/tcrrry/AMPP-Lyrics)）。
 
-[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.4.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.4/Tcrrry-Lyrics-Plugin-1.5.4.zip)
+[![下载歌词插件 ZIP](docs/images/downloads/plugin-zip-1.5.5.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.5.5/Tcrrry-Lyrics-Plugin-1.5.5.zip)
 [![下载翻译插件 ZIP](docs/images/downloads/translation-zip.svg)](https://github.com/tcrrry/Tcrrry-Lyrics-Plugin/releases/download/plugin-v1.4.2/Tcrrry-Translation-Plugin-1.0.1.zip)
 
-[1.5.4 发布说明](docs/RELEASE-1.5.4.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
+[1.5.5 发布说明](docs/RELEASE-1.5.5.md) · [安装说明](docs/INSTALL.md) · [翻译扩展](docs/TRANSLATION-EXTENSION.md) · [完整安装包](https://github.com/tcrrry/AMPP-Lyrics)
 
 只需要歌词功能，导入歌词 ZIP 即可。需要离线机器翻译，再导入并启用翻译 ZIP；两个文件都在 AM++ 插件管理器导入，**无需安装翻译 APK**。中文模型内置，其他语言按需下载；下载语言包需要开启代理，下载完成后可离线使用。
 
 ## 一起听
 
 在 Apple Music 1626、1629、1631 或 1635 的 **歌词设置 → 更多工具 → 一起听** 里建房。同一 Wi-Fi 或热点选「局域网」。异地可选「免费中继」和朋友交换口令，双方都有公网 IPv6 时可选「IPv6直连」。已有服务地址时可选「服务器」。详细用法与部署步骤见 [一起听开房与部署指南](server/README.md)。
+
+## 1.5.5 更新
+
+- **XExcent 音质增强插件（移植）整合**：原「人声分离」入口升级为「XExcent 音质增强插件（移植）」，内置「人声分离」与「USB 独占增强（含智能独占）」双子页；播放页音质详情支持查看详细音频与独占输出信息并一键实时开关 USB 独占（无需切歌立即生效）；优化后台切应用缓冲以缓解短暂音频停顿，并支持与独立版 XExcent 插件按功能自动避让。
+- **歌词同步与手动拖动进度条修复**：修复独立播放器开启人声分离或 USB 独占后的歌词延迟与切页才对齐问题；补齐 `previewSeek` / `cancelSeekPreview` / `confirmSeek` 桥接，修复手动拖动进度条（含暂停向后拖动）后歌词不同步。
+- **已缓存歌词翻译固定与宿主状态修正**：宿主补全完成后按当前策略持久化落盘，重播及元数据刷新时直接复用缓存（兼容「突出发音」主歌词置换模式），消除原生无译文覆写、30 秒误过期与反复联网重匹配；修复 AM++ 宿主源逐字／逐行／无时间轴展示不一致。
+- **AM++ AutoMix 双轨护栏与独立人声按钮共享显隐**：新增 `AutoMixDualDeckGuard` 解决独占/分离激活时 AutoMix `0.93s` 中断与末尾音频重复，完善混音历史状态记录；独立播放器歌词页人声分离按钮修复首曲显示并与左侧工具栏共享原生显隐及拖动收起跟随。
 
 ## 1.5.4 更新
 

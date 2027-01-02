@@ -163,4 +163,48 @@ class LyricsCachePolicyTest {
         LyricsPreference.updateSourceOrder(application, listOf("网易云音乐", LyricsSourceMenuPolicy.NATIVE, LyricsSourceMenuPolicy.AUTHOR, "QQ音乐", "LRCLIB"))
         assertNull(cache.read(42L))
     }
+
+    @Test fun hostEnrichedCachePersistsValidatesPolicyAndMatchesHostLyrics() {
+        val application = RuntimeEnvironment.getApplication()
+        val cache = createAutoLyricsRuntime(application).cache
+        val rawWord = """<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word"><body><div><p begin="1s" end="3s" itunes:key="L1"><span begin="1s" end="2s">君の</span><span begin="2s" end="3s">声</span></p></div></body></tt>"""
+        val rawLine = rawWord.replace("itunes:timing=\"Word\"", "itunes:timing=\"Line\"").replace(Regex("</?span[^>]*>"), "")
+        val enrichedComplete = AutoLyricsCachePolicy.stampEnrichmentComplete(
+            requireNotNull(TtmlSubtitleTrack.attach(rawWord, mapOf(0 to "你的声音"))),
+            true,
+        )
+        val enrichedIncomplete = AutoLyricsCachePolicy.stampEnrichmentComplete(rawWord, false)
+
+        // Incomplete host enrichment must never overwrite disk cache.
+        assertFalse(cache.writeHostEnriched(1816511632L, "ampp:am-native", enrichedIncomplete))
+        assertNull(cache.readValidForCurrentPolicy(1816511632L))
+
+        // Completed host enrichment persists without an active readForRequest ThreadLocal.
+        assertTrue(cache.writeHostEnriched(1816511632L, "ampp:am-native", enrichedComplete))
+        val restored = requireNotNull(cache.readValidForCurrentPolicy(1816511632L))
+        assertEquals("ampp:am-native", AutoLyricsCachePolicy.readSource(restored))
+        assertTrue(AutoLyricsCachePolicy.isEnrichmentExplicitlyComplete(restored))
+        assertTrue(cache.matchesCurrentPolicy(1816511632L, restored))
+        assertTrue(AutoLyricsCachePolicy.sameHostSource("APPLE_NATIVE", "ampp:am-native"))
+        assertTrue(AutoLyricsCachePolicy.matchesHostLyrics(restored, rawWord))
+        assertFalse(AutoLyricsCachePolicy.matchesHostLyrics(restored, rawLine))
+        assertFalse(AutoLyricsCachePolicy.matchesHostLyrics(restored, rawWord.replace("君の", "別の")))
+        assertEquals(mapOf(0 to "你的声音"), TtmlSubtitleTrack.subtitleValues(restored))
+
+        // Primary pronunciation mode swaps main text with pronunciation and keeps originals in transliterations.
+        val withPron = requireNotNull(TtmlSubtitleTrack.attachPronunciation(enrichedComplete, mapOf(0 to "kimi no koe")))
+        val primaryRendered = NativeLyricsPhoneticPresentation.render(withPron, primary = true, smoothShortUnits = false)
+        assertTrue(AutoLyricsCachePolicy.matchesHostLyrics(primaryRendered, rawWord))
+
+        // Untranslated ampp:am-native cannot overwrite a richer APPLE_NATIVE cached document.
+        val appleTranslated = AutoLyricsCachePolicy.stampSource(enrichedComplete, "APPLE_NATIVE")
+        val amppUntranslated = AutoLyricsCachePolicy.stampSource(enrichedIncomplete, "ampp:am-native")
+        assertTrue(AutoLyricsCachePolicy.keepTranslatedDocument(appleTranslated, amppUntranslated))
+
+        // Changing translation settings immediately invalidates reuse.
+        application.pluginPreferences("supplement_translation", android.content.Context.MODE_PRIVATE)
+            .edit().putString("mode", "offline").apply()
+        assertNull(cache.readValidForCurrentPolicy(1816511632L))
+        assertFalse(cache.matchesCurrentPolicy(1816511632L, restored))
+    }
 }

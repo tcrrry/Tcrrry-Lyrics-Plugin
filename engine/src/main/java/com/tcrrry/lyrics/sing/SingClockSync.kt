@@ -21,6 +21,28 @@ object SingClockSync {
     @Volatile var isBuffering: Boolean = false
     @Volatile var bufferingOffsetUs: Long = 0L
     @Volatile var latencyOffsetUs: Long = 0L
+    private val resyncListeners = CopyOnWriteArrayList<Runnable>()
+    private val resyncSeqCounter = AtomicLong(0L)
+
+    @JvmStatic
+    val resyncSeq: Long
+        get() = resyncSeqCounter.get()
+
+    @JvmStatic
+    fun addResyncListener(listener: Runnable): AutoCloseable {
+        resyncListeners.add(listener)
+        return AutoCloseable { resyncListeners.remove(listener) }
+    }
+
+    @JvmStatic
+    fun notifyClockResync() {
+        resyncSeqCounter.incrementAndGet()
+        for (listener in resyncListeners) {
+            try {
+                listener.run()
+            } catch (_: Throwable) {}
+        }
+    }
 
     @JvmStatic
     fun reset() {

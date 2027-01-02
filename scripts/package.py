@@ -29,6 +29,12 @@ plugin = out/f'Tcrrry-Lyrics-Plugin-{version}.zip'
 with zipfile.ZipFile(plugin,'w',zipfile.ZIP_DEFLATED) as package:
     package.write(ROOT/'plugin.json','plugin.json')
     package.writestr('code.jar',code.getvalue())
+    native_root = ROOT / 'lib' / 'native'
+    if native_root.is_dir():
+        for so_file in sorted(native_root.rglob('*.so')):
+            if so_file.is_file():
+                rel = so_file.relative_to(native_root).as_posix()
+                package.write(so_file, f'lib/{rel}')
     for asset in sorted((ROOT/'assets').rglob('*')):
         if asset.is_file(): package.write(asset, asset.relative_to(ROOT).as_posix())
     for name in ['README.md','THIRD_PARTY_NOTICES.md','LICENSE','docs/INSTALL.md','docs/VALIDATION.md']:

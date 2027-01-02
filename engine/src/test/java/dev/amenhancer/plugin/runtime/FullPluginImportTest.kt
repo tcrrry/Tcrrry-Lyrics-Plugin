@@ -23,7 +23,7 @@ class FullPluginImportTest {
         load(old, 252)
         store.setEnabled(id, true)
         val config = File(store.dataDirectory(id), "settings").apply { writeText("kept") }
-        load(current, 256)
+        load(current, 266)
         assertTrue(store.installed().single().enabled)
         assertEquals("kept", config.readText())
         load(old, 252)
@@ -41,7 +41,7 @@ class FullPluginImportTest {
         val id = "com.tcrrry.lyrics"
         val settings = File(store.dataDirectory(id), "settings").apply { writeText("kept") }
         install(trial)
-        assertEquals("1.5.4", store.installed().single().manifest.versionName)
+        assertEquals("1.5.5", store.installed().single().manifest.versionName)
         install(stable)
         assertEquals("1.5.3.1", store.installed().single().manifest.versionName)
         assertEquals("kept", settings.readText())

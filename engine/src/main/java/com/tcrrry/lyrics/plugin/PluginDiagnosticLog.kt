@@ -99,6 +99,8 @@ internal object PluginDiagnosticLog {
         pendingCount.set(0)
     }
 
+    @JvmStatic
+    @JvmOverloads
     fun record(message: String, error: Throwable? = null) {
         if (!attached || closed) return
         val clean = message.trim()

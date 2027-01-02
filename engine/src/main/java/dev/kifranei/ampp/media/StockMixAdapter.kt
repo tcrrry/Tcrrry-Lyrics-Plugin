@@ -105,7 +105,7 @@ internal class StockMixAdapter(loader: ClassLoader, scope: PluginScope) {
     }
     companion object {
         fun fits(w: Window, end: Double, next: Double, position: Long) =
-            w.duration in .60..32.0 && w.outgoingStart in 0.0..end && w.incomingStart in 0.0..next &&
+            w.duration in .60..60.0 && w.outgoingStart in 0.0..end && w.incomingStart in 0.0..next &&
             w.outgoingStart*1000 >= position+300 && w.outgoingStart+w.duration <= end+.001 &&
             w.incomingStart+w.duration <= next-.20
     }

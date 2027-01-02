@@ -1152,4 +1152,42 @@ class NativeLyricsViewTest {
             }
         }
     }
+
+    @Test
+    fun seekPreviewHelpersTrackPendingTargetAndNullFallbackConfirmsBackwardSeek() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val view = NativeLyricsView(host.get())
+            host.get().setContentView(view)
+            view.setSong(longSong(), 12_000L, playing = false)
+            view.layoutForTest()
+
+            org.junit.Assert.assertFalse(view.isPreviewingSeek)
+            org.junit.Assert.assertFalse(view.hasSeekPreviewFor(4_100L))
+
+            // Forward preview followed by a newer preview rejects the stale target receipt.
+            view.previewSeek(8_000L)
+            assertTrue(view.isPreviewingSeek)
+            assertTrue(view.hasSeekPreviewFor(8_000L))
+            view.previewSeek(4_100L)
+            assertTrue(view.hasSeekPreviewFor(4_100L))
+            view.confirmSeek(8_020L, playing = false, requestedPositionMs = 8_000L)
+            assertTrue("Stale receipt must not clear newer preview", view.isPreviewingSeek)
+
+            // Matching receipt clears preview and adopts the seek position.
+            view.confirmSeek(4_120L, playing = false, requestedPositionMs = 4_100L)
+            org.junit.Assert.assertFalse(view.isPreviewingSeek)
+            view.runSingleFrameForTest()
+            assertEquals(4_120L, view.currentPositionForTest())
+
+            // Even without a prior preview, null-fallback confirmation jumps backward while paused.
+            view.confirmSeek(1_200L, playing = false, requestedPositionMs = null)
+            view.runSingleFrameForTest()
+            assertEquals(1_200L, view.currentPositionForTest())
+        }
+    }
+
+    private fun NativeLyricsView.currentPositionForTest(): Long = javaClass
+        .getDeclaredField("position")
+        .apply { isAccessible = true }
+        .getLong(this)
 }

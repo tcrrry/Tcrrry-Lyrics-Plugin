@@ -331,4 +331,28 @@ class FallbackLyricsTranslationTest {
             CurrentLyricsSourceStatus.resetMatching(context, id)
         }
     }
+
+    @Test fun partialPlatformTranslationCompletedWithoutErrorDoesNotExpireAfterCooldown() {
+        val twoLineCandidate = AutoLyricsCandidate(
+            "ampp:am-native",
+            """<tt xmlns:itunes="urn:itunes" itunes:timing="Word"><body><div><p begin="1s" end="3s" itunes:key="L1"><span begin="1s" end="3s">君の声</span></p><p begin="4s" end="6s" itunes:key="L2"><span begin="4s" end="6s">夜の空</span></p></div></body></tt>""",
+        )
+        var calls = 0
+        var clock = 0L
+        val enrichment = FallbackLyricsTranslation(
+            context = context(),
+            platformLookup = { calls++; listOf(source) },
+            worker = direct,
+            now = { clock },
+        )
+        val first = enrichment.enrichWithTrack(track.appleMusicId, twoLineCandidate, track)
+        assertEquals(1, calls)
+        assertEquals("你的声音", TtmlSubtitleTrack.subtitleValues(first.ttml)[0])
+        assertTrue(AutoLyricsCachePolicy.isEnrichmentExplicitlyComplete(first.ttml))
+        // Even past the 30s error retry window, a clean completed partial match stays pinned.
+        clock = 60_000L
+        val second = enrichment.enrichWithTrack(track.appleMusicId, twoLineCandidate, track)
+        assertEquals(1, calls)
+        assertEquals("你的声音", TtmlSubtitleTrack.subtitleValues(second.ttml)[0])
+    }
 }

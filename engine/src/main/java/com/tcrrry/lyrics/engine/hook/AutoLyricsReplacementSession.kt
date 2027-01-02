@@ -149,6 +149,35 @@ internal fun createAutoLyricsRuntime(
         override fun hasEntry(appleMusicId: Long): Boolean =
             LyricsCacheStorage.limitMb(application) > 0 && diskCache.hasEntry(appleMusicId)
 
+        override fun matchesCurrentPolicy(appleMusicId: Long, ttml: String): Boolean {
+            if (appleMusicId <= 0L || LyricsCacheStorage.limitMb(application) == 0) return false
+            return cachePolicy(appleMusicId).accepts(ttml)
+        }
+
+        override fun readValidForCurrentPolicy(appleMusicId: Long): String? {
+            if (appleMusicId <= 0L || LyricsCacheStorage.limitMb(application) == 0) return null
+            val policy = cachePolicy(appleMusicId)
+            val cached = diskCache.peek(appleMusicId) ?: return null
+            return cached.takeIf(policy::accepts)
+        }
+
+        override fun writeHostEnriched(appleMusicId: Long, source: String, ttml: String): Boolean {
+            if (appleMusicId <= 0L || LyricsCacheStorage.limitMb(application) == 0) return false
+            if (!TtmlInputPolicy.isAcceptable(ttml)) return false
+            if (AutoLyricsCachePolicy.isEnrichmentIncomplete(ttml)) return false
+            val epoch = LyricsCacheStorage.epoch
+            val policy = cachePolicy(appleMusicId)
+            val stamped = policy.stamp(AutoLyricsCachePolicy.stampSource(ttml, source))
+            if (epoch != LyricsCacheStorage.epoch || !cachePolicy(appleMusicId).matches(stamped)) return false
+            return LyricsCacheStorage.store(application, epoch) {
+                val previous = diskCache.peek(appleMusicId)
+                if (previous == stamped) return@store true
+                if (previous != null && policy.accepts(previous) &&
+                    AutoLyricsCachePolicy.keepTranslatedDocument(previous, stamped)) true
+                else diskCache.write(appleMusicId, stamped)
+            }
+        }
+
         override fun read(appleMusicId: Long) = readForRequest(appleMusicId, false)
 
         override fun finishRequest() { requests.remove() }
@@ -191,7 +220,9 @@ internal fun createAutoLyricsRuntime(
                         // A refresh may have published newer translations while we were reading.
                         if (diskCache.peek(appleMusicId) != cached) false else diskCache.write(appleMusicId, normalized)
                     }
-                    if (source in setOf("APPLE_NATIVE", CustomLyricsSources.AM_LYRICS) &&
+                    if ((source == "APPLE_NATIVE" || source == CustomLyricsSources.AM_LYRICS ||
+                            source?.startsWith("ampp:") == true) &&
+                        !AutoLyricsCachePolicy.isEnrichmentExplicitlyComplete(normalized) &&
                         TtmlSubtitleTrack.subtitleValues(normalized).isEmpty()) {
                         val enriched = fallbackTranslation.enrich(appleMusicId, AutoLyricsCandidate(source!!, normalized)).ttml
                         if (enriched != normalized) {
@@ -255,6 +286,9 @@ data class AutoLyricsCandidate(
 /** Persistent TTML cache. Only the inexpensive file-existence hint is used on the UI path. */
 interface AutoLyricsCache {
     fun hasEntry(appleMusicId: Long): Boolean = false
+    fun matchesCurrentPolicy(appleMusicId: Long, ttml: String): Boolean = false
+    fun readValidForCurrentPolicy(appleMusicId: Long): String? = null
+    fun writeHostEnriched(appleMusicId: Long, source: String, ttml: String): Boolean = false
     fun read(appleMusicId: Long): String?
     fun readForRequest(appleMusicId: Long, refreshing: Boolean): String? = read(appleMusicId)
     fun finishRequest() {}

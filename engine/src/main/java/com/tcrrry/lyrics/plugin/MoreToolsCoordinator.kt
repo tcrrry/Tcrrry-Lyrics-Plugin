@@ -68,6 +68,7 @@ internal object MoreToolsCoordinator {
     private var sleepTimer: HardenedSleepTimer? = null
     private var toolsClaim: PluginRegistration? = null
     private var activityResultHook: PluginRegistration? = null
+    private var autoMixDualDeckGuard: PluginRegistration? = null
     private var executor: ExecutorService? = null
     private var hostPlaylistToolsSupported = false
 
@@ -81,7 +82,9 @@ internal object MoreToolsCoordinator {
         LongPressPlaybackSpeed.attach(context)
         QueueActionBridge.attach(context)
         com.tcrrry.lyrics.sing.SingCoordinator.attach(context)
+        com.tcrrry.audioenhancer.UsbExclusiveCoordinator.attach(context)
         AdvancedRadioCoordinator.attach(context)
+        autoMixDualDeckGuard = runCatching { dev.kifranei.ampp.media.AutoMixDualDeckGuard.install(context) }.getOrNull()
         installActivityResultHook(context)
 
         val host1626Supported = context.hostPackageName in setOf("com.apple.android.music", "com.tcrrry.ampplyrics.coexist") &&
@@ -241,11 +244,13 @@ internal object MoreToolsCoordinator {
         ListenTogetherChatOverlay.attach()
         com.tcrrry.lyrics.listentogether.ListenTogetherManager.start()
         com.tcrrry.lyrics.sing.SingCoordinator.start()
+        com.tcrrry.audioenhancer.UsbExclusiveCoordinator.start()
         AdvancedRadioCoordinator.start()
     }
 
     @Synchronized fun close() {
         runCatching { AdvancedRadioCoordinator.close() }
+        runCatching { com.tcrrry.audioenhancer.UsbExclusiveCoordinator.close() }
         runCatching { com.tcrrry.lyrics.sing.SingCoordinator.close() }
         runCatching { QueueActionBridge.close() }
         runCatching { ListenTogetherLyricsChatPane.close() }
@@ -256,6 +261,7 @@ internal object MoreToolsCoordinator {
         runCatching { coverFixer?.stop() }
         runCatching { toolsClaim?.close() }
         runCatching { activityResultHook?.close() }
+        runCatching { autoMixDualDeckGuard?.close() }
         KifraneiAppearanceBridge.close()
         executor?.shutdownNow()
 
@@ -267,6 +273,7 @@ internal object MoreToolsCoordinator {
         hostContract = null
         toolsClaim = null
         activityResultHook = null
+        autoMixDualDeckGuard = null
         executor = null
         runtime = null
         hostPlaylistToolsSupported = false

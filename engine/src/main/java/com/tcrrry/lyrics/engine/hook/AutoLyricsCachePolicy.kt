@@ -55,9 +55,49 @@ internal class AutoLyricsCachePolicy(qualityFirst: Boolean, smoothShortUnits: Bo
 
         private val body = Regex("(?is)<body\\b[^>]*>.*?</body\\s*>")
 
+        private fun canonicalSource(source: String?): String? = when (source) {
+            "APPLE_NATIVE", "ampp:am-native" -> "ampp:am-native"
+            else -> source?.takeIf(String::isNotBlank)
+        }
+
+        fun sameHostSource(a: String?, b: String?): Boolean {
+            val left = canonicalSource(a) ?: return false
+            return left == canonicalSource(b)
+        }
+
+        fun isEnrichmentExplicitlyComplete(ttml: String): Boolean =
+            enrichmentPattern.find(ttml.take(HEADER_SCAN_CHARS))?.groupValues?.get(1) == "true"
+
+        fun matchesHostLyrics(cached: String, rawHost: String): Boolean {
+            if (TtmlTimingPolicy.isExplicitlyUntimed(cached) != TtmlTimingPolicy.isExplicitlyUntimed(rawHost)) {
+                return false
+            }
+            val sameWordTiming = TtmlTimingPolicy.isWord(cached) == TtmlTimingPolicy.isWord(rawHost)
+            val rawBody = body.find(rawHost)?.value
+            if (sameWordTiming && rawBody != null && body.find(cached)?.value == rawBody) {
+                return true
+            }
+            val rawLines = TtmlSubtitleTrack.lines(rawHost)
+            if (rawLines.isEmpty()) return false
+            val cachedLines = TtmlSubtitleTrack.lines(cached)
+            if (cachedLines.size != rawLines.size) return false
+            if (sameWordTiming && cachedLines == rawLines) return true
+            val header = cached.take(HEADER_SCAN_CHARS)
+            val primaryPronunciation = "<!--native-phonetic-v2" in header ||
+                com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation.fromTtml(header)?.primaryPronunciation == true
+            if (!primaryPronunciation) return false
+            val cachedPron = TtmlSubtitleTrack.subtitleValues(cached, pronunciation = true)
+            fun compact(text: String): String = text.replace(Regex("\\s+"), "")
+            return rawLines.indices.all { index ->
+                val expected = compact(rawLines[index])
+                compact(cachedLines[index]) == expected ||
+                    cachedPron[index]?.let(::compact) == expected
+            }
+        }
+
         fun keepTranslatedDocument(previous: String, incoming: String): Boolean {
             val source = readSource(incoming) ?: return false
-            if (source != readSource(previous)) return false
+            if (!sameHostSource(source, readSource(previous))) return false
             val pending = isEnrichmentIncomplete(incoming) || !TranslationOutcomeCache.canReuse(incoming, true)
             if (!pending) return false
             val previousBody = body.find(previous)?.value ?: return false

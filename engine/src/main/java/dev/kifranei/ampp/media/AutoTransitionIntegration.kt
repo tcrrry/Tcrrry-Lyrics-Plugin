@@ -341,6 +341,7 @@ internal class AutoTransitionIntegration(
 
             // ---- 0) UI 注入：队列页 AutoMix 按钮 ----
             val uiScope = PluginScope()
+            uiScope.suspended = { hostMixActive }
             scope.onClose(uiScope::close)
             uiScope.activate()
             AutoTransitionUi.enabled = runtimeEnabled
@@ -742,6 +743,7 @@ internal class AutoTransitionIntegration(
                 val seqHook = object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled || !allowAlbumSequential()) return
+                        if (AutoMixDualDeckGuard.shouldBlockDualDeck()) return
                         param.result = false
                     }
                 }
@@ -1044,6 +1046,7 @@ internal class AutoTransitionIntegration(
             if (resetMethod != null) {
                 MediaRuntime.hookMethod(resetMethod, object : PluginMethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!runtimeEnabled && !crossfadeInProgress) return
                         val hasActive = crossfadeInProgress ||
                             AutoTransitionProgressBar.isTransitionActive() ||
                             coverRegional != null ||

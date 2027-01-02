@@ -16,13 +16,78 @@ internal object HostMixTuner {
         private set
     @Volatile var applied = false
         private set
-    private data class Record(val decision: HostMixPolicy.Decision, val started: Boolean)
+    private enum class RecordState { PLANNED, STARTED, COMPLETED, ABORTED, SKIPPED }
+    private data class Record(
+        val decision: HostMixPolicy.Decision,
+        val state: RecordState,
+        val detail: String = "",
+    )
     @Volatile private var recent: Record? = null
     @Volatile private var active: HostMixPolicy.Decision? = null
+
+    internal fun describeEventDetail(
+        detail: String?,
+        yieldReason: AutoMixDualDeckGuard.YieldReason = AutoMixDualDeckGuard.currentYieldReason(),
+    ): String {
+        val raw = detail?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        return when (raw) {
+            "clockStalled" -> if (yieldReason == AutoMixDualDeckGuard.YieldReason.USB_EXCLUSIVE) {
+                "音频时钟停滞·USB独占冲突"
+            } else {
+                "音频时钟停滞"
+            }
+            "followNotReady" -> "下一轨未就绪"
+            "preRollStalled" -> "预卷超时"
+            "leadEnded" -> "当前曲已播完"
+            "leadNotReady" -> "当前轨未就绪"
+            "latePositioned" -> "已过切入点"
+            "incomingMismatch" -> "切入点未对齐"
+            "lateInsufficient" -> "剩余时长不足"
+            "decksNotReady" -> "双轨缓冲未就绪"
+            "mediaBounds" -> "超出曲目边界"
+            "repeatOne" -> "单曲循环"
+            "sequential" -> when (yieldReason) {
+                AutoMixDualDeckGuard.YieldReason.USB_EXCLUSIVE -> "USB独占避让"
+                AutoMixDualDeckGuard.YieldReason.SING_SEPARATION -> "人声分离避让"
+                AutoMixDualDeckGuard.YieldReason.NONE -> "同专辑连续曲目"
+            }
+            "seek" -> "手动拖动"
+            "queueChanged" -> "播放队列变化"
+            "periodChanged" -> "音轨切换"
+            "disabled" -> "已关闭"
+            "repeatChanged" -> "循环模式变化"
+            "shuffleChanged" -> "随机模式变化"
+            "hostModeChanged" -> "宿主模式变化"
+            "videoTrack" -> "视频曲目"
+            "unsupportedPcmA", "unsupportedPcmB" -> "多声道/不支持PCM"
+            "core27Declined" -> "Core27无合适方案"
+            "unseekableA", "unseekableB" -> "音轨不可定位"
+            "singleRenderer" -> "仅单渲染器"
+            "hostUnavailable" -> "宿主不支持淡入淡出"
+            else -> raw
+        }
+    }
+
     fun summary(): String {
-        val r = recent ?: return "等待 AM++ 生成智能转场计划"
-        val state = if (r.started) "已触发" else "计划"
-        return "$state · ${r.decision.badge}\n${r.decision.reason}"
+        val yieldNote = AutoMixDualDeckGuard.shortLabel()
+        val r = recent
+        if (r == null) {
+            return if (yieldNote != null) {
+                "$yieldNote · 当前采用无缝连播"
+            } else {
+                "等待 AM++ 生成智能转场计划"
+            }
+        }
+        val state = when (r.state) {
+            RecordState.PLANNED -> "计划"
+            RecordState.STARTED -> "已触发"
+            RecordState.COMPLETED -> "已完成"
+            RecordState.ABORTED -> if (r.detail.isNotEmpty()) "已中断(${r.detail})" else "已中断"
+            RecordState.SKIPPED -> if (r.detail.isNotEmpty()) "已跳过(${r.detail})" else "已跳过"
+        }
+        val prefix = if (yieldNote != null) "[$yieldNote] " else ""
+        return "$prefix$state · ${r.decision.badge}\n${r.decision.reason}"
     }
     @Volatile private var history: HostMixHistory? = null
     @Volatile private var memory: MixMemory? = null
@@ -144,22 +209,72 @@ internal object HostMixTuner {
             history = log
             scope.onClose { log.close(); if (history === log) history = null }
             val pending = ArrayDeque<Pair<WeakReference<Any>,HostMixHistory.Entry>>()
+            val pairEntries = object : LinkedHashMap<Any, HostMixHistory.Entry>(16, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Any, HostMixHistory.Entry>?): Boolean = size > 16
+            }
             var playing: HostMixHistory.Entry? = null
             var playingId: Any? = null
             runCatching {
                 val playback = loader.loadClass("dev.amenhancer.module.hook.AutoMixPlayback")
                 val event = playback.declaredMethods.single { it.name == "event" && it.parameterCount == 5 }
                 val mix = event.parameterTypes[0].field("mix")
+                val candidateField = runCatching { event.parameterTypes[0].field("candidate") }.getOrNull()
+                val candidateDecisionField = runCatching {
+                    candidateField?.type?.field(if (link == null) "plan" else "decision")
+                }.getOrNull()
                 val selected = mix.type.field(if (link==null) "plan" else "decision")
                 val marker = if (link==null || stock!=null) null else selected.type.field("pluginWindow")
+                fun resolvePendingEntry(selectedObject: Any?): HostMixHistory.Entry? {
+                    if (selectedObject == null) return null
+                    val key = if (marker == null) selectedObject else marker.get(selectedObject) ?: return null
+                    return synchronized(pending) {
+                        pending.lastOrNull { it.first.get() === key }?.second
+                    }
+                }
                 MediaRuntime.observeMethod(event, object : PluginMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        when (param.args[2]) {
-                            "abort", "complete" -> if (playingId == param.args[1]) {
-                                if (param.args[2]=="complete") playing?.let { e ->
+                        val eventName = param.args[2] as? String ?: return
+                        val pairId = param.args[1]
+                        val detail = param.args.getOrNull(3) as? String
+                        when (eventName) {
+                            "planReady" -> {
+                                if (pairId == null || candidateField == null || candidateDecisionField == null) return
+                                val candObj = candidateField.get(param.args[0]) ?: return
+                                val candDecision = candidateDecisionField.get(candObj) ?: return
+                                val matched = resolvePendingEntry(candDecision) ?: return
+                                synchronized(pairEntries) { pairEntries[pairId] = matched }
+                            }
+                            "skip" -> {
+                                if (pairId == null) return
+                                val matched = synchronized(pairEntries) { pairEntries.remove(pairId) } ?: return
+                                if (matched.started >= 0L) return
+                                val reason = describeEventDetail(detail)
+                                val label = if (reason.isNotEmpty()) "跳过($reason)" else "跳过"
+                                log.update(matched, label)
+                                if (recent?.decision == matched.decision && recent?.state == RecordState.PLANNED) {
+                                    recent = Record(matched.decision, RecordState.SKIPPED, reason)
+                                }
+                            }
+                            "abort", "complete" -> if (playingId == pairId) {
+                                val done = eventName == "complete"
+                                val reason = if (done) "" else describeEventDetail(detail)
+                                if (done) playing?.let { e ->
                                     e.ticket?.let { store?.completed(it,e.decision) }
                                 }
-                                playing?.let { log.update(it,if (param.args[2] == "complete") "完成" else "中断") }
+                                val statusText = when {
+                                    done -> "完成"
+                                    reason.isNotEmpty() -> "中断($reason)"
+                                    else -> "中断"
+                                }
+                                playing?.let { e ->
+                                    log.update(e, statusText)
+                                    recent = Record(
+                                        e.decision,
+                                        if (done) RecordState.COMPLETED else RecordState.ABORTED,
+                                        reason,
+                                    )
+                                }
+                                if (pairId != null) synchronized(pairEntries) { pairEntries.remove(pairId) }
                                 active = null
                                 playing = null
                                 playingId = null
@@ -171,18 +286,18 @@ internal object HostMixTuner {
                                 val entry = synchronized(pending) {
                                     pending.lastOrNull { it.first.get() === key }?.second
                                 } ?: run {
-                                    if (link!=null || param.args[3] == "smart") return
+                                    if (link!=null || detail == "smart") return
                                     val planNow = Plan(fields[0].getDouble(key),fields[1].getDouble(key),
                                         fields[2].getDouble(key),fields[3].getDouble(key),fields[4].getDouble(key))
                                     val fallback = HostMixPolicy.Decision(planNow,"宿主兜底或未关联计划")
                                     HostMixHistory.Entry(fallback,"宿主 · ${fallback.badge} · ${fallback.reason}")
                                 }
-                                playingId = param.args[1]
+                                playingId = pairId
                                 playing = entry
                                 log.update(entry,"开始")
                                 val decision = entry.decision
                                 active = decision
-                                recent = Record(decision,true)
+                                recent = Record(decision, RecordState.STARTED)
                             }
                         }
                     }
@@ -279,10 +394,10 @@ internal object HostMixTuner {
                     val entry = HostMixHistory.Entry(decision,line+suffix,lookup?.ticket)
                     log.update(entry,"计划")
                     synchronized(pending) {
-                        if (pending.size >= 6) pending.removeFirst()
+                        if (pending.size >= 16) pending.removeFirst()
                         pending.addLast(WeakReference(key) to entry)
                     }
-                    recent = Record(decision,false)
+                    recent = Record(decision, RecordState.PLANNED)
                     if (key !== base) param.result = key
                     applied = true
                 }

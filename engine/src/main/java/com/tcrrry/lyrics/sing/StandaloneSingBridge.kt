@@ -62,6 +62,11 @@ internal object StandaloneSingBridge {
     @Volatile private var lastToggleUptimeMs: Long = 0L
     @Volatile private var refreshPlayersFn: (() -> Unit)? = null
 
+    private fun isActiveForTcrrrySing(): Boolean {
+        val controller = SingCoordinator.controller() ?: return false
+        return controller.isModuleEnabledNow() && !SingCoordinator.isAudioEnhancerConflictActive()
+    }
+
     fun isHandlingHostCommand(): Boolean =
         inStandaloneCommand.get() == true ||
             SystemClock.uptimeMillis() < suppressLocalControllerUntilUptimeMs
@@ -149,9 +154,13 @@ internal object StandaloneSingBridge {
             //    MediaBrowser.extras from snapping the slider back after dragging.
             registrations += context.hooks.hook(stateMethod, false, object : PluginHook {
                 override fun after(call: PluginCall) {
-                    if (call.throwable != null || call.result == null) return
+                    if (call.throwable != null) return
+                    if (call.result == null && !StandaloneSingVisibility.allowMissingState(
+                            call.arguments.getOrNull(0) as? android.os.Bundle,
+                            call.arguments.getOrNull(2) != false,
+                        )) return
                     val controller = SingCoordinator.controller() ?: return
-                    if (!controller.isModuleEnabledNow()) return
+                    if (!isActiveForTcrrrySing()) return
                     val enabled = controller.isSeparationActiveNow()
                     val now = SystemClock.uptimeMillis()
                     val exactLevel = lastConfirmedSliderLevel?.takeIf { now - lastSliderSentUptimeMs <= 1500L }
@@ -166,7 +175,7 @@ internal object StandaloneSingBridge {
             registrations += context.hooks.hook(setEnabledMethod, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     val controller = SingCoordinator.controller() ?: return
-                    if (!controller.isModuleEnabledNow()) return
+                    if (!isActiveForTcrrrySing()) return
                     val wantEnable = (call.arguments.getOrNull(1) as? Boolean) ?: return
                     inStandaloneCommand.set(true)
                     com.tcrrry.lyrics.sources.LyricsTraffic.mic.incrementAndGet()
@@ -204,7 +213,7 @@ internal object StandaloneSingBridge {
             registrations += context.hooks.hook(setLevelMethod, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     val controller = SingCoordinator.controller() ?: return
-                    if (!controller.isModuleEnabledNow()) return
+                    if (!isActiveForTcrrrySing()) return
                     val raw = (call.arguments.getOrNull(1) as? Number)?.toFloat() ?: return
                     if (!raw.isFinite()) return
                     val bounded = raw.coerceIn(STANDALONE_MIN_LEVEL, 1f)
@@ -227,8 +236,14 @@ internal object StandaloneSingBridge {
             // 4. Tap reliability hooks on PlayerSingControl / PlayerSingGesture & scoped getTapTimeout.
             installGestureTapHooks(context, loader, playbackVocalGetEnabled)
 
+            runCatching {
+                registrations += StandaloneSingVisibility.install(context, loader) {
+                    installed && isActiveForTcrrrySing()
+                }
+            }.onFailure { context.log("当前 AM++ 不支持歌词工具栏共享显隐，保留原生逻辑", it) }
             installed = true
             context.onClose(::close)
+            refreshPlayersFn?.invoke()
             context.log("AM++ 独立播放器人声分离按键与滑块桥已接入", null)
             true
         }.onFailure {
@@ -266,7 +281,7 @@ internal object StandaloneSingBridge {
             val tapTimeoutMethod = ViewConfiguration::class.java.getMethod("getTapTimeout")
             registrations += context.hooks.hook(tapTimeoutMethod, false, object : PluginHook {
                 override fun before(call: PluginCall) {
-                    if ((inPlayerSingControlDepth.get() ?: 0) > 0) {
+                    if ((inPlayerSingControlDepth.get() ?: 0) > 0 && isActiveForTcrrrySing()) {
                         call.returnResult(STANDALONE_HOLD_TIMEOUT_MS)
                     }
                 }
@@ -275,8 +290,10 @@ internal object StandaloneSingBridge {
 
         registrations += context.hooks.hook(controlMethod, false, object : PluginHook {
             override fun before(call: PluginCall) {
+                if (!isActiveForTcrrrySing()) return
                 val depth = inPlayerSingControlDepth.get() ?: 0
                 inPlayerSingControlDepth.set(depth + 1)
+                if (StandaloneSingVisibility.disablePassiveInput(call.arguments)) return
                 val vocal = call.arguments.getOrNull(0)
                 val gesture = call.arguments.getOrNull(1) ?: return
                 val onToggle = call.arguments.getOrNull(10) ?: return
@@ -291,7 +308,9 @@ internal object StandaloneSingBridge {
             }
 
             override fun after(call: PluginCall) {
-                val next = (inPlayerSingControlDepth.get() ?: 1) - 1
+                val cur = inPlayerSingControlDepth.get() ?: 0
+                if (cur <= 0) return
+                val next = cur - 1
                 if (next <= 0) {
                     inPlayerSingControlDepth.remove()
                 } else {
@@ -302,6 +321,7 @@ internal object StandaloneSingBridge {
 
         registrations += context.hooks.hook(pressMethod, false, object : PluginHook {
             override fun before(call: PluginCall) {
+                if (!isActiveForTcrrrySing()) return
                 val gesture = call.receiver ?: return
                 synchronized(gestureTrackers) {
                     val tracker = gestureTrackers.getOrPut(gesture) { GestureTracker() }
@@ -315,6 +335,7 @@ internal object StandaloneSingBridge {
 
         registrations += context.hooks.hook(dragMethod, false, object : PluginHook {
             override fun before(call: PluginCall) {
+                if (!isActiveForTcrrrySing()) return
                 val gesture = call.receiver ?: return
                 val displacementY = (call.arguments.getOrNull(1) as? Number)?.toFloat() ?: 0f
                 val travel = (call.arguments.getOrNull(2) as? Number)?.toFloat() ?: 0f
@@ -360,6 +381,7 @@ internal object StandaloneSingBridge {
 
         registrations += context.hooks.hook(releaseMethod, false, object : PluginHook {
             override fun before(call: PluginCall) {
+                if (!isActiveForTcrrrySing()) return
                 val gesture = call.receiver ?: return
                 val tracker = synchronized(gestureTrackers) { gestureTrackers[gesture] } ?: return
                 if (tracker.didRealDrag) SingCoordinator.controller()?.flushStandalonePersist()
@@ -370,6 +392,7 @@ internal object StandaloneSingBridge {
         if (cancelMethod != null) {
             registrations += context.hooks.hook(cancelMethod, false, object : PluginHook {
                 override fun after(call: PluginCall) {
+                    if (!isActiveForTcrrrySing()) return
                     val gesture = call.receiver ?: return
                     synchronized(gestureTrackers) {
                         gestureTrackers[gesture]?.let {

@@ -43,11 +43,15 @@ internal class HostMixHistory(resolve: () -> File) {
     fun update(entry: Entry, status: String, now: Long = android.os.SystemClock.elapsedRealtime()) {
         events.trySend {
             if (status == "开始") entry.started = now
-            val elapsed = if (entry.started >= 0 && status in listOf("完成","中断"))
+            val elapsed = if (entry.started >= 0 && (status.startsWith("完成") || status.startsWith("中断")))
                 " · 经过${(now-entry.started)/1000.0}秒" else ""
             val text = "${clock.format(Date(entry.created))}  $status$elapsed · ${entry.line}"
             val index = rows.indexOfLast { it.first === entry }
-            if (index >= 0) rows[index] = entry to text else {
+            if (index >= 0) {
+                rows[index] = entry to text
+            } else if (status == "计划" && rows.lastOrNull()?.first?.let { it.started < 0L && it.line == entry.line } == true) {
+                rows[rows.lastIndex] = entry to text
+            } else {
                 if (rows.size >= 100) rows.removeFirst()
                 rows.addLast(entry to text)
             }

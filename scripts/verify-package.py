@@ -8,7 +8,9 @@ manifest=json.loads((root/'plugin.json').read_text())
 pins=json.loads((root/'docs/provenance.json').read_text())
 with zipfile.ZipFile(package) as archive:
     assert len(archive.namelist())==len(set(archive.namelist()))
-    assert all(name in ['plugin.json','code.jar'] or name.startswith('assets/') for name in archive.namelist())
+    assert all(name in ['plugin.json','code.jar'] or name.startswith(('assets/', 'lib/')) for name in archive.namelist())
+    native_libs = sorted(n for n in archive.namelist() if n.startswith('lib/') and not n.endswith('/'))
+    assert all(n in {'lib/arm64-v8a/libaudioenhancer_usb.so', 'lib/armeabi-v7a/libaudioenhancer_usb.so'} for n in native_libs), f'Unexpected native library: {native_libs}'
     assert json.loads(archive.read('plugin.json'))==manifest
     for file, expected in pins['files'].items():
         assert hashlib.sha256((root/file).read_bytes()).hexdigest()==expected,file
@@ -33,5 +35,5 @@ with zipfile.ZipFile(package) as archive:
     assert not any(c.startswith('Lcom/google/android/flexbox/') for c in classes), 'Test Flexbox class leaked into DEX'
     assert not any(c.startswith(('Lcom/kyant/', 'Landroidx/compose/')) for c in classes), 'Host glass or Compose class leaked into DEX'
     assert not any(c.startswith('Landroidx/savedstate/R') for c in classes), 'Test saved-state resources leaked into DEX'
-    assert not any(name.startswith(('assets/pure-offline/','assets/bundled-models/')) or name.endswith('.so') for name in archive.namelist()), 'Translation payload leaked into the main ZIP'
-    print(json.dumps({'entryDefined':True,'noTestHostClasses':True,'dexFiles':dexes,'definedClasses':len(classes),'noSdkDefinitions':True,'noOriginalModuleNamespace':True,'dictionaryPinsMatch':True,'mainContainsTranslationRuntime':False,'optionalTranslationPlugin':'com.tcrrry.translation'},indent=2))
+    assert not any(name.startswith(('assets/pure-offline/','assets/bundled-models/')) or (name.startswith('assets/') and name.endswith('.so')) for name in archive.namelist()), 'Translation payload leaked into the main ZIP'
+    print(json.dumps({'entryDefined':True,'noTestHostClasses':True,'dexFiles':dexes,'definedClasses':len(classes),'nativeLibs':native_libs,'noSdkDefinitions':True,'noOriginalModuleNamespace':True,'dictionaryPinsMatch':True,'mainContainsTranslationRuntime':False,'optionalTranslationPlugin':'com.tcrrry.translation'},indent=2))

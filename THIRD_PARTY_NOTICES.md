@@ -63,6 +63,18 @@ and upstream notices are preserved verbatim in `assets/licenses/kuromoji-LICENSE
 and `assets/licenses/kuromoji-NOTICE.md`. Eight dictionary binaries are copied
 from the pinned Maven artifact; individual hashes are in `docs/provenance.json`.
 
+## XExcent AudioEnhancer USB Exclusive & NeriPlayer USB Native Transport
+
+The integrated "USB 独占增强" (including Smart USB Exclusive) ports the USB exclusive
+direct output engine, route authority, volume safety state machines, and dual-ABI
+`libaudioenhancer_usb.so` native transport from
+[XExcent/Audio-Enhancer-AM-Plus-Plus](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus)
+(`v1.7.9`, GPL-3.0) and upstream [cwuom/NeriPlayer](https://github.com/cwuom/NeriPlayer)
+USB transport (GPL-3.0 / libusb LGPL-2.1). Upstream license texts are preserved in
+`assets/licenses/NERIPLAYER-USB-GPL-3.0.txt`,
+`assets/licenses/NERIPLAYER-USB-LIBUSB-LGPL-2.1.txt`, and
+`assets/licenses/NERIPLAYER-USB-NATIVE-LICENSE.md`.
+
 ## Korean and Cantonese pronunciation
 
 CLDR Korean transform (Unicode license), pinned commit

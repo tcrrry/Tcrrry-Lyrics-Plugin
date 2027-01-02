@@ -478,6 +478,7 @@ internal class SingController(
         separationActive = true
         audioProcessor.isEnabled = true
         SingBadgeState.onSingModeChanged(true)
+        SingClockSync.notifyClockResync()
         runtime.log(
             "Tcrrry Sing 实时人声分离已启动 (provider=${audioProcessor.activeProviderShort}, vocal=${config.vocalVolume}, inst=${config.accompanimentVolume})",
             null
@@ -501,6 +502,9 @@ internal class SingController(
             SingBadgeState.onSingModeChanged(false)
         }
         SingClockSync.reset()
+        if (wasActive) {
+            SingClockSync.notifyClockResync()
+        }
         lastMessage = reason
         if (wasActive) {
             runtime.log("Tcrrry Sing 实时人声分离已关闭 ($reason)", null)

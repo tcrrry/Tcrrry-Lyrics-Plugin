@@ -292,6 +292,21 @@ internal class StandaloneLyricsViewBridge(
                 Boolean::class.javaPrimitiveType,
                 Boolean::class.javaPrimitiveType,
             )
+            val previewSeek2 = runCatching {
+                hostNativeLyricsClass.getMethod(
+                    "previewSeek",
+                    Long::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                )
+            }.getOrNull()
+            val previewSeek1 = if (previewSeek2 == null) {
+                runCatching {
+                    hostNativeLyricsClass.getMethod("previewSeek", Long::class.javaPrimitiveType)
+                }.getOrNull()
+            } else null
+            val cancelSeekPreview = runCatching {
+                hostNativeLyricsClass.getMethod("cancelSeekPreview")
+            }.getOrNull()
             val confirmSeek = hostNativeLyricsClass.getMethod(
                 "confirmSeek",
                 Long::class.javaPrimitiveType,
@@ -390,7 +405,28 @@ internal class StandaloneLyricsViewBridge(
                 param.result = null
             })
 
-            hook(confirmSeek, before = { param ->
+            (previewSeek2 ?: previewSeek1)?.let { method ->
+                hook(method, after = { param ->
+                    val host = param.thisObject as? View ?: return@hook
+                    if (!lyricHostClass.isInstance(host)) return@hook
+                    val session = sessions[host] ?: return@hook
+                    if (!session.owningDisplay) return@hook
+                    val pos = param.args[0] as? Long ?: return@hook
+                    session.onHostPreviewSeek(pos)
+                })
+            }
+
+            cancelSeekPreview?.let { method ->
+                hook(method, after = { param ->
+                    val host = param.thisObject as? View ?: return@hook
+                    if (!lyricHostClass.isInstance(host)) return@hook
+                    val session = sessions[host] ?: return@hook
+                    if (!session.owningDisplay) return@hook
+                    session.onHostCancelSeekPreview()
+                })
+            }
+
+            hook(confirmSeek, after = { param ->
                 val host = param.thisObject as? View ?: return@hook
                 if (!lyricHostClass.isInstance(host)) return@hook
                 val session = sessions[host] ?: return@hook
@@ -399,7 +435,6 @@ internal class StandaloneLyricsViewBridge(
                 val playing = param.args[1] as? Boolean ?: false
                 val requested = param.args[2] as? Long
                 session.onHostConfirmSeek(pos, playing, requested)
-                param.result = null
             })
 
             hook(View::class.java.getDeclaredMethod("setVisibility", Int::class.javaPrimitiveType), before = { param ->
@@ -510,6 +545,15 @@ internal class StandaloneLyricsViewBridge(
                 }
             }
             scope.onClose(glow::close)
+
+            val singClockSub = com.tcrrry.lyrics.sing.SingClockSync.addResyncListener {
+                onMain {
+                    if (!closed) {
+                        sessions.values.toList().forEach { it.onSingClockResync() }
+                    }
+                }
+            }
+            scope.onClose(singClockSub::close)
 
             var displayedId: Long? = null
             val songSub = currentSong.addListener { published ->
@@ -628,16 +672,19 @@ internal class StandaloneLyricsViewBridge(
                 hostSelection?.invoke(id, selected)
             } else if (latestHostDocument?.id == id) return@onMain
         }
+        // Hold AM native lyrics while cached/online Tcrrry lyrics are already active or still loading;
+        // never invoke documentOverride on a losing host document, or it can overwrite applied_source.
+        if (latestDirectDocument?.id == id || isWaitingForSong(id)) {
+            val rawDoc = Document(id, xml, direct = false)
+            if (latestHostDocument != rawDoc) latestHostDocument = rawDoc
+            return@onMain
+        }
         val resolved = documentOverride?.invoke(id, xml) ?: xml
         val doc = Document(id, resolved, direct = false)
         if (latestHostDocument == doc) return@onMain
         latestHostDocument = doc
-        // Hold AM native lyrics while cached/online Tcrrry lyrics are still loading so
-        // cached word-timed lyrics (e.g. Kugou) never flash AM native line-timed first.
-        if (latestDirectDocument?.id != id && !isWaitingForSong(id)) {
-            sessions.values.toList().forEach { it.submit(doc) }
-            wakeMissingReceivers(id)
-        }
+        sessions.values.toList().forEach { it.submit(doc) }
+        wakeMissingReceivers(id)
     }
 
     private fun activeDocumentFor(songId: Long): Document? =
@@ -1021,8 +1068,14 @@ internal class StandaloneLyricsViewBridge(
         private var mounted = false
         private var playbackActive = true
         private var currentPlaybackId: Any? = null
+        private var hostPositionProvider: Any? = null
         private var lastPlaying = false
         private var lastPositionMs: Long? = null
+        private var lastSyncUptimeMs: Long = 0L
+        private var pendingSingDiscontinuityUntilMs: Long = 0L
+        private val singResyncFollowUp = Runnable {
+            if (!disposed && !closed) sampleAndResyncForSing()
+        }
         private var document: Document? = null
         private var baseSong: LyricSong? = null
         private var prepared: NativeLyricsView.PreparedSong? = null
@@ -1113,10 +1166,14 @@ internal class StandaloneLyricsViewBridge(
             val becameActive = !playbackActive && active
             val trackChanged = currentPlaybackId != playbackId
             currentPlaybackId = playbackId
+            hostPositionProvider = positionProvider
             playbackActive = active
             lastPlaying = playing
             val samplePos = readLong0(positionProvider)
-            if (samplePos != null) lastPositionMs = samplePos
+            if (samplePos != null) {
+                lastPositionMs = samplePos
+                lastSyncUptimeMs = SystemClock.uptimeMillis()
+            }
             val id = currentSong.current()?.details?.appleMusicId
             if (id != null && (document == null || document?.id != id)) {
                 activeDocumentFor(id)?.let(::submit)
@@ -1179,24 +1236,74 @@ internal class StandaloneLyricsViewBridge(
             applyPluginSettings()
         }
 
+        fun onSingClockResync() {
+            if (disposed || closed) return
+            pendingSingDiscontinuityUntilMs = SystemClock.uptimeMillis() + SING_RESYNC_WINDOW_MS
+            sampleAndResyncForSing()
+            main.removeCallbacks(singResyncFollowUp)
+            main.postDelayed(singResyncFollowUp, 180L)
+        }
+
+        private fun sampleAndResyncForSing() {
+            if (disposed || closed || !mounted || !playbackActive || baseSong == null) return
+            val samplePos = readLong0(hostPositionProvider) ?: lastPositionMs ?: return
+            lastPositionMs = samplePos
+            lastSyncUptimeMs = SystemClock.uptimeMillis()
+            val adjusted = (samplePos + hostOffsetMs()).coerceAtLeast(0L)
+            view.syncPlayback(adjusted, lastPlaying, discontinuity = true, allowBackwardCorrection = true)
+            view.recoverPlaybackFollow()
+        }
+
         fun onHostSyncPlayback(positionMs: Long, playing: Boolean, discontinuity: Boolean, allowBackward: Boolean) {
             if (disposed || !mounted) return
+            val now = SystemClock.uptimeMillis()
+            val prevPos = lastPositionMs
+            val prevAt = lastSyncUptimeMs
+            val activeAudioPipeline = com.tcrrry.lyrics.sing.SingCoordinator.isSeparationActive() ||
+                com.tcrrry.audioenhancer.UsbExclusiveCoordinator.isExclusiveStreamingActive()
+            val inSingResyncWindow = now < pendingSingDiscontinuityUntilMs
+            val singLagDrift = activeAudioPipeline && playing && lastPlaying && prevPos != null && prevAt > 0L &&
+                abs((prevPos + (now - prevAt).coerceAtLeast(0L)) - positionMs) >= SING_CLOCK_DRIFT_SNAP_MS
+            val effectiveDiscontinuity = discontinuity || inSingResyncWindow || singLagDrift
+            val effectiveAllowBackward = allowBackward || effectiveDiscontinuity
             lastPositionMs = positionMs
+            lastSyncUptimeMs = now
             lastPlaying = playing
             refreshHostStyle(force = false)
             if (!playbackActive || baseSong == null) return
             val adjusted = (positionMs + hostOffsetMs()).coerceAtLeast(0L)
-            view.syncPlayback(adjusted, playing, discontinuity, allowBackward)
+            view.syncPlayback(adjusted, playing, effectiveDiscontinuity, effectiveAllowBackward)
             view.recoverPlaybackFollow()
+        }
+
+        fun onHostPreviewSeek(positionMs: Long) {
+            if (disposed || !mounted) return
+            lastPositionMs = positionMs
+            lastSyncUptimeMs = SystemClock.uptimeMillis()
+            if (baseSong == null) return
+            view.previewSeek((positionMs + hostOffsetMs()).coerceAtLeast(0L))
+        }
+
+        fun onHostCancelSeekPreview() {
+            if (disposed || !mounted) return
+            if (baseSong == null) return
+            view.cancelSeekPreview()
         }
 
         fun onHostConfirmSeek(positionMs: Long, playing: Boolean, requestedPositionMs: Long?) {
             if (disposed || !mounted) return
             lastPositionMs = positionMs
+            lastSyncUptimeMs = SystemClock.uptimeMillis()
             lastPlaying = playing
             if (baseSong == null) return
-            val adjusted = (positionMs + hostOffsetMs()).coerceAtLeast(0L)
-            view.confirmSeek(adjusted, playing, requestedPositionMs)
+            val offset = hostOffsetMs()
+            val adjusted = (positionMs + offset).coerceAtLeast(0L)
+            val adjustedReq = requestedPositionMs?.let { (it + offset).coerceAtLeast(0L) }
+            // Keep stale-receipt rejection when a newer seek preview is active, but never silently
+            // drop a real host seek confirmation just because our view did not hold a matching preview.
+            val effectiveReq = if (view.isPreviewingSeek) adjustedReq else null
+            view.confirmSeek(adjusted, playing, effectiveReq)
+            view.recoverPlaybackFollow()
         }
 
         fun applyPluginSettings() {
@@ -1364,6 +1471,8 @@ internal class StandaloneLyricsViewBridge(
         override fun close() {
             if (disposed) return
             disposed = true
+            main.removeCallbacks(singResyncFollowUp)
+            hostPositionProvider = null
             parseJob?.cancel()
             parseJob = null
             host.removeOnLayoutChangeListener(hostLayoutListener)
@@ -1408,6 +1517,8 @@ internal class StandaloneLyricsViewBridge(
 
     companion object {
         private const val WAITING_TIMEOUT_MS = 2_200L
+        private const val SING_RESYNC_WINDOW_MS = 1_800L
+        private const val SING_CLOCK_DRIFT_SNAP_MS = 280L
         private val activeBridges = Collections.newSetFromMap(WeakHashMap<StandaloneLyricsViewBridge, Boolean>())
 
         fun isDisplayingLyrics(): Boolean = activeBridges.any { bridge ->

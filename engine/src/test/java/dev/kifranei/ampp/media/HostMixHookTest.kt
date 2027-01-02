@@ -40,6 +40,14 @@ class HostMixHookTest {
             assertTrue(HostMixTuner.summary().startsWith("计划"))
             emit(updated)
             assertTrue(HostMixTuner.summary().startsWith("已触发"))
+            val activePair = Any()
+            val player2 = AutoMixPlayback.Player(AutoMixPlayback.Mix(updated))
+            ctx.observers.getValue(event).before(PluginObservation(event,AutoMixPlayback(true),
+                arrayOf<Any?>(player2,activePair,"start","smart",""),null,null))
+            assertTrue(HostMixTuner.summary().startsWith("已触发"))
+            ctx.observers.getValue(event).before(PluginObservation(event,AutoMixPlayback(true),
+                arrayOf<Any?>(player2,activePair,"abort","clockStalled",""),null,null))
+            assertTrue(HostMixTuner.summary(), HostMixTuner.summary().startsWith("已中断(音频时钟停滞)"))
             HostMixTuner.options = HostMixOptions()
             assertFalse(run(old).isOutcomeChanged)
         } finally { ctx.close() }

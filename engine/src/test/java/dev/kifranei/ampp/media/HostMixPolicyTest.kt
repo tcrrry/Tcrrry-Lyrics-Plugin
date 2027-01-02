@@ -143,4 +143,52 @@ class HostMixPolicyTest {
         dir.delete()
         Unit
     }
+
+    @Test fun core27WideTempoAndLongPlansAreTunedInsteadOfBounced() {
+        val stretched = Plan(150.0, 2.0, 22.0, 1.12, 0.89)
+        val tunedAuto = HostMixPolicy.decide(smart.copy(blend = 0), stretched, 180.0, 200.0, edge, edge)
+        assertNotEquals("保留原版计划", tunedAuto.reason)
+        assertTrue("Expected shortened plan, got ${tunedAuto.plan.length}", tunedAuto.plan.length < 10.0)
+
+        val tunedManual = HostMixPolicy.decide(o.copy(seconds = 8, tempo = 3), stretched, 180.0, 200.0, edge, edge)
+        assertNotEquals("保留原版计划", tunedManual.reason)
+        assertTrue(tunedManual.plan.length <= 8.01)
+        assertEquals(1.0, tunedManual.plan.a, 0.0)
+        assertEquals(1.0, tunedManual.plan.b, 0.0)
+
+        val long42 = Plan(135.0, 10.0, 42.1, 1.0, 1.0)
+        val shortened = HostMixPolicy.decide(smart.copy(blend = -1), long42, 180.0, 200.0, edge, edge)
+        assertNotEquals("保留原版计划", shortened.reason)
+        assertTrue(shortened.plan.length < 5.0)
+    }
+
+    @Test fun dualDeckGuardYieldsOnlyForSingleEndpointModesAndHistoryKeepsAbortReason() = kotlinx.coroutines.runBlocking {
+        assertFalse(AutoMixDualDeckGuard.shouldBlockDualDeck(usbExclusiveBlocked = false, singActive = false))
+        assertEquals(AutoMixDualDeckGuard.YieldReason.USB_EXCLUSIVE,
+            AutoMixDualDeckGuard.currentYieldReason(usbExclusiveBlocked = true, singActive = false))
+        assertEquals(AutoMixDualDeckGuard.YieldReason.SING_SEPARATION,
+            AutoMixDualDeckGuard.currentYieldReason(usbExclusiveBlocked = false, singActive = true))
+        assertEquals("USB独占避让",
+            HostMixTuner.describeEventDetail("sequential", AutoMixDualDeckGuard.YieldReason.USB_EXCLUSIVE))
+        assertEquals("音频时钟停滞",
+            HostMixTuner.describeEventDetail("clockStalled", AutoMixDualDeckGuard.YieldReason.NONE))
+
+        val dir = java.nio.file.Files.createTempDirectory("mix-abort-test").toFile()
+        val file = java.io.File(dir, "history.txt")
+        val history = HostMixHistory { file }
+        val d = HostMixPolicy.Decision(p, "test")
+        val dup1 = HostMixHistory.Entry(d, "same-plan")
+        val dup2 = HostMixHistory.Entry(d, "same-plan")
+        history.update(dup1, "计划", 0)
+        history.update(dup2, "计划", 10)
+        history.update(dup2, "开始", 1000)
+        history.update(dup2, "中断(音频时钟停滞)", 1930)
+        history.awaitClose()
+        val lines = file.readLines()
+        assertEquals(1, lines.size)
+        assertTrue(lines.single().contains("中断(音频时钟停滞) · 经过0.93秒 · same-plan"))
+        file.delete()
+        dir.delete()
+        Unit
+    }
 }

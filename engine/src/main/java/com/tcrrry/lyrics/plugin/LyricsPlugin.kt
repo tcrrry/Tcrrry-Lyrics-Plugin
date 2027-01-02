@@ -22,6 +22,7 @@ class LyricsPlugin : AmppPlugin() {
     private var standaloneLyrics: StandaloneLyricsViewBridge? = null
     private var standaloneMenu: StandaloneLyricsMenuBridge? = null
     private var standaloneOutput: dev.kifranei.ampp.media.StandaloneAudioOutputBridge? = null
+    private var standaloneQualityDialog: com.tcrrry.audioenhancer.StandaloneAudioQualityDialogBridge? = null
     private var autoLyricsCache: AutoLyricsCache? = null
     override fun onLoad(context: PluginContext) {
         com.tcrrry.lyrics.sources.LyricsTraffic.reset()
@@ -70,6 +71,7 @@ class LyricsPlugin : AmppPlugin() {
             StandaloneLyricsMenuBridge(currentSong, bridge, ::openSettings).takeIf { it.install(context) }
         }
         standaloneOutput = dev.kifranei.ampp.media.StandaloneAudioOutputBridge().takeIf { it.install(context) }
+        standaloneQualityDialog = com.tcrrry.audioenhancer.StandaloneAudioQualityDialogBridge().takeIf { it.install(context) }
         val lyricKt = PluginLyricKtBridge(currentSong, config).takeIf { it.install() }?.also {
             it.standaloneBridge = standalone
             it.reconcileSong = identityTarget::reconcile
@@ -137,6 +139,7 @@ class LyricsPlugin : AmppPlugin() {
         StandalonePlayerMarginBridge.close()
         StandaloneActionSheetGuard.close()
         autoLyricsCache = null
+        standaloneQualityDialog?.close(); standaloneQualityDialog = null
         standaloneOutput?.close(); standaloneOutput = null
         standaloneMenu?.close(); standaloneMenu = null
         standaloneLyrics?.close(); standaloneLyrics = null

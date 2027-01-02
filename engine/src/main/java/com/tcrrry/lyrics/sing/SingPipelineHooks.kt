@@ -974,10 +974,19 @@ internal class SingPipelineHooks @JvmOverloads constructor(
         val now = System.currentTimeMillis()
         if (!withFollowUps && now - lastClockResyncDispatchMs < 300L) return
         lastClockResyncDispatchMs = now
-        mainHandler.post { dispatchPlaybackClockUpdate() }
+        mainHandler.post {
+            dispatchPlaybackClockUpdate()
+            SingClockSync.notifyClockResync()
+        }
         if (withFollowUps) {
-            mainHandler.postDelayed({ dispatchPlaybackClockUpdate() }, 250L)
-            mainHandler.postDelayed({ dispatchPlaybackClockUpdate() }, 700L)
+            mainHandler.postDelayed({
+                dispatchPlaybackClockUpdate()
+                SingClockSync.notifyClockResync()
+            }, 250L)
+            mainHandler.postDelayed({
+                dispatchPlaybackClockUpdate()
+                SingClockSync.notifyClockResync()
+            }, 700L)
         }
     }
 

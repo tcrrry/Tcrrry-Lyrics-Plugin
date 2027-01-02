@@ -59,6 +59,9 @@ internal object StandaloneActionSheetGuard {
         val lyrics = detail.returnType.getField("Lyrics").get(null)
         registrations += context.hooks.hook(overlay, false, object : PluginHook {
             override fun after(call: PluginCall) {
+                // With the shared lyrics tool layer, More always keeps its actual overlay.
+                // Older hosts without that layer still use the legacy compatibility path.
+                if (com.tcrrry.lyrics.sing.StandaloneSingVisibility.bound) return
                 if (call.result !== more || android.os.Looper.myLooper() !== android.os.Looper.getMainLooper()) return
                 if (detail.invoke(call.receiver) !== lyrics) return
                 val frame = Throwable().stackTrace.firstOrNull {

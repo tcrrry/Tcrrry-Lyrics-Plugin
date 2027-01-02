@@ -227,6 +227,10 @@ internal object KifraneiAppearanceBridge {
     }
 
     fun autoTransitionMenuSummary(context: Context): String {
+        val yieldLabel = AutoMixDualDeckGuard.shortLabel()
+        if (yieldLabel != null && (HostMixTuner.installed || activeAutoTransition?.yieldsToHost() == true || config(context).autoTransition)) {
+            return "已自动避让 · $yieldLabel（无缝连播）"
+        }
         if (HostMixTuner.installed && HostMixTuner.applied) return "AM++ 增强 · 已调整智能过渡"
         if (HostMixTuner.installed) return "AM++ 增强 · 等待智能过渡"
         if (activeAutoTransition?.yieldsToHost() == true) return "AM++ 自动过渡已开启 · 插件已让位"
@@ -547,7 +551,7 @@ internal object KifraneiAppearanceBridge {
         reconcileSlot(
             SlotKey.AUTO_TRANSITION,
             shouldRun = extendedControls &&
-                (cfg.autoTransition || cfg.autoTransitionShowQueueButton || activeSlots.containsKey(SlotKey.AUTO_TRANSITION)) &&
+                (cfg.autoTransition || (cfg.autoTransitionShowQueueButton && !cfg.hostMix.enabled)) &&
                 !snap.isYielded(KifraneiCapability.AUTO_TRANSITION),
             onClose = {
                 if (activeAutoTransition === installedAuto) {
@@ -561,7 +565,10 @@ internal object KifraneiAppearanceBridge {
                 val integration = AutoTransitionIntegration(
                     build = build,
                     loader = loader,
-                    enabled = { config(app).autoTransition && !SingCoordinator.isSeparationActive() },
+                    enabled = {
+                        config(app).autoTransition &&
+                            !AutoMixDualDeckGuard.shouldBlockDualDeck()
+                    },
                     defaultDurationSec = { config(app).autoTransitionDuration },
                     speedMatch = { false },
                     animate = { config(app).autoTransitionAnimate },

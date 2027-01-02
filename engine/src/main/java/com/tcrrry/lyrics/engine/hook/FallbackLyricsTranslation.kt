@@ -290,14 +290,19 @@ internal class FallbackLyricsTranslation(private val context: Context,
             )
             val state = Any()
             var platformDone = !(allowPlatform || explicitPlatformNeeded)
+            var platformFailed = false
             var machineDone = effectiveMachineMode !in setOf("api", "offline")
             var machineFailed = false
             var lastDocument = candidate.ttml
             var lastEmission = Long.MIN_VALUE
             fun active() = com.tcrrry.lyrics.plugin.PluginLifetime.alive && isCurrent(id) &&
                 revision == com.tcrrry.lyrics.engine.lyrics.LyricsPreference.revision(context)
-            fun publish(force: Boolean) {
-                if (!active()) return
+            fun publish(force: Boolean, markDone: Boolean = false) {
+                if (!active()) {
+                    if (markDone) working.remove(key)
+                    return
+                }
+                var notifyForCompletion = false
                 val changed = synchronized(state) {
                     val finished = platformDone && machineDone
                     val time = now()
@@ -306,11 +311,15 @@ internal class FallbackLyricsTranslation(private val context: Context,
                     val retry = when {
                         !finished -> Long.MAX_VALUE
                         machineFailed -> time + 5_000L
-                        (allowPlatform || explicitPlatformNeeded) && progress.missingPlatform() -> time + 30_000L
+                        (allowPlatform || explicitPlatformNeeded) &&
+                            (platformFailed || (progress.missingPlatform() && TtmlSubtitleTrack.subtitleValues(result.ttml).isEmpty())) ->
+                            time + 30_000L
                         else -> Long.MAX_VALUE
                     }
                     if (completed.size >= 64) completed.keys.firstOrNull()?.let(completed::remove)
                     completed[key] = Cached(result, retry)
+                    if (markDone) working.remove(key)
+                    notifyForCompletion = markDone && finished && retry == Long.MAX_VALUE && isHostOrNativeSource(candidate.source)
                     val different = result.ttml != lastDocument
                     lastDocument = result.ttml
                     lastEmission = time
@@ -329,16 +338,22 @@ internal class FallbackLyricsTranslation(private val context: Context,
                 // Refresh re-runs current-source arbitration; it does not force this
                 // candidate into the host. A previous source's status may still be
                 // recorded while this first result is being prepared.
-                if (changed && ownsDisplay)
+                if ((changed || notifyForCompletion) && ownsDisplay)
                     CurrentLyricsSourceStatus.refreshSilently(id)
             }
             fun finish(machine: Boolean, failed: Boolean = false) {
                 val done = synchronized(state) {
-                    if (machine) { machineDone = true; machineFailed = failed } else platformDone = true
+                    if (machine) {
+                        machineDone = true
+                        machineFailed = failed
+                    } else {
+                        platformDone = true
+                        platformFailed = failed
+                    }
                     platformDone && machineDone
                 }
                 try {
-                    publish(true)
+                    publish(true, markDone = done)
                 } finally {
                     if (done) {
                         working.remove(key)
@@ -407,6 +422,7 @@ internal class FallbackLyricsTranslation(private val context: Context,
             if (effectiveMachineMode == "offline" || !(allowPlatform || explicitPlatformNeeded)) machine()
             if (allowPlatform || explicitPlatformNeeded) {
                 runCatching { (networkWorker ?: worker ?: platformExecutor).execute {
+                    var failed = false
                     try {
                         if (!active()) return@execute
                         if (track != null) {
@@ -442,10 +458,23 @@ internal class FallbackLyricsTranslation(private val context: Context,
                                 } else {
                                     val cachedByProvider = AuxiliarySourcePreference.PLATFORM_SOURCES
                                         .associateWith(::findCachedCandidate)
+                                    val cachedList = cachedByProvider.values.filterNotNull()
+                                    val cachedCoversWanted = wantedSources.all { cachedByProvider[it] != null }
+                                    val currentTrans = if (existingTrans.isNotEmpty()) existingTrans
+                                        else TtmlSubtitleTrack.subtitleValues(candidate.ttml)
+                                    val needsTrans = transPref == null &&
+                                        lines.indices.any { idx ->
+                                            ChineseSubtitlePolicy.needsChineseTranslation(lines[idx]) &&
+                                                currentTrans[idx].isNullOrBlank()
+                                        }
+                                    val cachedHasTrans = !needsTrans || cachedList.any {
+                                        it.score >= 50 && it.translatedLyrics.isNotBlank()
+                                    }
                                     val autoResults = if (cachedByProvider.values.all { it != null } ||
-                                        (!autoCrossSource && wantedSources.all { cachedByProvider[it] != null })
+                                        (!autoCrossSource && cachedCoversWanted) ||
+                                        (cachedList.isNotEmpty() && cachedCoversWanted && cachedHasTrans)
                                     ) {
-                                        cachedByProvider.values.filterNotNull().toMutableList()
+                                        cachedList.toMutableList()
                                     } else {
                                         val fetched = platformRepository.resolveLyrics(
                                             track.title, track.artist, track.album, track.durationMs, appleMusicId = id,
@@ -535,19 +564,20 @@ internal class FallbackLyricsTranslation(private val context: Context,
                             )
                         }
                     } catch (error: Exception) {
+                        failed = true
                         AuxiliaryLoadDiagnostics.recordPlatformLookup(
                             id = id,
                             error = error.message?.take(120).orEmpty().ifBlank { error.javaClass.simpleName },
                         )
                         ModernXposedRuntime.log("platform auxiliary lookup unavailable; retained local results", error)
                     } finally {
-                        finish(false)
+                        finish(false, failed)
                         // Paid API translation keeps its provider-first policy.
                         if (effectiveMachineMode == "api") machine()
                     }
                 } }.onFailure {
                     AuxiliaryLoadDiagnostics.recordPlatformLookup(id, error = "跨源搜索队列繁忙")
-                    finish(false)
+                    finish(false, true)
                     if (effectiveMachineMode == "api") machine()
                 }
             } else if (effectiveMachineMode !in setOf("api", "offline")) {

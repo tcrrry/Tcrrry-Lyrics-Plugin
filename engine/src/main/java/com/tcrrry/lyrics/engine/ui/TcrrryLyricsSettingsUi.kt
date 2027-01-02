@@ -1752,22 +1752,26 @@ internal object TcrrryLyricsSettingsUi {
         }
         body.addView(speedRow, fullMargin(activity, 14))
 
-        val singRow = menuRow(activity, "XExcent人声分离（移植）", com.tcrrry.lyrics.sing.SingCoordinator.menuSummary(activity)) {}
-        var singSummaryView: TextView? = null
+        val audioEnhancerRow = menuRow(
+            activity,
+            "XExcent 音质增强插件（移植）",
+            com.tcrrry.audioenhancer.UsbExclusiveCoordinator.hubMenuSummary(activity),
+        ) {}
+        var audioEnhancerSummaryView: TextView? = null
         run {
-            val leftCol = (singRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
-            singSummaryView = leftCol?.getChildAt(1) as? TextView
+            val leftCol = (audioEnhancerRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
+            audioEnhancerSummaryView = leftCol?.getChildAt(1) as? TextView
         }
-        singRow.setOnClickListener { view ->
+        audioEnhancerRow.setOnClickListener { view ->
             SettingsDialogMotion.from(view) {
-                showSingSettings(activity) {
-                    val summary = com.tcrrry.lyrics.sing.SingCoordinator.menuSummary(activity)
-                    singSummaryView?.text = summary
-                    singRow.contentDescription = "XExcent人声分离（移植），$summary"
+                showAudioEnhancerHubSettings(activity) {
+                    val summary = com.tcrrry.audioenhancer.UsbExclusiveCoordinator.hubMenuSummary(activity)
+                    audioEnhancerSummaryView?.text = summary
+                    audioEnhancerRow.contentDescription = "XExcent 音质增强插件（移植），$summary"
                 }
             }
         }
-        body.addView(singRow, fullMargin(activity, 14))
+        body.addView(audioEnhancerRow, fullMargin(activity, 14))
 
         val exportRow = menuRow(activity, "导出播放列表", com.tcrrry.lyrics.plugin.MoreToolsCoordinator.exportMenuSummary(activity)) {}
         var exportSummaryView: TextView? = null
@@ -3221,7 +3225,9 @@ internal object TcrrryLyricsSettingsUi {
             details.visibility = if (!current.smart) View.VISIBLE else View.GONE
             recent.visibility = if (current.enabled) View.VISIBLE else View.GONE
             recent.text = "最近一次决策\n" + tuner.summary()
+            val yieldBanner = dev.kifranei.ampp.media.AutoMixDualDeckGuard.bannerText()
             status.text = when {
+                yieldBanner != null -> yieldBanner
                 !current.enabled -> "开启后自动选择切入点。需同时开启 AM++ 的 AutoMix。"
                 !tuner.installed -> "增强暂未接入，请检查版本及插件冲突。"
                 current.manual -> "正在使用手动参数，可在更多设置中切回自动。"
@@ -4614,24 +4620,39 @@ internal object TcrrryLyricsSettingsUi {
             return HomeSourceCardSummary("暂无播放歌曲", false, emptyList(), emptyList())
         }
         val applied = CurrentLyricsSourceStatus.appliedSource(context, songId)
-        val primaryPlatform = applied?.takeIf { it.startsWith("desktop-lyrics:") }
+        val rawDoc = CurrentLyricsSourceStatus.activeDocument(songId)
+        val normDoc = rawDoc?.let(com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins::normalizeForAuxiliaryPipeline)
+        val presentation = rawDoc?.let(com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation::fromTtml)
+        val effectiveApplied = if (
+            LyricsSourceMenuPolicy.provider(applied) == LyricsSourceMenuPolicy.AMPP &&
+            presentation?.source in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES &&
+            normDoc != null &&
+            com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins.read(normDoc)?.translation?.none { it == "native" || it.startsWith("ampp:") } != false
+        ) {
+            "desktop-lyrics:${presentation!!.source}"
+        } else {
+            applied
+        }
+        val primaryPlatform = effectiveApplied?.takeIf { it.startsWith("desktop-lyrics:") }
             ?.substringAfter(':')
             ?.takeIf { it in com.tcrrry.lyrics.engine.hook.AuxiliarySourcePreference.PLATFORM_SOURCES }
         val sourceName = when {
-            applied?.startsWith("desktop-lyrics:") == true -> applied.substringAfter(':')
-            applied != null -> LyricsSourceMenuPolicy.caption(applied)
+            effectiveApplied?.startsWith("desktop-lyrics:") == true -> effectiveApplied.substringAfter(':')
+            effectiveApplied != null -> LyricsSourceMenuPolicy.caption(effectiveApplied)
             else -> desc.ifBlank { "尚未装入" }
         }
-        val rawDoc = CurrentLyricsSourceStatus.activeDocument(songId)
-        val normDoc = rawDoc?.let(com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins::normalizeForAuxiliaryPipeline)
-        val isWordTimed = desc.contains("逐字") ||
-            (normDoc != null && com.tcrrry.lyrics.engine.hook.TtmlTimingPolicy.isWord(normDoc))
-        val presentation = rawDoc?.let(com.tcrrry.lyrics.engine.lyrics.DesktopLyricsPresentation::fromTtml)
+        // Always derive word-timed status strictly from the actual active document when present,
+        // avoiding stale `desc` badges from an earlier source or mismatched host snapshot.
+        val isWordTimed = if (normDoc != null) {
+            com.tcrrry.lyrics.engine.hook.TtmlTimingPolicy.isWord(normDoc)
+        } else {
+            desc.contains("逐字")
+        }
         val rawOrigins = rawDoc?.let(com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins::read)
             ?: normDoc?.let(com.tcrrry.lyrics.engine.hook.TtmlAuxiliaryOrigins::read)
         val order = com.tcrrry.lyrics.engine.lyrics.LyricsPreference.sourceOrder(context)
 
-        val appliedCaption = applied?.takeIf {
+        val appliedCaption = effectiveApplied?.takeIf {
             LyricsSourceMenuPolicy.provider(it) == LyricsSourceMenuPolicy.AMPP
         }?.let(LyricsSourceMenuPolicy::caption) ?: LyricsSourceMenuPolicy.AMPP
         fun amppLabelForTag(tag: String): String =
